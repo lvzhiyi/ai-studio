@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
-import { api, fmtSec, type Job, type Project, type ShotView } from "../api";
+import { api, downloadUrl, fmtSec, type Job, type Project, type ShotView } from "../api";
+import { MANAGED } from "../session";
 import { go, href, useAsync, useJobStream, useJobs, useOnProjectJobFinished, useToast, useModelRouting } from "../hooks";
 import { ErrorBox, FaceScore, JobBadge, Loading, LogView, Markdown, Progress, Tabs, jobElapsed } from "../components/ui";
 import { StackedBars } from "../components/StackedBars";
@@ -32,14 +33,18 @@ export function ProjectPage({ file, tab }: { file: string; tab: string }) {
           <a className="busy" href={href("jobs", busy.id)}><JobBadge status={busy.status} /> {busy.title} {busy.status === "running" ? jobElapsed(busy) : ""}</a>
         ) : null}
       </div>
-      <Tabs tabs={TABS} active={tab} onChange={(k) => go("p", file, k)} />
+      <Tabs tabs={MANAGED ? TABS.filter(([key]) => key !== "label") : TABS} active={tab} onChange={(k) => go("p", file, k)} />
       {tab === "shots" && <ShotWall p={p} />}
-      {tab === "generate" && <Generate p={p} />}
-      {tab === "edit" && <StoryboardEditor file={file} onSaved={reload} />}
+      {tab === "generate" && (MANAGED
+        ? <a className="btn primary" href={href("agent", file.slice("agent-run-".length, -".json".length))}>打开 Agent · 确认或重试预览</a>
+        : <Generate p={p} />)}
+      {tab === "edit" && (MANAGED && p.storyboard_locked
+        ? <p className="muted">确认预览后分镜已锁定；请从 Agent 新建一轮来修改。</p>
+        : <StoryboardEditor file={file} onSaved={reload} />)}
       {tab === "cast" && <Cast p={p} />}
       {tab === "preview" && <Preview p={p} />}
       {tab === "reports" && <Reports p={p} />}
-      {tab === "label" && <LabelPanel file={file} />}
+      {tab === "label" && !MANAGED && <LabelPanel file={file} />}
     </div>
   );
 }
@@ -141,10 +146,15 @@ function ShotCard({ s, file }: { s: ShotView; file: string }) {
         </details>
 
         <div className="actions">
+          {s.image && <a className="btn small" href={downloadUrl(s.image)} download>下载图片</a>}
+          {s.audio && <a className="btn small" href={downloadUrl(s.audio)} download>下载配音</a>}
+          {s.clip && <a className="btn small" href={downloadUrl(s.clip)} download>下载片段</a>}
+          {!MANAGED && <>
           <button className="btn small" disabled={busy} onClick={() => redo("image", "重画")}>重画图</button>
           {s.line ? <button className="btn small" disabled={busy} onClick={() => redo("audio", "重新配音")}>重新配音</button> : null}
           {s.clip ? <button className="btn small" disabled={busy} onClick={() => redo("clip", "重做视频片段：")}>重做视频</button>
             : s.image ? <button className="btn small" disabled={busy} onClick={() => submit("i2v", file, { shots: [s.name] })}>生成视频</button> : null}
+          </>}
         </div>
       </div>
     </article>
@@ -284,7 +294,11 @@ function Preview({ p }: { p: Project }) {
         ) : <div className="media-empty">还没有预览视频</div>}
       </div>
       <section className="card grow">
-        <div className="card-head"><h2>时间线</h2><button className="btn small" onClick={() => submit("run", p.file, { only: "video" })}>重新拼预览</button></div>
+        <div className="card-head"><h2>时间线</h2><div className="row wrap">
+          {p.preview && <a className="btn small" href={downloadUrl(p.preview)} download>下载预览视频</a>}
+          {p.subtitles && MANAGED && <a className="btn small" href={downloadUrl(p.subtitles.replace(/\/api\/projects\/(.+)\.json\/subtitles\.vtt$/, "/files/agent/$1/subtitles.srt"))} download>下载字幕</a>}
+          {!MANAGED && <button className="btn small" onClick={() => submit("run", p.file, { only: "video" })}>重新拼预览</button>}
+        </div></div>
         <div className="timeline">
           {p.shots.map((s) => s.timeline ? (
             <div key={s.name} className="tl-item" style={{ flex: s.timeline.duration }} title={`镜头 ${s.name}：${s.timeline.duration.toFixed(1)} 秒`}>
@@ -332,12 +346,12 @@ function Reports({ p }: { p: Project }) {
           </ul>
         </section>
         <section className="card grow">
-          {report.data ? <Markdown text={report.data} /> : <div className="muted">选择左边的一次运行</div>}
+          {report.data ? <Markdown text={report.data} plain={MANAGED} /> : <div className="muted">选择左边的一次运行</div>}
         </section>
       </div>
       <section className="card">
         <h2>质检报告</h2>
-        {p.qa_report ? <Markdown text={p.qa_report.replace(/\]\((?!http)([^)]+)\)/g, (_, path) => `](/files/${path.replace(/^output\//, "")})`)} /> : <div className="muted">还没有质检报告（出图时自动生成，或在「生成」里点「只质检」）</div>}
+        {p.qa_report ? <Markdown plain={MANAGED} text={MANAGED ? p.qa_report : p.qa_report.replace(/\]\((?!http)([^)]+)\)/g, (_, path) => `](/files/${path.replace(/^output\//, "")})`)} /> : <div className="muted">还没有质检报告（出图时自动生成，或在「生成」里点「只质检」）</div>}
       </section>
     </div>
   );

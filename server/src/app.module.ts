@@ -6,6 +6,7 @@ import { AgentModule } from './agent/agent.module';
 import { DeviceThrottlerGuard } from './common/device-throttler.guard';
 import { HealthController } from './health.controller';
 import { StoryboardModule } from './storyboard/storyboard.module';
+import { AuthModule } from './auth/auth.module';
 
 @Module({
   imports: [
@@ -17,6 +18,7 @@ import { StoryboardModule } from './storyboard/storyboard.module';
       ],
     }),
     StoryboardModule,
+    AuthModule,
     AgentModule,
   ],
   controllers: [HealthController],

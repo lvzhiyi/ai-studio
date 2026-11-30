@@ -1,9 +1,14 @@
 import { Type } from 'class-transformer';
-import { ArrayMaxSize, IsArray, IsIn, IsOptional, IsString, Matches, MaxLength, MinLength, ValidateNested } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsIn, IsOptional, IsString, IsUUID, Matches, MaxLength, MinLength, ValidateNested } from 'class-validator';
 import { ENGINE_STEPS, EngineStep } from './engine-port';
 import { CharacterDto } from '../storyboard/storyboard.dto';
 
 export class CreateRunDto {
+  /** 工作台在发请求前生成并保存，未收到响应时可安全重发。 */
+  @IsOptional()
+  @IsUUID('4')
+  requestId?: string;
+
   @IsString()
   @MinLength(10)
   @MaxLength(3000)
@@ -22,7 +27,7 @@ export class CreateRunDto {
   @MaxLength(40)
   title?: string;
 
-  /** 引擎分镜文件名，不含目录。不传则用 agent-draft。 */
+  /** 引擎分镜文件名，不含目录。不传时为本次运行分配独立文件。 */
   @IsOptional()
   @IsString()
   @MaxLength(80)
@@ -33,4 +38,16 @@ export class CreateRunDto {
   @IsOptional()
   @IsIn([...ENGINE_STEPS])
   step?: EngineStep;
+}
+
+export class PreviewRunDto {
+  @IsOptional()
+  @IsUUID('4')
+  retryOf?: string;
+}
+
+export class RetryRunDto {
+  @IsString()
+  @MaxLength(30)
+  retryOf!: string;
 }

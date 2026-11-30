@@ -28,7 +28,7 @@ export function Dashboard() {
         <h1>总览</h1>
         <div className="row">
           <a className="btn primary" href={href("projects")}>打开项目</a>
-          <a className="btn" href={href("scripts")}>从剧本开始</a>
+          <a className="btn" href={href("agent")}>从故事开始</a>
         </div>
       </div>
 

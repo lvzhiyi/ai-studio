@@ -1,5 +1,8 @@
-import { Injectable } from '@nestjs/common';
+import { ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { EngineJobRef, EngineStep, EngineStoryboard, storyboardFileName } from './engine-port';
 import { ToolTrace } from './tool-loop';
 
@@ -9,6 +12,7 @@ export interface RunInput {
   title: string;
   file: string;
   step?: EngineStep;
+  requestId?: string;
 }
 
 export interface RunView {
@@ -24,12 +28,24 @@ export interface RunView {
   job: EngineJobRef | null;
   errorCode: string | null;
   storyboard: EngineStoryboard | null;
+  preview: PreviewRun | null;
+}
+
+export interface PreviewRun {
+  requestId: string;
+  status: 'submitting' | 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+  jobId: string | null;
+  stage: string | null;
+  progress: [number, number] | null;
+  errorCode: string | null;
 }
 
 interface RunRecord extends RunView {
-  /** 故事只在执行期间留在记录旁边，不进 RunView，避免查询接口把原文再带出去。 */
+  owner?: string;
+  /** 原文只留到拆分镜成功，不进查询响应。失败时保留供用户重试。 */
   story: string;
   characters: RunInput['characters'];
+  jobRequestId?: string;
 }
 
 export interface RunFinish {
@@ -41,20 +57,37 @@ export interface RunFinish {
   file?: string;
 }
 
-/**
- * 进程内的 run 表。重启即丢，这是本切片刻意的：持久化和崩溃恢复留到队列那一步。
- * 上限 100，丢掉最老的非运行中记录，避免开发时长时间挂着把故事堆在内存里。
- */
+/** 单进程写入。每个运行用独立文件，原子替换避免重启读到半份记录。 */
 @Injectable()
 export class RunStore {
-  static readonly maxRuns = 100;
   private readonly runs = new Map<string, RunRecord>();
+  private readonly editing = new Set<string>();
+  private readonly dir?: string;
 
-  create(input: RunInput): RunView {
+  constructor(@Optional() config?: ConfigService) {
+    if (!config) return;
+    const dir = config.get<string>('RUN_DATA_DIR', 'data/runs');
+    if (dir === '') return; // 测试显式关闭写盘
+    this.dir = dir;
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    for (const name of readdirSync(this.dir).filter((name) => name.endsWith('.json'))) {
+      const run = JSON.parse(readFileSync(join(this.dir, name), 'utf8')) as RunRecord;
+      if (run.status === 'running') run.status = 'created';
+      this.runs.set(run.id, run);
+    }
+  }
+
+  create(input: RunInput, id: string = randomUUID(), owner?: string): RunView {
+    const existing = this.runs.get(id);
+    if (existing) {
+      if (existing.owner !== owner) throw new NotFoundException();
+      return this.view(existing);
+    }
     const now = new Date().toISOString();
-    const file = storyboardFileName(input.file) ?? 'agent-draft.json';
+    const file = storyboardFileName(input.file) ?? `agent-run-${id}.json`;
     const run: RunRecord = {
-      id: randomUUID(),
+      id,
+      owner,
       status: 'created',
       createdAt: now,
       updatedAt: now,
@@ -66,12 +99,12 @@ export class RunStore {
       job: null,
       errorCode: null,
       storyboard: null,
+      preview: null,
       story: input.story,
       characters: input.characters,
+      jobRequestId: input.step ? randomUUID() : undefined,
     };
-    this.runs.set(run.id, run);
-    this.trim();
-    return this.view(run);
+    return this.save(run);
   }
 
   get(id: string): RunView | undefined {
@@ -79,13 +112,21 @@ export class RunStore {
     return run ? this.view(run) : undefined;
   }
 
+  owned(id: string, owner: string | undefined): RunView | undefined {
+    const run = this.runs.get(id);
+    return run && run.owner === owner ? this.view(run) : undefined;
+  }
+
+  projects(owner: string): RunView[] {
+    return [...this.runs.values()].filter((run) => run.owner === owner && run.status === 'succeeded').map((run) => this.view(run));
+  }
+
   /** 同步把 created 改成 running。重复调用返回 conflict，避免两条 SSE 同时跑一轮循环。 */
   tryStart(id: string): 'missing' | 'conflict' | 'started' {
     const run = this.runs.get(id);
     if (!run) return 'missing';
     if (run.status !== 'created') return 'conflict';
-    run.status = 'running';
-    run.updatedAt = new Date().toISOString();
+    this.save({ ...run, status: 'running' });
     return 'started';
   }
 
@@ -98,40 +139,75 @@ export class RunStore {
       title: run.title,
       file: run.file,
       step: run.step ?? undefined,
+      requestId: run.jobRequestId,
     };
   }
 
-  noteTools(id: string, tools: ToolTrace[]): void {
+  noteTools(id: string, tools: ToolTrace[], storyboard?: EngineStoryboard): void {
     const run = this.runs.get(id);
     if (!run) return;
-    run.tools = tools.map((tool) => ({ ...tool }));
-    run.updatedAt = new Date().toISOString();
+    this.save({ ...run, tools, storyboard: storyboard ?? run.storyboard });
   }
 
   finish(id: string, patch: RunFinish): void {
     const run = this.runs.get(id);
     if (!run) return;
-    run.status = patch.status;
-    run.updatedAt = new Date().toISOString();
-    run.tools = patch.tools.map((tool) => ({ ...tool }));
-    run.errorCode = patch.errorCode ?? null;
-    run.storyboard = patch.storyboard ?? null;
-    run.shotCount = patch.storyboard ? patch.storyboard.shots.length : null;
-    run.job = patch.job ?? null;
-    if (patch.file) run.file = patch.file;
-    // 执行结束就丢掉原文。结果分镜仍然留着，那是这次 run 的产物。
-    run.story = '';
-    run.characters = [];
+    this.save({ ...run, status: patch.status, tools: patch.tools, errorCode: patch.errorCode ?? null,
+      storyboard: patch.storyboard ?? run.storyboard, shotCount: patch.storyboard?.shots.length ?? null,
+      job: patch.job ?? null, file: patch.file ?? run.file,
+      ...(patch.status === 'succeeded' ? { story: '', characters: [] } : {}),
+    });
   }
 
-  private trim(): void {
-    if (this.runs.size <= RunStore.maxRuns) return;
-    const victims = [...this.runs.values()]
-      .filter((run) => run.status !== 'running')
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-    while (this.runs.size > RunStore.maxRuns && victims.length > 0) {
-      this.runs.delete(victims.shift()!.id);
+  pending(): RunView[] {
+    return [...this.runs.values()]
+      .filter((run) => run.status === 'created' || (run.preview && ['submitting', 'queued', 'running'].includes(run.preview.status)))
+      .map((run) => this.view(run));
+  }
+
+  retryDraft(id: string, retryOf: string): void {
+    const run = this.runs.get(id);
+    if (run?.status === 'failed' && run.updatedAt === retryOf) {
+      this.save({ ...run, status: 'created', errorCode: null, tools: [] });
     }
+  }
+
+  requestPreview(id: string, retryOf?: string): RunView {
+    const run = this.runs.get(id)!;
+    if (this.editing.has(id)) throw new ConflictException('分镜正在保存，请稍后确认');
+    if (run.status !== 'succeeded' || run.step || run.file !== `agent-run-${id}.json`) throw new ConflictException();
+    const current = run.preview;
+    if (current && !(current.requestId === retryOf && ['failed', 'cancelled'].includes(current.status))) {
+      return this.view(run);
+    }
+    return this.save({ ...run, preview: { requestId: randomUUID(), status: 'submitting', jobId: null,
+      stage: null, progress: null, errorCode: null } });
+  }
+
+  async edit<T>(id: string, write: () => Promise<T>): Promise<T> {
+    if (this.editing.has(id) || this.runs.get(id)?.preview) throw new ConflictException('当前分镜不可编辑');
+    this.editing.add(id);
+    try { return await write(); }
+    finally { this.editing.delete(id); }
+  }
+
+  updatePreview(id: string, preview: PreviewRun): RunView {
+    const run = this.runs.get(id)!;
+    if (run.preview?.requestId !== preview.requestId || JSON.stringify(run.preview) === JSON.stringify(preview)) {
+      return this.view(run);
+    }
+    return this.save({ ...run, preview });
+  }
+
+  private save(record: RunRecord): RunView {
+    const run = { ...record, updatedAt: new Date(Math.max(Date.now(), Date.parse(record.updatedAt) + 1)).toISOString() };
+    if (this.dir) {
+      const target = join(this.dir, `${run.id}.json`);
+      writeFileSync(`${target}.tmp`, JSON.stringify(run), { mode: 0o600 });
+      renameSync(`${target}.tmp`, target);
+    }
+    this.runs.set(run.id, run);
+    return this.view(run);
   }
 
   private view(run: RunRecord): RunView {
@@ -148,6 +224,7 @@ export class RunStore {
       job: run.job,
       errorCode: run.errorCode,
       storyboard: run.storyboard,
+      preview: run.preview,
     };
   }
 }

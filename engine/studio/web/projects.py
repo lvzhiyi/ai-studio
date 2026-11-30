@@ -57,15 +57,17 @@ def _json(path: Path, default):
 
 
 # ------------------------------------------------------------------ 列表
-def list_storyboards() -> list[dict]:
+def list_storyboards(files: set[str] | None = None) -> list[dict]:
     rows = []
     for p in sorted(SB_DIR.glob("*.json"), key=lambda x: -x.stat().st_mtime):
+        if files is not None and p.name not in files:
+            continue
         try:
             sb = sbmod.load(p)
             err = None
         except Exception as e:  # 格式有问题的也列出来，方便在页面上修
             sb, err = {"title": p.stem, "shots": [], "characters": {}}, str(e)
-        out = project_dir(sb)
+        out = project_dir(sb, p)
         names = [sbmod.shot_name(s) for s in sb["shots"]]
         cover = next((out / "images" / f"{n}.png" for n in names if (out / "images" / f"{n}.png").exists()), None)
         rows.append({
@@ -128,7 +130,7 @@ def new_storyboard(file: str, title: str) -> dict:
 def project(file: str) -> dict:
     p = sb_path(file)
     sb = sbmod.load(p)
-    out = project_dir(sb)
+    out = project_dir(sb, p)
     qa = _json(out / "qa.json", {})
     vids = _i2v_results(out)
     timeline = {t["name"]: t for t in _json(out / "timeline.json", [])}
@@ -209,7 +211,8 @@ def runs(out: Path, limit: int = 30) -> list[dict]:
 
 
 def run_report(file: str, run_id: str) -> str:
-    out = project_dir(sbmod.load(sb_path(file)))
+    path = sb_path(file)
+    out = project_dir(sbmod.load(path), path)
     if not re.match(r"^[\w\-]+$", run_id):
         raise NotFound(run_id)
     p = out / "runs" / run_id / "report.md"
@@ -220,7 +223,8 @@ def run_report(file: str, run_id: str) -> str:
 
 def subtitles_vtt(file: str) -> str:
     """浏览器的 <track> 只认 WebVTT：SRT 的逗号毫秒改成点，加个文件头。"""
-    out = project_dir(sbmod.load(sb_path(file)))
+    path = sb_path(file)
+    out = project_dir(sbmod.load(path), path)
     srt = (out / "subtitles.srt").read_text(encoding="utf-8")
     body = re.sub(r"(\d\d:\d\d:\d\d),(\d\d\d)", r"\1.\2", srt)
     return "WEBVTT\n\n" + body
@@ -229,8 +233,9 @@ def subtitles_vtt(file: str) -> str:
 # ------------------------------------------------------------------ 重做某个镜头
 def archive(file: str, kind: str, shot: str) -> str | None:
     """把要重做的文件挪到 _history/<时间>/，而不是删除：重画不满意还能找回来。"""
-    sb = sbmod.load(sb_path(file))
-    out = project_dir(sb)
+    path = sb_path(file)
+    sb = sbmod.load(path)
+    out = project_dir(sb, path)
     names = {sbmod.shot_name(s) for s in sb["shots"]}
     if shot not in names:
         raise NotFound(f"没有镜头 {shot}")
@@ -269,8 +274,9 @@ def read_script(file: str) -> str:
 def label_data(file: str) -> dict:
     from ..label import collect_pairs, load_labels
 
-    sb = sbmod.load(sb_path(file))
-    out = project_dir(sb)
+    path = sb_path(file)
+    sb = sbmod.load(path)
+    out = project_dir(sb, path)
     pairs = collect_pairs(sb, out)
     labels = load_labels(out)
     stored = load_labels(out, raw=True)
@@ -283,8 +289,9 @@ def label_data(file: str) -> dict:
 def save_label(file: str, key: str, value: str) -> None:
     from ..label import collect_pairs, save_label as _save
 
-    sb = sbmod.load(sb_path(file))
-    out = project_dir(sb)
+    path = sb_path(file)
+    sb = sbmod.load(path)
+    out = project_dir(sb, path)
     pair = next((p for p in collect_pairs(sb, out) if p["key"] == key), None)
     if not pair:
         raise NotFound("这对图不存在（可能已经重画）")

@@ -1,4 +1,5 @@
-import { Body, Controller, Logger, Post, Res } from '@nestjs/common';
+import { Body, Controller, Logger, Post, Res, UseGuards } from '@nestjs/common';
+import { SessionGuard } from '../auth/session';
 import type { Response } from 'express';
 import { pipeSse } from '../common/sse-response';
 import { LlmService } from '../llm/llm.service';
@@ -6,6 +7,7 @@ import { StoryboardRequestDto } from './storyboard.dto';
 
 /** 流式分镜接口。协议见 `pipeSse`。 */
 @Controller('storyboard')
+@UseGuards(SessionGuard)
 export class StoryboardController {
   private readonly logger = new Logger(StoryboardController.name);
 

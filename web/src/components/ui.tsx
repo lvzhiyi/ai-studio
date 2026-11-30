@@ -43,9 +43,10 @@ export function Progress({ job }: { job: Job }) {
   );
 }
 
-export function Markdown({ text }: { text: string }) {
+export function Markdown({ text, plain = false }: { text: string; plain?: boolean }) {
   // 报告里的相对图片（比如校准报告的 distribution.svg）由调用方替换成可访问的地址
-  const html = useMemo(() => marked.parse(text, { async: false }) as string, [text]);
+  const html = useMemo(() => plain ? "" : marked.parse(text, { async: false }) as string, [text, plain]);
+  if (plain) return <pre className="md" style={{ whiteSpace: "pre-wrap" }}>{text}</pre>;
   return <div className="md" dangerouslySetInnerHTML={{ __html: html }} />;
 }
 

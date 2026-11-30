@@ -5,6 +5,8 @@ import { configureApp } from '../app.setup';
 import { LlmService, UpstreamError } from '../llm/llm.service';
 import { MockEngineAdapter } from '../testing/mock-engine';
 import { ENGINE_ADAPTER, EngineError } from './engine-port';
+import { StudioEngineAdapter } from './studio-engine.adapter';
+import { PreviewRun, RunView } from './run-store';
 
 /**
  * 跑真实 HTTP 和 SSE。模型和引擎都换成假的，不联网、不提交出图。
@@ -14,9 +16,11 @@ describe('agent run', () => {
   let baseUrl: string;
   let llm: { streamStoryboard: jest.Mock };
   let engine: MockEngineAdapter;
+  const previewEngine = { submitPreview: jest.fn(), previewStatus: jest.fn() };
   let deviceSeq = 0;
   const nextDevice = () => `00000000-0000-4000-8000-${String(++deviceSeq).padStart(12, '0')}`;
   const story = 'STORY_SECRET_创建和查询都不该回显这段话';
+  const readRun = async (response: Response) => await response.json() as RunView & { preview: PreviewRun };
 
   const post = (path: string, body: unknown, device = nextDevice()) =>
     fetch(`${baseUrl}${path}`, {
@@ -33,6 +37,8 @@ describe('agent run', () => {
       .useValue(llm)
       .overrideProvider(ENGINE_ADAPTER)
       .useValue(engine)
+      .overrideProvider(StudioEngineAdapter)
+      .useValue(previewEngine)
       .compile();
     app = moduleRef.createNestApplication<NestExpressApplication>({ logger: false });
     configureApp(app);
@@ -105,7 +111,8 @@ describe('agent run', () => {
       errorCode: null,
     });
 
-    expect((await post(`/runs/${body.id}/stream`, {}, device)).status).toBe(409);
+    expect(await (await post(`/runs/${body.id}/stream`, {}, device)).text()).toContain('event: done');
+    expect(engine.calls).toHaveLength(1);
   });
 
   it('引擎拒绝时流式返回错误码，草稿分镜仍可读取', async () => {
@@ -157,13 +164,15 @@ describe('agent run', () => {
     expect((await post('/runs/missing/stream', {})).status).toBe(404);
   });
 
-  it('客户端断开后 run 记为取消', async () => {
+  it('客户端断开不会取消，重新连接能读取同一个分镜结果', async () => {
     let signal: AbortSignal | undefined;
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => { finish = resolve; });
     llm.streamStoryboard.mockImplementation(async function* (_input, abortSignal: AbortSignal) {
       signal = abortSignal;
       yield '{"scene":"雨夜';
-      await new Promise((resolve) => abortSignal.addEventListener('abort', resolve));
-      throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      await gate;
+      yield '老街"}\n';
     });
     const device = nextDevice();
     const created = (await (await post('/runs', { story }, device)).json()) as { id: string };
@@ -176,19 +185,43 @@ describe('agent run', () => {
     });
     await response.body!.getReader().read();
     controller.abort();
-    for (let i = 0; i < 50 && !signal?.aborted; i++) await new Promise((r) => setTimeout(r, 10));
-    expect(signal?.aborted).toBe(true);
+    expect(signal?.aborted).toBe(false);
+    finish();
+    expect(await (await post(`/runs/${created.id}/stream`, {})).text()).toContain('event: done');
+    expect(llm.streamStoryboard).toHaveBeenCalledTimes(1);
+  });
 
-    let status = '';
-    for (let i = 0; i < 50 && status !== 'failed'; i++) {
-      const view = (await (await fetch(`${baseUrl}/runs/${created.id}`, { headers: { 'x-device-id': nextDevice() } })).json()) as {
-        status: string;
-        errorCode: string;
-      };
-      status = view.status;
-      if (status === 'failed') expect(view.errorCode).toBe('cancelled');
-      else await new Promise((r) => setTimeout(r, 10));
-    }
-    expect(status).toBe('failed');
+  it('保存失败后重试不重复拆分镜，重复确认和过期重试不会重复入队', async () => {
+    const requestId = '00000000-0000-4000-8000-abcdef000001';
+    llm.streamStoryboard.mockImplementation(async function* () { yield '{"scene":"雨夜的老街"}\n'; });
+    engine.error = new EngineError('engine_unavailable');
+    const first = await readRun(await post('/runs', { story, requestId }));
+    const again = await readRun(await post('/runs', { story, requestId }));
+    expect(again.id).toBe(first.id);
+    const path = `/runs/${first.id}`;
+    expect(await (await post(`${path}/stream`, {})).text()).toContain('engine_unavailable');
+    expect((await post(`${path}/preview`, {})).status).toBe(409);
+    engine.error = null;
+    const failedDraft = await readRun(await fetch(`${baseUrl}${path}`));
+    await post(`${path}/retry`, { retryOf: failedDraft.updatedAt });
+    expect(await (await post(`${path}/stream`, {})).text()).toContain('event: done');
+    expect(llm.streamStoryboard).toHaveBeenCalledTimes(1);
+
+    previewEngine.submitPreview.mockResolvedValue({ id: 'job-1', status: 'queued', stage: null, progress: null });
+    previewEngine.previewStatus.mockResolvedValue({ id: 'job-1', status: 'failed', stage: '配音', progress: [1, 2] });
+    const submissions = await Promise.all([post(`${path}/preview`, {}), post(`${path}/preview`, {})]);
+    const [a, b] = await Promise.all(submissions.map(readRun));
+    expect(a.preview.requestId).toBe(b.preview.requestId);
+    expect(previewEngine.submitPreview).toHaveBeenCalledTimes(1);
+    const failed = await readRun(await fetch(`${baseUrl}${path}`));
+    expect(failed.preview).toMatchObject({ jobId: 'job-1', status: 'failed', stage: '配音', progress: [1, 2] });
+    previewEngine.submitPreview.mockResolvedValue({ id: 'job-2', status: 'queued', stage: null, progress: null });
+    previewEngine.previewStatus.mockResolvedValue({ id: 'job-2', status: 'succeeded', stage: null, progress: null });
+    const retries = await Promise.all([post(`${path}/preview`, { retryOf: a.preview.requestId }), post(`${path}/preview`, { retryOf: a.preview.requestId })]);
+    const [c, d] = await Promise.all(retries.map(readRun));
+    expect(c.preview.requestId).not.toBe(a.preview.requestId);
+    expect(c.preview.requestId).toBe(d.preview.requestId);
+    expect(previewEngine.submitPreview).toHaveBeenCalledTimes(2);
+    expect((await readRun(await fetch(`${baseUrl}${path}`))).preview).toMatchObject({ jobId: 'job-2', status: 'succeeded' });
   });
 });

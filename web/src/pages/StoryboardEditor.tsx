@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { api, type Shot, type Storyboard } from "../api";
 import { useToast } from "../hooks";
 import { ErrorBox, Field, Loading } from "../components/ui";
@@ -6,7 +6,9 @@ import { ErrorBox, Field, Loading } from "../components/ui";
 const VOICES = ["Vivian", "Serena", "Uncle_Fu", "Eric", "Dylan"];
 
 /** 分镜表编辑：表单和原始 JSON 两种方式。保存时后端用和命令行同一套规则校验。 */
-export function StoryboardEditor({ file, onSaved }: { file: string; onSaved: () => void }) {
+export function StoryboardEditor({ file, onSaved, reviewAction }: {
+  file: string; onSaved: () => void; reviewAction?: ReactNode;
+}) {
   const [sb, setSb] = useState<Storyboard | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [raw, setRaw] = useState<string | null>(null);
@@ -65,6 +67,7 @@ export function StoryboardEditor({ file, onSaved }: { file: string; onSaved: () 
           {raw === null ? "改原始 JSON" : "回到表单"}
         </button>
         <span className="muted small">画面描述里用 {"{角色id}"} 引用角色，会自动替换成角色的外貌描述，保证每个镜头长得一样。</span>
+        {reviewAction && <fieldset className="review-action" disabled={dirty || saving}>{reviewAction}</fieldset>}
       </div>
 
       {raw !== null ? (
@@ -73,7 +76,7 @@ export function StoryboardEditor({ file, onSaved }: { file: string; onSaved: () 
         <>
           <section className="card">
             <div className="row wrap">
-              <Field label="标题" hint="输出文件夹按标题命名，改标题等于换了一个输出目录">
+              <Field label="标题" hint={reviewAction ? "改标题不影响本次运行的素材目录" : "旧项目的输出目录按标题命名；Agent 运行按文件名保存"}>
                 <input value={sb.title} onChange={(e) => update({ ...sb, title: e.target.value })} />
               </Field>
               <Field label="默认音色">

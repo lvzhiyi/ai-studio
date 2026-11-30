@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from .artifacts import artifact_path
 import time
 from pathlib import Path
 
@@ -292,7 +293,8 @@ def produce_images(sb: dict, out: Path, cfg: dict, comfy, force: bool = False, e
             mark = "✅" if r["passed"] else "❌"
             _log(f"  {mark} 镜头 {name} {face_txt}{vis_txt} {'；'.join(r['notes'])}")
             if r["passed"]:
-                shutil.copy(cand, img_dir / f"{name}.png")
+                with artifact_path(img_dir / f"{name}.png") as temp:
+                    shutil.copy(cand, temp)
                 report[name]["final"] = cand.name
                 inspector.remember(name, cand)
             else:
@@ -305,7 +307,8 @@ def produce_images(sb: dict, out: Path, cfg: dict, comfy, force: bool = False, e
     for s in pending:  # 几轮都不合格：挑分数最高的
         name = sbmod.shot_name(s)
         best = max(report[name]["attempts"], key=lambda a: a["score"])
-        shutil.copy(ROOT / best["image"], img_dir / f"{name}.png")
+        with artifact_path(img_dir / f"{name}.png") as temp:
+            shutil.copy(ROOT / best["image"], temp)
         report[name]["final"] = Path(best["image"]).name
         report[name]["best_effort"] = True
         _log(f"  ⚠️ 镜头 {name} {max_attempts} 次都没达标，先用分数最高的 {Path(best['image']).name}，建议人工看一下")

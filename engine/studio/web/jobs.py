@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import fcntl
 import os
 import queue
 import re
@@ -53,11 +54,13 @@ class Job:
     stage: str | None = None
     lines: list[str] = field(default_factory=list, repr=False)
     cancel_requested: bool = False
+    request_id: str | None = None
 
     def public(self, with_lines: bool = False) -> dict:
         d = asdict(self)
         d.pop("lines")
         d.pop("cancel_requested")
+        d.pop("request_id")
         d["command"] = "studio " + " ".join(self.argv)
         d["line_count"] = len(self.lines)
         if with_lines:
@@ -70,6 +73,7 @@ class JobManager:
         self.python = python or sys.executable
         self.jobs: dict[str, Job] = {}
         self.order: list[str] = []
+        self.requests: dict[str, Job] = {}
         self.q: "queue.Queue[str]" = queue.Queue()
         self.lock = threading.Lock()
         self.proc: subprocess.Popen | None = None
@@ -79,29 +83,38 @@ class JobManager:
         threading.Thread(target=self._worker, daemon=True, name="job-worker").start()
 
     # ---------------------------------------------------------------- 提交 / 取消
-    def submit(self, kind: str, argv: list[str], title: str, project: str | None = None) -> Job:
+    def submit(self, kind: str, argv: list[str], title: str, project: str | None = None,
+               request_id: str | None = None) -> Job:
         from .model_routing import get_mode
         argv = ["--llm-mode", get_mode(), *argv]
-        job = Job(id=time.strftime("%m%d-%H%M%S-") + uuid.uuid4().hex[:4], kind=kind, title=title,
-                  argv=argv, project=project)
         with self.lock:
+            existing = self.requests.get(request_id)
+            if existing:
+                if (existing.kind, existing.argv[2:], existing.project) != (kind, argv[2:], project):
+                    raise ValueError("任务提交凭据已用于其它操作")
+                return existing
+            job = Job(id=time.strftime("%m%d-%H%M%S-") + uuid.uuid4().hex, kind=kind, title=title,
+                      argv=argv, project=project, request_id=request_id)
+            self._persist(job)
             self.jobs[job.id] = job
             self.order.append(job.id)
-        self._persist(job)
-        self.q.put(job.id)
+            if request_id:
+                self.requests[request_id] = job
+            self.q.put(job.id)
         return job
 
     def cancel(self, job_id: str) -> Job:
-        job = self.jobs[job_id]
-        if job.status == "queued":
-            job.status, job.finished = "cancelled", time.time()
-            self._append(job, "（排队中被取消）")
-            self._persist(job)
-        elif job.status == "running" and self.proc and self.current == job_id:
-            job.cancel_requested = True
-            self._append(job, "⏹ 正在取消：已生成的文件会保留……")
-            self._signal(signal.SIGINT)  # 和按 Ctrl+C 一样：CLI 会收尾、写运行报告
-            threading.Timer(15, self._force_kill, args=(job_id,)).start()
+        with self.lock:
+            job = self.jobs[job_id]
+            if job.status == "queued":
+                job.status, job.finished = "cancelled", time.time()
+                self._append(job, "（排队中被取消）")
+                self._persist(job)
+            elif job.status == "running" and self.proc and self.current == job_id:
+                job.cancel_requested = True
+                self._append(job, "⏹ 正在取消：已生成的文件会保留……")
+                self._signal(signal.SIGINT)
+                threading.Timer(15, self._force_kill, args=(job_id,)).start()
         return job
 
     def _force_kill(self, job_id: str) -> None:
@@ -116,9 +129,12 @@ class JobManager:
             pass
 
     # ---------------------------------------------------------------- 查询
-    def list(self, limit: int = 50) -> list[dict]:
-        ids = self.order[-limit:][::-1]
-        return [self.jobs[i].public() for i in ids]
+    def list(self, limit: int = 50, projects: set[str] | None = None) -> list[dict]:
+        jobs = (self.jobs[i] for i in reversed(self.order))
+        if projects is not None:
+            jobs = (job for job in jobs if job.project in projects)
+        from itertools import islice
+        return [job.public() for job in islice(jobs, max(0, min(limit, 500)))]
 
     def get(self, job_id: str) -> Job:
         return self.jobs[job_id]
@@ -134,20 +150,26 @@ class JobManager:
         while True:
             job_id = self.q.get()
             job = self.jobs.get(job_id)
-            if not job or job.status != "queued":
-                continue
-            self._execute(job)
+            # 子进程也持有这把锁。引擎进程被杀时，重启后的队列会等旧子进程退出。
+            with (JOBS_DIR / ".worker.lock").open("a") as gate:
+                fcntl.flock(gate, fcntl.LOCK_EX)
+                if job:
+                    self._execute(job, gate.fileno())
 
-    def _execute(self, job: Job) -> None:
-        job.status, job.started = "running", time.time()
-        self.current = job.id
-        self._persist(job)
+    def _execute(self, job: Job, lock_fd: int) -> None:
         env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
         cmd = [self.python, "-m", "studio.cli", *job.argv]
-        self._append(job, "$ studio " + " ".join(job.argv))
         try:
-            self.proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                         stdin=subprocess.DEVNULL, start_new_session=True, bufsize=0)
+            with self.lock:
+                if job.status != "queued":
+                    return
+                job.status, job.started = "running", time.time()
+                self.current = job.id
+                self._persist(job)
+                self._append(job, "$ studio " + " ".join(job.argv))
+                self.proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                             stdin=subprocess.DEVNULL, start_new_session=True, bufsize=0,
+                                             pass_fds=(lock_fd,))
             buf = b""
             while True:  # 按字节读，\r（进度条刷新）和 \n 都算一行结束
                 chunk = self.proc.stdout.read(4096)
@@ -164,10 +186,11 @@ class JobManager:
         except Exception as e:  # 启动失败
             self._append(job, f"❌ 无法启动：{e}")
             job.returncode = -1
-        job.status = "cancelled" if job.cancel_requested else ("succeeded" if job.returncode == 0 else "failed")
-        job.finished = time.time()
-        self.proc, self.current = None, None
-        self._persist(job)
+        with self.lock:
+            job.status = "cancelled" if job.cancel_requested else ("succeeded" if job.returncode == 0 else "failed")
+            job.finished = time.time()
+            self.proc, self.current = None, None
+            self._persist(job)
 
     def _append(self, job: Job, line: str) -> None:
         line = line.rstrip()
@@ -197,26 +220,39 @@ class JobManager:
 
     # ---------------------------------------------------------------- 持久化
     def _persist(self, job: Job) -> None:
-        (JOBS_DIR / f"{job.id}.json").write_text(json.dumps(job.public(), ensure_ascii=False, indent=2),
-                                                 encoding="utf-8")
+        target = JOBS_DIR / f"{job.id}.json"
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(json.dumps({**job.public(), "request_id": job.request_id}, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(target)
 
-    def _load_history(self, keep: int = 100) -> None:
-        """服务重启后，之前的任务记录和日志还在（运行中被打断的标为失败）。"""
-        files = sorted(JOBS_DIR.glob("*.json"))[-keep:]
-        for f in files:
+    def _load_history(self) -> None:
+        """载入所有任务身份供去重；只对正在看的旧任务按需读取日志。"""
+        for f in JOBS_DIR.glob("*.json"):
             try:
                 d = json.loads(f.read_text(encoding="utf-8"))
             except Exception:
                 continue
-            log = JOBS_DIR / f"{d['id']}.log"
             job = Job(**{k: d.get(k) for k in ("id", "kind", "title", "argv", "project", "status", "created",
-                                               "started", "finished", "returncode", "progress", "stage")})
-            job.lines = log.read_text(encoding="utf-8").splitlines()[-MAX_LINES:] if log.exists() else []
-            if job.status in ("queued", "running"):
-                job.status = "failed"
-                job.lines.append("（控制台重启，任务中断）")
+                                               "started", "finished", "returncode", "progress", "stage", "request_id")})
+            if job.status == "running":
+                job.status, job.finished = "failed", time.time()
+                self._append(job, "（执行引擎重启，任务中断，可重试）")
+                self._persist(job)
             self.jobs[job.id] = job
-            self.order.append(job.id)
+            if job.request_id:
+                self.requests[job.request_id] = job
+        self.order = sorted(self.jobs, key=lambda i: self.jobs[i].created)
+        for job_id in self.order:
+            if self.jobs[job_id].status == "queued":
+                self.q.put(job_id)
+
+    def load_lines(self, job: Job) -> None:
+        with self.lock:
+            log = JOBS_DIR / f"{job.id}.log"
+            if job.status not in ("running", "queued") and log.exists():
+                from collections import deque
+                with log.open(encoding="utf-8") as source:
+                    job.lines = [line.rstrip("\n") for line in deque(source, maxlen=MAX_LINES)]
 
 
 def project_paths(path: Path) -> str:

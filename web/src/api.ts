@@ -1,4 +1,4 @@
-// 后端接口的类型和请求函数。字段和 studio/web/projects.py、jobs.py 返回的结构一一对应。
+import { MANAGED, sessionResponse } from "./session";
 
 export type ModelMode = "local" | "cloud" | "auto";
 export interface ModelRouting {
@@ -63,6 +63,7 @@ export interface Project {
   file: string; title: string; dir: string; shots: ShotView[];
   cast: { id: string; name: string; look: string; images: { label: string; url: string }[] }[];
   preview: string | null; subtitles: string | null; qa_report: string | null; runs: RunRow[];
+  storyboard_locked?: boolean;
 }
 export interface HistoryRow { [k: string]: string }
 export interface Overview {
@@ -79,7 +80,7 @@ export interface Calibration {
 export class ApiError extends Error {}
 
 /** 接口地址前缀：留空为同源；前后端分开部署时用 VITE_API_BASE 指定。 */
-export const API_BASE = (import.meta.env.VITE_API_BASE ?? "").replace(/\/$/, "");
+export const API_BASE = MANAGED ? "" : (import.meta.env.VITE_API_BASE ?? "").replace(/\/$/, "");
 
 async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
   const r = await fetch(API_BASE + url, {
@@ -88,12 +89,15 @@ async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const ct = r.headers.get("content-type") || "";
+  sessionResponse(r.status);
   const data = ct.includes("json") ? await r.json() : await r.text();
-  if (!r.ok) throw new ApiError((data && (data as { error?: string }).error) || `${r.status} ${r.statusText}`);
+  if (!r.ok) throw new ApiError(r.status === 404 && MANAGED ? "找不到该项目、任务或素材。" :
+    (data && (data as { error?: string; message?: string }).message) || (data && (data as { error?: string }).error) || `${r.status} ${r.statusText}`);
   return data as T;
 }
 
 const enc = encodeURIComponent;
+export const downloadUrl = (url: string) => `${url}${url.includes("?") ? "&" : "?"}download=1`;
 export const api = {
   overview: () => req<Overview>("GET", "/api/overview"),
   checks: () => req<Check[]>("GET", "/api/checks"),

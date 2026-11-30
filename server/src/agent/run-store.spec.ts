@@ -1,5 +1,9 @@
 import { EngineStoryboard } from './engine-port';
 import { RunStore } from './run-store';
+import { ConfigService } from '@nestjs/config';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const story = 'STORY_SECRET_不要出现在查询结果里';
 
@@ -35,7 +39,8 @@ describe('RunStore', () => {
   it('非法文件名退回默认名；结束后丢掉原文，保留分镜产物', () => {
     const store = new RunStore();
     const created = store.create(input('../secret'));
-    expect(created.file).toBe('agent-draft.json');
+    expect(created.file).toBe(`agent-run-${created.id}.json`);
+    expect(store.create(input('')).file).not.toBe(created.file);
     expect(store.tryStart(created.id)).toBe('started');
     expect(store.tryStart(created.id)).toBe('conflict');
     expect(store.tryStart('missing')).toBe('missing');
@@ -54,7 +59,7 @@ describe('RunStore', () => {
       tools: [{ name: 'engine_handoff', ok: true, summary: '已交给引擎' }],
       storyboard,
       job: { id: 'job-1', status: 'queued', step: 'images' },
-      file: 'agent-draft.json',
+      file: created.file,
     });
     const view = store.get(created.id);
     expect(view).toMatchObject({
@@ -68,14 +73,34 @@ describe('RunStore', () => {
     expect(store.tryStart(created.id)).toBe('conflict');
   });
 
-  it('超过上限时丢掉最老的非运行中记录，正在跑的留下', () => {
-    const store = new RunStore();
-    const running = store.create(input());
-    expect(store.tryStart(running.id)).toBe('started');
-    const disposable = store.create(input());
-    for (let i = 0; i < RunStore.maxRuns; i++) store.create(input(`draft-${i}`));
-    expect(store.get(running.id)?.status).toBe('running');
-    expect(store.get(disposable.id)).toBeUndefined();
-    expect(store.get('nope')).toBeUndefined();
+  it('重启保留已产生的分镜和预览提交身份，不重复创建或提交', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'studio-run-store-'));
+    try {
+      const config = new ConfigService({ RUN_DATA_DIR: dir });
+      const first = new RunStore(config);
+      const run = first.create(input(''));
+      expect(first.create(input(''), run.id)).toEqual(run);
+      first.tryStart(run.id);
+      const storyboard: EngineStoryboard = { title: '雨夜', defaults: { voice: 'Vivian' }, characters: {}, shots: [] };
+      first.noteTools(run.id, [{ name: 'draft_storyboard', ok: true, summary: '已拆分镜' }], storyboard);
+
+      const second = new RunStore(config);
+      expect(second.pending()[0]).toMatchObject({ id: run.id, status: 'created', storyboard });
+      second.tryStart(run.id);
+      second.finish(run.id, { status: 'succeeded', tools: [], storyboard });
+      const preview = second.requestPreview(run.id).preview!;
+      expect(readFileSync(join(dir, `${run.id}.json`), 'utf8')).not.toContain(story);
+
+      const third = new RunStore(config);
+      expect(third.pending()[0].preview).toEqual(preview);
+      expect(third.requestPreview(run.id).preview).toEqual(preview);
+      third.updatePreview(run.id, { ...preview, status: 'failed' });
+      const retry = third.requestPreview(run.id, preview.requestId).preview!;
+      expect(retry.requestId).not.toBe(preview.requestId);
+      expect(third.requestPreview(run.id, preview.requestId).preview).toEqual(retry);
+      expect(third.updatePreview(run.id, { ...preview, status: 'succeeded' }).preview).toEqual(retry);
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
   });
 });

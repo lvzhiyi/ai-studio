@@ -9,6 +9,7 @@ ComfyUI 的接口很简单：
 from __future__ import annotations
 
 import copy
+from .artifacts import artifact_path
 import json
 import struct
 import zlib
@@ -188,7 +189,8 @@ class ComfyClient:
         with urllib.request.urlopen(f"{self.url}/view?{query}", timeout=60) as resp:
             data = resp.read()
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(data)
+        with artifact_path(out_path) as temp:
+            temp.write_bytes(data)
         return out_path
 
 

@@ -9,7 +9,7 @@ import { UpstreamError } from '../llm/llm.service';
  * - `status` / `tool`：进度，不含故事正文
  * - `result`：对齐后的分镜表和引擎任务引用
  * - `done` / `error`：结束。error 只有 code
- * 客户端断开时中止本轮循环。
+ * 客户端断开时只中止本次订阅。
  */
 export async function pipeRun(
   res: Response,

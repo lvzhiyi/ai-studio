@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import copy
 import re
 import json
@@ -127,7 +128,8 @@ async def storyboards(request: Request):
     if request.method == "POST":
         body = await request.json()
         return ok(P.new_storyboard(body["file"], body.get("title", "")), 201)
-    return ok(P.list_storyboards())
+    files = request.query_params.getlist("file")
+    return ok(P.list_storyboards(set(files) if files else None))
 
 
 @handle
@@ -264,9 +266,17 @@ def build_job(body: dict) -> tuple[str, list[str], str, str | None]:
 @handle
 async def jobs_root(request: Request):
     if request.method == "POST":
-        kind, argv, title, file = build_job(await request.json())
-        return ok(manager().submit(kind, argv, title, file).public(), 201)
-    return ok(manager().list(int(request.query_params.get("limit", 50))))
+        from uuid import UUID
+        body = await request.json()
+        request_id = body.get("request_id")
+        if request_id is not None:
+            if not isinstance(request_id, str) or UUID(request_id).version != 4:
+                raise ValueError("无效的任务提交凭据")
+            request_id = str(UUID(request_id))
+        kind, argv, title, file = build_job(body)
+        return ok(manager().submit(kind, argv, title, file, request_id).public(), 201)
+    projects = request.query_params.getlist("project")
+    return ok(manager().list(int(request.query_params.get("limit", 50)), set(projects) if projects else None))
 
 
 @handle
@@ -275,7 +285,10 @@ async def job_detail(request: Request):
         job = manager().get(request.path_params["id"])
     except KeyError:
         raise P.NotFound("任务不存在")
-    return ok(job.public(with_lines=True))
+    with_lines = request.query_params.get("lines") != "0"
+    if with_lines:
+        manager().load_lines(job)
+    return ok(job.public(with_lines=with_lines))
 
 
 @handle
@@ -296,6 +309,7 @@ async def job_events(request: Request):
         job = manager().get(request.path_params["id"])
     except KeyError:
         return ok({"error": "任务不存在"}, 404)
+    manager().load_lines(job)
     start = int(request.query_params.get("from", 0))
 
     async def stream():
@@ -356,7 +370,12 @@ def create_app() -> Starlette:
     ]
     if STATIC.exists():
         routes.append(Mount("/static", app=StaticFiles(directory=STATIC), name="static"))
-    return Starlette(routes=routes)
+    @asynccontextmanager
+    async def lifespan(_app):
+        manager()  # 恢复排队任务不依赖用户重新打开网页
+        yield
+
+    return Starlette(routes=routes, lifespan=lifespan)
 
 
 def serve(host: str = "127.0.0.1", port: int = 8780, open_browser: bool = True) -> None:

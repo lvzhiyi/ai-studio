@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles.css";
 import { Providers, href, useJobs, useRoute } from "./hooks";
@@ -6,16 +7,17 @@ import { ModelSelector } from "./components/ModelSelector";
 import { Dashboard } from "./pages/Dashboard";
 import { Projects } from "./pages/Projects";
 import { ProjectPage } from "./pages/Project";
-import { Scripts } from "./pages/Scripts";
 import { JobDetail, Jobs } from "./pages/Jobs";
 import { Calibrate } from "./pages/Calibrate";
 import { History } from "./pages/History";
 import { Quick } from "./pages/Quick";
+import { Agent } from "./pages/Agent";
+import { MANAGED, SessionGate } from "./session";
 
 const NAV: [string, string, string][] = [
   ["", "总览", "◎"],
+  ["agent", "短剧 Agent", "✦"],
   ["projects", "项目", "▤"],
-  ["scripts", "剧本", "✎"],
   ["quick", "试一张图", "◐"],
   ["jobs", "任务", "≡"],
   ["history", "运行历史", "▥"],
@@ -42,37 +44,45 @@ function JobBar() {
   );
 }
 
-function App() {
+const MANAGED_PAGES = new Set(["agent", "projects", "p", "jobs"]);
+
+function App({ user, logout }: { user?: string; logout?: () => void }) {
   const route = useRoute();
   const [page, ...rest] = route;
+  const oldScriptLink = page === "scripts";
+  useEffect(() => {
+    if (oldScriptLink) window.location.replace(href("agent"));
+  }, [oldScriptLink]);
   let body;
-  switch (page ?? "") {
+  const selected = oldScriptLink ? "agent" : MANAGED && !page ? "projects" : page ?? "";
+  switch (selected) {
     case "": body = <Dashboard />; break;
+    case "agent": body = <Agent id={oldScriptLink ? undefined : rest[0]} user={user} />; break;
     case "projects": body = <Projects />; break;
     case "p": body = <ProjectPage file={rest[0]} tab={rest[1] || "shots"} />; break;
-    case "scripts": body = <Scripts selected={rest[0]} />; break;
     case "quick": body = <Quick />; break;
     case "jobs": body = rest[0] ? <JobDetail id={rest[0]} /> : <Jobs />; break;
     case "history": body = <History />; break;
     case "calibrate": body = <Calibrate />; break;
     default: body = <div className="pad">页面不存在</div>;
   }
-  const active = page === "p" ? "projects" : page ?? "";
+  if (MANAGED && !MANAGED_PAGES.has(selected)) body = <div className="pad">此工具仅在本机引擎控制台提供。</div>;
+  const active = selected === "p" ? "projects" : selected;
   return (
     <div className="shell">
       <aside className="side">
         <div className="brand">ai-studio<span>本地 AI 短剧工作台</span></div>
         <nav>
-          {NAV.map(([k, label, icon]) => (
+          {NAV.filter(([key]) => !MANAGED || MANAGED_PAGES.has(key)).map(([k, label, icon]) => (
             <a key={k} href={href(...(k ? [k] : []))} className={active === k ? "on" : ""}>
               <span className="icon" aria-hidden>{icon}</span>{label}
             </a>
           ))}
         </nav>
-        <div className="side-foot muted small">uv run studio web</div>
+        <div className="side-foot muted small">{user ? <>{user} <button className="btn small" onClick={logout}>退出登录</button></> : "uv run studio web"}</div>
       </aside>
       <main className="main">
-        <ModelSelector />
+        {!MANAGED && <ModelSelector />}
         <JobBar />
         <div className="content">{body}</div>
       </main>
@@ -80,4 +90,6 @@ function App() {
   );
 }
 
-createRoot(document.getElementById("root")!).render(<Providers><App /></Providers>);
+createRoot(document.getElementById("root")!).render(MANAGED
+  ? <SessionGate>{(user, logout) => <Providers key={user}><App user={user} logout={logout} /></Providers>}</SessionGate>
+  : <Providers><App /></Providers>);

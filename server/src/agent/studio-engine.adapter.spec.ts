@@ -108,7 +108,7 @@ describe('StudioEngineAdapter', () => {
   it('引擎拒绝或没有任务 id 时只记录状态码', async () => {
     fetchMock.mockResolvedValueOnce(json({ error: marker }, 500));
     await expect(adapter().handoff({ file: 'agent-draft', title: '雨夜', storyboard }, new AbortController().signal)).rejects.toEqual(
-      new EngineError('engine_rejected'),
+      new EngineError('engine_unavailable'),
     );
     expect(warn).toHaveBeenCalledWith('引擎探活失败：500');
     expect(JSON.stringify(warn.mock.calls)).not.toContain(marker);

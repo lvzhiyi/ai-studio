@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { ThrottlerGuard } from '@nestjs/throttler';
+import { managedMode } from '../auth/session';
 
 const DEVICE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -13,6 +14,7 @@ const DEVICE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 @Injectable()
 export class DeviceThrottlerGuard extends ThrottlerGuard {
   protected override async getTracker(req: Record<string, any>): Promise<string> {
+    if (managedMode()) return `ip:${String(req.ip)}`;
     const deviceId: unknown = req.headers?.['x-device-id'];
     if (typeof deviceId === 'string' && DEVICE_ID.test(deviceId)) {
       return `device:${deviceId.toLowerCase()}`;

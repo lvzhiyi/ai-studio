@@ -21,3 +21,4 @@ server/coverage/
 server/.env
 server/tsconfig.tsbuildinfo
 server/coverage.log
+server/data/

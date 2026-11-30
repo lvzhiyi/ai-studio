@@ -18,6 +18,13 @@ interface HttpResult {
   text: string;
 }
 
+export interface EnginePreviewJob {
+  id: string;
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+  stage: string | null;
+  progress: [number, number] | null;
+}
+
 /**
  * studio-engine 控制台的 HTTP 适配器（默认 `http://127.0.0.1:8780`）。
  *
@@ -51,12 +58,35 @@ export class StudioEngineAdapter implements EngineAdapter {
     });
     if (!saved.ok) this.fail('保存分镜表', saved);
 
-    const job = input.step ? await this.submit(file, input.step, signal) : null;
+    const job = input.step ? await this.submit(file, input.step, signal, input.requestId) : null;
     return { file, shotCount: input.storyboard.shots.length, job };
   }
 
-  private async submit(file: string, step: EngineStep, signal: AbortSignal): Promise<EngineJobRef> {
-    const posted = await this.send('POST', '/api/jobs', signal, jobBody(file, step));
+  async submitPreview(file: string, requestId: string, signal: AbortSignal): Promise<EnginePreviewJob> {
+    const result = await this.send('POST', '/api/jobs', signal, { kind: 'run', file, request_id: requestId });
+    if (!result.ok) this.fail('提交预览', result);
+    return this.previewJob(result);
+  }
+
+  async previewStatus(id: string, signal: AbortSignal): Promise<EnginePreviewJob | null> {
+    const result = await this.send('GET', `/api/jobs/${encodeURIComponent(id)}?lines=0`, signal);
+    if (result.status === 404) return null;
+    if (!result.ok) this.fail('查询预览', result);
+    return this.previewJob(result);
+  }
+
+  private previewJob(result: HttpResult): EnginePreviewJob {
+    const parsed = parseJob(result.text, 'images');
+    if (!parsed || !['queued', 'running', 'succeeded', 'failed', 'cancelled'].includes(parsed.status)) {
+      // A malformed success response still may mean the job was queued.
+      throw new EngineError('engine_unavailable');
+    }
+    const { stage, progress } = JSON.parse(result.text);
+    return { id: parsed.id, status: parsed.status as EnginePreviewJob['status'], stage, progress };
+  }
+
+  private async submit(file: string, step: EngineStep, signal: AbortSignal, requestId?: string): Promise<EngineJobRef> {
+    const posted = await this.send('POST', '/api/jobs', signal, { ...jobBody(file, step), request_id: requestId });
     if (!posted.ok) this.fail('提交步骤', posted);
     const parsed = parseJob(posted.text, step);
     if (!parsed) throw new EngineError('engine_rejected');
@@ -65,7 +95,7 @@ export class StudioEngineAdapter implements EngineAdapter {
 
   private fail(action: string, result: HttpResult): never {
     if (result.status > 0) this.logger.warn(`引擎${action}失败：${result.status}`);
-    throw new EngineError(result.status === 0 ? 'engine_unavailable' : 'engine_rejected');
+    throw new EngineError(result.status === 0 || result.status >= 500 ? 'engine_unavailable' : 'engine_rejected');
   }
 
   private get baseUrl(): string {

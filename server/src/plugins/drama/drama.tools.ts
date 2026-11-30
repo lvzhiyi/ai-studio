@@ -30,6 +30,9 @@ function draftTool(llm: LlmService): Tool<DramaBag> {
   return {
     name: 'draft_storyboard',
     async execute(ctx) {
+      if (ctx.bag.storyboard) {
+        return { ok: true, summary: `复用已生成的 ${ctx.bag.storyboard.shots.length} 个镜头` };
+      }
       const input = ctx.bag.input;
       let text = '';
       try {
@@ -65,7 +68,7 @@ function handoffTool(engine: EngineAdapter): Tool<DramaBag> {
       const input = ctx.bag.input;
       try {
         const result = await engine.handoff(
-          { file: input.file, title: input.title, storyboard, step: input.step },
+          { file: input.file, title: input.title, storyboard, step: input.step, requestId: input.requestId },
           ctx.signal,
         );
         ctx.bag.handoff = result;

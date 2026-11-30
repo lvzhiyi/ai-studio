@@ -3,6 +3,7 @@ import contextlib
 import io
 import os
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from studio import cli, llm, pipeline
@@ -111,7 +112,7 @@ class ModelLogTests(unittest.TestCase):
                 "studio.comfy.make_editor", return_value=None), patch("studio.qa.produce_images"):
             client.return_value.url = "http://127.0.0.1:8188"
             client.return_value.profile = "t2i_klein"
-            pipeline._images({}, None, {"comfy": {}}, False, None, False)
+            pipeline._images({"shots": [{"id": 1}]}, Path("unused-test-project"), {"comfy": {}}, False, None, False)
         logs = output.getvalue()
         self.assertIn("本地 ComfyUI", logs)
         self.assertIn("t2i_klein", logs)

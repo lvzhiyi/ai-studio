@@ -1,43 +1,84 @@
-import { Body, ConflictException, Controller, Get, Logger, NotFoundException, Param, Post, Res } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Logger, NotFoundException, Param, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { Response } from 'express';
-import { DramaRunService } from '../plugins/drama/drama-run.service';
-import { CreateRunDto } from './run.dto';
+import { CreateRunDto, PreviewRunDto, RetryRunDto } from './run.dto';
 import { RunInput, RunStore } from './run-store';
 import { pipeRun } from './run-sse';
+import { RunWorker } from './run-worker';
+import { SessionGuard, type StudioRequest } from '../auth/session';
 
-/** 最小 run：创建、读取、用 SSE 跑一轮工具循环。不做登录，限流仍走全局设备/IP 守卫。 */
 @Controller('runs')
+@UseGuards(SessionGuard)
 export class RunController {
   private readonly logger = new Logger(RunController.name);
 
   constructor(
     private readonly store: RunStore,
-    private readonly runs: DramaRunService,
+    private readonly worker: RunWorker,
   ) {}
 
   @Post()
-  create(@Body() body: CreateRunDto) {
-    return this.runs.create(toInput(body));
+  create(@Body() body: CreateRunDto, @Req() req: StudioRequest) {
+    if (req.studioUser && (body.file || body.step)) throw new BadRequestException('托管项目使用独立分镜，生成需先确认');
+    if (body.file?.toLowerCase().startsWith('agent-run-')) throw new BadRequestException('该文件名前缀由系统保留');
+    const run = this.store.create(toInput(body), body.requestId?.toLowerCase(), req.studioUser);
+    this.worker.tick();
+    return run;
   }
 
   @Get(':id')
-  get(@Param('id') id: string) {
-    const run = this.runs.get(id);
-    if (!run) throw new NotFoundException();
+  @Throttle({ default: { limit: 120, ttl: 60_000 } })
+  get(@Param('id') id: string, @Req() req: StudioRequest) {
+    return this.worker.reconcile(this.requireRun(id, req.studioUser));
+  }
+
+  @Post(':id/retry')
+  retry(@Param('id') id: string, @Body() body: RetryRunDto, @Req() req: StudioRequest) {
+    this.requireRun(id, req.studioUser);
+    this.store.retryDraft(id, body.retryOf);
+    this.worker.tick();
+    return this.requireRun(id, req.studioUser);
+  }
+
+  @Post(':id/preview')
+  preview(@Param('id') id: string, @Body() body: PreviewRunDto, @Req() req: StudioRequest) {
+    this.requireRun(id, req.studioUser);
+    const run = this.store.requestPreview(id, body.retryOf);
+    this.worker.tick();
     return run;
   }
 
   @Post(':id/stream')
-  stream(@Param('id') id: string, @Res() res: Response): Promise<void> {
-    const started = this.store.tryStart(id);
-    if (started === 'missing') throw new NotFoundException();
-    if (started === 'conflict') throw new ConflictException();
-    return pipeRun(res, this.logger, 15_000, async (send, signal) => {
-      const result = await this.runs.execute(id, send, signal);
-      if (!result) return;
-      send('result', result);
-      send('done', { status: 'succeeded' });
+  stream(@Param('id') id: string, @Res() res: Response, @Req() req: StudioRequest): Promise<void> {
+    this.requireRun(id, req.studioUser);
+    return pipeRun(res, this.logger, 15_000, async (send, subscription) => {
+      const signal = AbortSignal.any([subscription, this.worker.shutdownSignal]);
+      let sent = 0;
+      send('status', { status: 'running' });
+      while (!signal.aborted) {
+        const run = this.requireRun(id, req.studioUser);
+        for (const tool of run.tools.slice(sent)) send('tool', { ...tool, phase: 'end' });
+        sent = run.tools.length;
+        if (run.status === 'failed') {
+          send('error', { code: run.errorCode });
+          return;
+        }
+        if (run.status === 'succeeded') {
+          const { file, shotCount, job, storyboard } = run;
+          send('result', { file, shotCount, job, storyboard });
+          send('done', { status: 'succeeded' });
+          return;
+        }
+        await delay(200, undefined, { signal }).catch(() => {});
+      }
     });
+  }
+
+  private requireRun(id: string, owner?: string) {
+    const run = this.store.owned(id, owner);
+    if (!run) throw new NotFoundException();
+    return run;
   }
 }
 
@@ -51,7 +92,7 @@ function toInput(body: CreateRunDto): RunInput {
       personality: character.personality,
     })),
     title: body.title?.trim() || '未命名',
-    file: body.file?.trim() || 'agent-draft',
+    file: body.file?.trim() || '',
     step: body.step,
   };
 }

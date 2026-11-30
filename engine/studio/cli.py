@@ -91,8 +91,9 @@ def _load_sb(path: str):
     from . import storyboard as sbmod
     from .pipeline import project_dir
 
-    sb = sbmod.load(Path(path))
-    out = project_dir(sb)
+    sb_path = Path(path)
+    sb = sbmod.load(sb_path)
+    out = project_dir(sb, sb_path)
     out.mkdir(parents=True, exist_ok=True)
     return sb, out
 

@@ -90,6 +90,7 @@ textarea { resize: vertical; line-height: 1.5; }
 input.wide { min-width: 320px; }
 .check-opt { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; color: var(--text-secondary); }
 .check-opt input { width: auto; }
+.review-action { border: 0; margin: 0; padding: 0; min-width: 0; }
 
 .badge { display: inline-flex; gap: 4px; align-items: center; font-size: 12px; padding: 1px 8px; border-radius: 99px;
   border: 1px solid var(--border); color: var(--text-secondary); white-space: nowrap; font-weight: 500; }
@@ -290,3 +291,5 @@ select { width: auto; max-width: 420px; }
   .model-selector { padding: 12px 16px; }
   .model-selector-controls select { flex: 1; min-width: 180px; }
 }
+.studio-login { max-width: 28rem; margin: 8vh auto; }
+.studio-login label { display: grid; gap: .35rem; }

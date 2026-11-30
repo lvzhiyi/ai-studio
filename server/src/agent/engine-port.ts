@@ -37,6 +37,7 @@ export interface EngineHandoff {
   storyboard: EngineStoryboard;
   /** 缺省只保存。给出时才提交步骤，避免一次 run 默认开出图。 */
   step?: EngineStep;
+  requestId?: string;
 }
 
 export interface EngineJobRef {

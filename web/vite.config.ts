@@ -21,6 +21,7 @@ export default defineConfig(({ mode }) => {
       proxy: {
         "/api": { target, changeOrigin: true },
         "/files": { target, changeOrigin: true },
+        "/runs": { target: env.VITE_AGENT_PROXY_TARGET || "http://127.0.0.1:3000", changeOrigin: true },
       },
     },
   };

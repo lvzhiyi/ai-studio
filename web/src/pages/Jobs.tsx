@@ -9,7 +9,7 @@ export function Jobs() {
     <div className="stack">
       <div className="page-head"><h1>任务</h1>
         <span className="muted small">网页上的每个操作都是一条 studio 命令，在后台排队执行；一次只跑一个。</span></div>
-      {!jobs.length ? <Empty title="还没有任务">在项目页点「生成」，或者在「剧本」里拆分镜。</Empty> : (
+      {!jobs.length ? <Empty title="还没有任务">在项目页点「生成」，或者到「短剧 Agent」提交故事。</Empty> : (
         <section className="card">
           <table className="table">
             <thead><tr><th>状态</th><th>任务</th><th>命令</th><th>提交时间</th><th>用时</th></tr></thead>

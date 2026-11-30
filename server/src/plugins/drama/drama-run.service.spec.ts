@@ -115,14 +115,14 @@ describe('DramaRunService', () => {
     const pending = waiting.runs.execute(third.id, () => undefined, aborting.signal);
     aborting.abort();
     await expect(pending).resolves.toBeUndefined();
-    expect(waiting.runs.get(third.id)?.errorCode).toBe('cancelled');
+    expect(waiting.runs.get(third.id)?.status).toBe('running'); // 重启后恢复
 
     const already = new AbortController();
     already.abort();
     const fourth = waiting.runs.create({ story, characters: [], title: '雨夜', file: 'agent-draft' });
     waiting.store.tryStart(fourth.id);
     await expect(waiting.runs.execute(fourth.id, () => undefined, already.signal)).resolves.toBeUndefined();
-    expect(waiting.runs.get(fourth.id)?.errorCode).toBe('cancelled');
+    expect(waiting.runs.get(fourth.id)?.status).toBe('running');
 
     await expect(waiting.runs.execute('missing', () => undefined, new AbortController().signal)).rejects.toEqual(
       new ToolLoopError('internal_error'),

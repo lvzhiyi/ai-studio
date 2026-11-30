@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { API_BASE, api, type Job, type ModelMode, type ModelRouting } from "./api";
+import { MANAGED } from "./session";
 
 // ------------------------------------------------------------------ 数据加载
 export function useAsync<T>(fn: () => Promise<T>, deps: unknown[]) {
@@ -72,7 +73,7 @@ export function Providers({ children }: { children: ReactNode }) {
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === "fail" ? 9000 : 5000);
   }, []);
 
-  const routing = useAsync(() => api.modelRouting(), []);
+  const routing = useAsync(() => MANAGED ? Promise.resolve(null) : api.modelRouting(), []);
   const [pendingMode, setPendingMode] = useState<ModelMode | null>(null);
   const [routingError, setRoutingError] = useState<string | null>(null);
   const chooseMode = async (mode: ModelMode) => {
@@ -168,6 +169,22 @@ export function useJobStream(id: string | null) {
     if (!id) return;
     setLines([]);
     setJob(null);
+    if (MANAGED) {
+      let stopped = false;
+      let timer: number | undefined;
+      async function read(currentId: string) {
+        try {
+          const current = await api.job(currentId);
+          if (stopped) return;
+          setJob(current);
+          setLines(current.lines ?? []);
+          if (!["running", "queued"].includes(current.status)) return;
+        } catch { if (stopped) return; }
+        timer = window.setTimeout(() => void read(currentId), 2000);
+      }
+      void read(id);
+      return () => { stopped = true; window.clearTimeout(timer); };
+    }
     let es: EventSource | null = null;
     let received = 0;          // 服务端已发来的行数：断线重连时从这里接着收（?from=）
     let finished = false;

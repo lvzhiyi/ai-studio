@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 from . import storyboard as sbmod
 from . import subtitle, video
+from .artifacts import artifact_path
 from .comfy import ComfyClient
 from .config import ROOT
 
@@ -28,7 +29,10 @@ def _log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
-def project_dir(sb: dict) -> Path:
+def project_dir(sb: dict, sb_path: Path) -> Path:
+    # Agent 分镜按运行文件隔离产物；改显示标题不会改变目录。旧分镜仍按标题查找。
+    if re.fullmatch(r"agent-run-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", sb_path.stem):
+        return ROOT / "output" / "agent" / sb_path.stem
     return ROOT / "output" / _slug(sb["title"])
 
 
@@ -37,7 +41,7 @@ def run(sb_path: Path, cfg: dict, only: str | None = None, force: bool = False, 
     from .metrics import Metrics
 
     sb = sbmod.load(sb_path)
-    out = project_dir(sb)
+    out = project_dir(sb, sb_path)
     (out / "images").mkdir(parents=True, exist_ok=True)
     (out / "audio").mkdir(parents=True, exist_ok=True)
     shutil.copy(sb_path, out / "storyboard.json")
@@ -84,6 +88,10 @@ def _images(sb: dict, out: Path, cfg: dict, force: bool, m, free_after: bool) ->
     from .comfy import make_editor
     from .qa import produce_images
 
+    if not force and all((out / "images" / f"{sbmod.shot_name(s)}.png").exists() for s in sb["shots"]):
+        _log("出图：复用已完成的镜头")
+        return
+
     comfy = ComfyClient(cfg["comfy"])
     source = "本地" if urlsplit(comfy.url).hostname in {"localhost", "127.0.0.1", "::1"} else "远程"
     _log(f"出图引擎：{source} ComfyUI｜文生图工作流 {comfy.profile}")
@@ -106,7 +114,8 @@ def _audio(sb: dict, out: Path, cfg: dict, force: bool, m) -> None:
     for i, s in enumerate(todo, 1):
         t0 = time.time()
         path = out / "audio" / f"{sbmod.shot_name(s)}.wav"
-        voice.say(s["line"], path, voice=s.get("voice"), instruct=s.get("emotion"))
+        with artifact_path(path) as temp:
+            voice.say(s["line"], temp, voice=s.get("voice"), instruct=s.get("emotion"))
         sec = time.time() - t0
         m.event("tts", shot=sbmod.shot_name(s), voice=s.get("voice") or "默认", chars=len(s["line"]),
                 sec=round(sec, 2), audio_sec=round(_duration(path), 2))
@@ -177,7 +186,8 @@ def _i2v(sb: dict, out: Path, cfg: dict, timeline: list[dict], force: bool, m, s
         img, clip = out / "images" / f"{name}.png", clips / f"{name}.mp4"
         frames = i2v.frames_for(dur.get(name, 2.0), fps, max_frames)
         seed = int(icfg.get("seed") or s.get("seed") or 42)  # --seed 覆盖 > 镜头自己的 seed > 42
-        r = engine.generate(img, i2v.build_prompt(s, sb["characters"]), frames, clip, seed=seed)
+        with artifact_path(clip) as temp:
+            r = engine.generate(img, i2v.build_prompt(s, sb["characters"]), frames, temp, seed=seed)
         ev = {"shot": name, "sec": r["sec"], "frames": frames, "video_sec": round(frames / fps, 2), "seed": seed,
               "peak_gb": r["peak_gb"], "motion": bool(s.get("motion"))}
         msg = ""
@@ -214,12 +224,15 @@ def _save_i2v_result(clips: Path, name: str, ev: dict, prompt: str) -> None:
 def _subtitle(timeline: list[dict], out: Path, cfg: dict) -> None:
     lines = [(t["start"], t["start"] + t["speech"], t["line"]) for t in timeline if t["line"] and t["speech"]]
     srt = subtitle.build_srt(lines, cfg["subtitle"].get("max_chars", 16))
-    (out / "subtitles.srt").write_text(srt, encoding="utf-8")
+    with artifact_path(out / "subtitles.srt") as temp:
+        temp.write_text(srt, encoding="utf-8")
     _log("字幕：subtitles.srt 已生成")
 
 
 def _video(timeline: list[dict], out: Path, cfg: dict) -> None:
     if not video.has_ffmpeg():
+        if out.parent.name == "agent":
+            raise RuntimeError("缺少 ffmpeg，无法生成预览视频")
         _log("没找到 ffmpeg，跳过预览视频（brew install ffmpeg）")
         return
     clips_dir = out / "_clips"
@@ -240,8 +253,11 @@ def _video(timeline: list[dict], out: Path, cfg: dict) -> None:
         else:
             _log(f"  镜头 {t['name']} 没有图片，跳过")
     if clips:
-        video.concat(clips, out / "subtitles.srt", out / "preview.mp4")
+        with artifact_path(out / "preview.mp4") as temp:
+            video.concat(clips, out / "subtitles.srt", temp)
         _log(f"预览视频：preview.mp4 已生成（{moving}/{len(clips)} 个镜头是动态的；字幕是软字幕，播放器里可开关）")
+    elif out.parent.name == "agent":
+        raise RuntimeError("没有可用镜头，无法生成预览视频")
     shutil.rmtree(clips_dir, ignore_errors=True)
 
 

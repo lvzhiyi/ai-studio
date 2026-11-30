@@ -2,6 +2,7 @@ import { useState } from "react";
 import { api, fmtTime } from "../api";
 import { go, href, useAsync, useOnProjectJobFinished, useToast } from "../hooks";
 import { Empty, ErrorBox, Field, Loading } from "../components/ui";
+import { MANAGED } from "../session";
 
 export function Projects() {
   const { data, error, reload } = useAsync(() => api.storyboards(), []);
@@ -12,13 +13,13 @@ export function Projects() {
       <div className="page-head">
         <h1>项目</h1>
         <div className="row">
-          <button className="btn" onClick={() => setCreating(!creating)}>新建空白分镜表</button>
-          <a className="btn primary" href={href("scripts")}>从剧本拆分镜</a>
+          {!MANAGED && <button className="btn" onClick={() => setCreating(!creating)}>新建空白分镜表</button>}
+          <a className="btn primary" href={href("agent")}>从故事拆分镜</a>
         </div>
       </div>
       {creating ? <NewStoryboard onDone={() => setCreating(false)} /> : null}
       {error ? <ErrorBox error={error} onRetry={reload} /> : !data ? <Loading /> : !data.length ? (
-        <Empty title="还没有分镜表">在「剧本」里粘贴故事，按顶部模型模式拆成分镜；或者新建一张空白分镜表手写。</Empty>
+        <Empty title="还没有分镜表">在「短剧 Agent」里提交故事，生成分镜后会出现在这里。{!MANAGED && "也可以新建一张空白分镜表手写。"}</Empty>
       ) : (
         <div className="project-grid">
           {data.map((p) => {

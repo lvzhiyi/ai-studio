@@ -40,8 +40,7 @@ export class DramaRunService {
 
   /**
    * 调用前必须已经 tryStart。成功时返回要写进 `result` 事件的产物；
-   * 失败时先落盘再抛 ToolLoopError，由 SSE 层只把 code 写出去。
-   * 客户端取消时落成 cancelled 并正常返回，避免对已断开的响应再写 error。
+   * 中途保存已完成的拆分镜；仅服务关闭会中止，重启后从这份分镜续跑。
    */
   async execute(id: string, send: Send, signal: AbortSignal): Promise<RunResultBody | void> {
     const input = this.store.readInput(id);
@@ -49,6 +48,7 @@ export class DramaRunService {
 
     send('status', { status: 'running' });
     const bag = bagWithInput(input);
+    bag.storyboard = this.store.get(id)?.storyboard ?? undefined;
     const trace: ToolTrace[] = [];
     let outcome: LoopResult;
     try {
@@ -59,21 +59,21 @@ export class DramaRunService {
           send('tool', event);
           if (event.phase === 'end' && event.ok !== undefined && event.summary !== undefined) {
             trace.push({ name: event.name, ok: event.ok, summary: event.summary });
-            this.store.noteTools(id, trace);
+            this.store.noteTools(id, trace, bag.storyboard);
           }
         },
       });
     } catch (error) {
       const code = error instanceof ToolLoopError ? error.code : 'internal_error';
+      if (signal.aborted) return;
       this.persist(id, trace, bag, 'failed', code);
-      if (code === 'cancelled' || signal.aborted) return;
       throw error instanceof ToolLoopError ? error : new ToolLoopError(code);
     }
 
     if (!outcome.ok) {
       const code = outcome.errorCode ?? 'internal_error';
+      if (signal.aborted) return;
       this.persist(id, outcome.tools, bag, 'failed', code);
-      if (code === 'cancelled' || signal.aborted) return;
       throw new ToolLoopError(code);
     }
 
