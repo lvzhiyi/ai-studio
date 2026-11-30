@@ -12,12 +12,14 @@ import { Calibrate } from "./pages/Calibrate";
 import { History } from "./pages/History";
 import { Quick } from "./pages/Quick";
 import { Agent } from "./pages/Agent";
+import { Assets } from "./pages/Assets";
 import { MANAGED, SessionGate } from "./session";
 
 const NAV: [string, string, string][] = [
   ["", "总览", "◎"],
   ["agent", "短剧 Agent", "✦"],
   ["projects", "项目", "▤"],
+  ["assets", "资产库", "♙"],
   ["quick", "试一张图", "◐"],
   ["jobs", "任务", "≡"],
   ["history", "运行历史", "▥"],
@@ -44,21 +46,24 @@ function JobBar() {
   );
 }
 
-const MANAGED_PAGES = new Set(["agent", "projects", "p", "jobs"]);
+const MANAGED_PAGES = new Set(["agent", "projects", "p", "jobs", "assets"]);
 
 function App({ user, logout }: { user?: string; logout?: () => void }) {
   const route = useRoute();
   const [page, ...rest] = route;
   const oldScriptLink = page === "scripts";
+  const oldCharacterLink = page === "characters";
   useEffect(() => {
     if (oldScriptLink) window.location.replace(href("agent"));
-  }, [oldScriptLink]);
+    if (oldCharacterLink) window.location.replace(href("assets", "characters"));
+  }, [oldScriptLink, oldCharacterLink]);
   let body;
-  const selected = oldScriptLink ? "agent" : MANAGED && !page ? "projects" : page ?? "";
+  const selected = oldScriptLink ? "agent" : oldCharacterLink ? "assets" : MANAGED && !page ? "projects" : page ?? "";
   switch (selected) {
     case "": body = <Dashboard />; break;
     case "agent": body = <Agent id={oldScriptLink ? undefined : rest[0]} user={user} />; break;
     case "projects": body = <Projects />; break;
+    case "assets": body = <Assets tab={rest[0]} />; break;
     case "p": body = <ProjectPage file={rest[0]} tab={rest[1] || "shots"} />; break;
     case "quick": body = <Quick />; break;
     case "jobs": body = rest[0] ? <JobDetail id={rest[0]} /> : <Jobs />; break;

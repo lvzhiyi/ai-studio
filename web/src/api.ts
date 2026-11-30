@@ -1,4 +1,5 @@
 import { MANAGED, sessionResponse } from "./session";
+import { AGENT_BASE } from "./agent-api";
 
 export type ModelMode = "local" | "cloud" | "auto";
 export interface ModelRouting {
@@ -26,10 +27,16 @@ export interface StoryboardItem {
   cover: string | null;
 }
 
-export interface Character { name?: string; look: string; ref?: string }
+export interface Character { name?: string; look: string; ref?: string; library_id?: string }
+export type PortraitView = 'half' | 'full' | 'side' | 'close';
+export interface CharacterProfile { id: string; name: string; look: string; voice: string; emotion: string; portrait: string | null; portraits?: Record<PortraitView, string | null>; sample: string | null }
+export type CharacterFields = Pick<CharacterProfile, 'name' | 'look' | 'voice' | 'emotion'>;
+export interface SceneAsset { id: string; name: string; description: string }
+export interface VoiceAsset { id: string; name: string; voice: string; emotion: string; sample: string | null }
 export interface Shot {
   id: number | string; image: string; motion?: string; line?: string; voice?: string;
-  emotion?: string; seed?: number; duration?: number; characters?: string[];
+  emotion?: string; seed?: number; duration?: number; characters?: string[]; speaker?: string;
+  scene_id?: string; voice_id?: string;
 }
 export interface Storyboard {
   title: string; defaults?: Record<string, string>;
@@ -82,8 +89,8 @@ export class ApiError extends Error {}
 /** 接口地址前缀：留空为同源；前后端分开部署时用 VITE_API_BASE 指定。 */
 export const API_BASE = MANAGED ? "" : (import.meta.env.VITE_API_BASE ?? "").replace(/\/$/, "");
 
-async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
-  const r = await fetch(API_BASE + url, {
+async function req<T>(method: string, url: string, body?: unknown, base = API_BASE): Promise<T> {
+  const r = await fetch(base + url, {
     method,
     headers: body === undefined ? {} : { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -97,6 +104,10 @@ async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
 }
 
 const enc = encodeURIComponent;
+const library = '/api/characters/local';
+const assets = '/api/assets/local';
+export const VOICES = ["Vivian", "Serena", "Uncle_Fu", "Eric", "Dylan"];
+export const agentProjectId = (file: string) => /^agent-run-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.json$/.exec(file)?.[1];
 export const downloadUrl = (url: string) => `${url}${url.includes("?") ? "&" : "?"}download=1`;
 export const api = {
   overview: () => req<Overview>("GET", "/api/overview"),
@@ -108,9 +119,42 @@ export const api = {
   storyboards: () => req<StoryboardItem[]>("GET", "/api/storyboards"),
   newStoryboard: (file: string, title: string) => req<{ file: string }>("POST", "/api/storyboards", { file, title }),
   storyboard: (file: string) => req<{ file: string; data: Storyboard }>("GET", `/api/storyboards/${enc(file)}`),
-  saveStoryboard: (file: string, data: Storyboard) =>
-    req<{ file: string; data: Storyboard }>("PUT", `/api/storyboards/${enc(file)}`, { data }),
+  saveStoryboard: (file: string, data: Storyboard) => {
+    const id = agentProjectId(file);
+    return id ? req<{ file: string; data: Storyboard }>("PUT", `/runs/${id}/storyboard`, { data }, AGENT_BASE)
+      : req<{ file: string; data: Storyboard }>("PUT", `/api/storyboards/${enc(file)}`, { data });
+  },
   project: (file: string) => req<Project>("GET", `/api/projects/${enc(file)}`),
+  deleteProject: (file: string) => {
+    const id = agentProjectId(file);
+    return id ? req<{ deleted: boolean }>('DELETE', `/runs/${id}`, undefined, AGENT_BASE)
+      : req<{ deleted: boolean }>('DELETE', `/api/projects/${enc(file)}`);
+  },
+  characters: () => req<CharacterProfile[]>('GET', library),
+  saveCharacter: (data: CharacterFields, id?: string) => req<CharacterProfile>(id ? 'PUT' : 'POST', id ? `${library}/${enc(id)}` : library, data),
+  generateCharacter: (id: string, action: 'portrait' | 'sample', line?: string, view?: PortraitView | 'missing') =>
+    req<{ id: string; status: JobStatus }>('POST', `${library}/${enc(id)}/${action}${view ? `?view=${view}` : ''}`, { line }),
+  generateReferencePortrait: async (id: string, file: File, view: PortraitView | 'missing') => {
+    const response = await fetch(`${API_BASE}${library}/${enc(id)}/portrait-reference?view=${view}`, {
+      method: 'POST', headers: { 'Content-Type': file.type }, body: file,
+    });
+    sessionResponse(response.status);
+    if (!response.ok) {
+      if (response.status === 413) throw new ApiError('参考图不能超过 5 MB');
+      const data = await response.json().catch(() => null);
+      throw new ApiError(data?.message || data?.error || '参考图提交失败，请重试');
+    }
+    return response.json() as Promise<{ id: string; status: JobStatus }>;
+  },
+  characterJob: (id: string, job: string) => req<{ status: JobStatus }>('GET', `${library}/${enc(id)}/jobs/${enc(job)}`),
+  scenes: () => req<SceneAsset[]>('GET', `${assets}/scenes`),
+  voices: () => req<VoiceAsset[]>('GET', `${assets}/voices`),
+  saveScene: (data: Omit<SceneAsset, 'id'>, id?: string) =>
+    req<SceneAsset>(id ? 'PUT' : 'POST', `${assets}/scenes${id ? `/${enc(id)}` : ''}`, data),
+  saveVoice: (data: Omit<VoiceAsset, 'id' | 'sample'>, id?: string) =>
+    req<VoiceAsset>(id ? 'PUT' : 'POST', `${assets}/voices${id ? `/${enc(id)}` : ''}`, data),
+  generateVoiceSample: (id: string, line: string) => req<{ id: string }>('POST', `${assets}/voices/${enc(id)}/sample`, { line }),
+  voiceJob: (id: string, job: string) => req<{ status: JobStatus }>('GET', `${assets}/voices/${enc(id)}/jobs/${enc(job)}`),
   runReport: (file: string, run: string) => req<string>("GET", `/api/projects/${enc(file)}/runs/${enc(run)}`),
   redo: (file: string, kind: "image" | "audio" | "clip", shot: string) =>
     req<{ job: Job; archived: string | null }>("POST", `/api/projects/${enc(file)}/redo`, { kind, shot }),

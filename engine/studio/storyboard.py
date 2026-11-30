@@ -76,7 +76,9 @@ def render_prompt(shot: dict, characters: dict, ref_char: str | None = None) -> 
         if cid == ref_char:
             return f"the same person from the reference image ({look})"
         return look
-    return _PLACEHOLDER.sub(sub, shot["image"])
+    image = _PLACEHOLDER.sub(sub, shot["image"])
+    scene = shot.get('scene_description')
+    return f'{image}\nSetting: {scene}' if scene else image
 
 
 def shot_name(shot: dict) -> str:

@@ -43,7 +43,9 @@ from starlette.staticfiles import StaticFiles
 from .. import checks as checks_mod
 from ..config import ROOT, load_config
 from . import projects as P
-from .jobs import JobManager
+from . import characters as C
+from . import assets as A
+from .jobs import JobManager, ProjectBusy
 
 STATIC = Path(__file__).parent / "static"
 jobs: JobManager | None = None
@@ -69,6 +71,8 @@ def handle(fn):
             return await fn(request)
         except P.NotFound as e:
             return ok({"error": str(e)}, 404)
+        except ProjectBusy as e:
+            return ok({"error": str(e)}, 409)
         except (ValueError, KeyError, json.JSONDecodeError) as e:
             return ok({"error": str(e)}, 400)
         except Exception as e:  # noqa: BLE001
@@ -137,14 +141,136 @@ async def storyboard(request: Request):
     file = request.path_params["file"]
     if request.method == "PUT":
         body = await request.json()
-        return ok(P.write_storyboard(file, body["data"]))
+        if manager().busy(P.safe_name(file)):
+            raise ProjectBusy("请等待项目任务结束，再保存分镜")
+        data = body["data"]
+        scope = request.query_params.get('library', 'local')
+        C.resolve_bindings(scope, data)
+        A.resolve_bindings(scope, data)
+        return ok(P.write_storyboard(file, data, invalidate=True))
     return ok(P.read_storyboard(file))
 
 
 # ------------------------------------------------------------------ 项目
 @handle
 async def project(request: Request):
-    return ok(await asyncio.to_thread(P.project, request.path_params["file"]))
+    file = request.path_params["file"]
+    if request.method == 'DELETE':
+        name = P.safe_name(file)
+        manager().delete_project(name, lambda: P.delete_project(name))
+        return ok({'deleted': True})
+    return ok(await asyncio.to_thread(P.project, file))
+
+
+@handle
+async def characters(request: Request):
+    scope = request.path_params['scope']
+    if request.method == 'POST':
+        return ok(C.save(scope, await request.json()), 201)
+    return ok(C.list_profiles(scope))
+
+
+@handle
+async def character(request: Request):
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    data = await request.json()
+    project = C.job_project(scope, ident)
+    if manager().busy(project):
+        raise ProjectBusy('请先等待该角色的生成任务结束')
+    return ok(C.save(scope, data, ident))
+
+
+@handle
+async def character_job(request: Request):
+    scope, ident, action = (request.path_params[k] for k in ('scope', 'ident', 'action'))
+    if action not in ('portrait', 'portrait-reference', 'sample'):
+        raise P.NotFound('找不到该操作')
+    view = request.query_params.get('view', 'half')
+    if view not in (*C.PORTRAIT_VIEWS, 'missing') or (action == 'sample' and view != 'half'):
+        raise ValueError('无效的定妆照角度')
+    project = C.job_project(scope, ident)
+    if action == 'sample':
+        data = await request.json()
+    if action == 'portrait-reference':
+        content_type = request.headers.get('content-type', '')
+        if content_type not in C.REFERENCE_TYPES:
+            raise ValueError('仅支持 PNG、JPEG 或 WebP 参考图')
+        reference = bytearray()
+        async for chunk in request.stream():
+            if len(reference) + len(chunk) > C.MAX_REFERENCE_BYTES:
+                return ok({'error': '参考图不能超过 5 MB'}, 413)
+            reference.extend(chunk)
+    if manager().busy(project):
+        raise ProjectBusy('请先等待该角色的生成任务结束')
+    character = C.profile(scope, ident)
+    if view == 'missing' and all(character['portraits'].values()):
+        raise ValueError('定妆照已齐全，可单独重画')
+    if action == 'sample':
+        C.prepare_sample(scope, ident, data.get('line'))
+    needs_editor = action == 'portrait-reference' or (action == 'portrait' and (
+        (view == 'missing') or (view != 'half' and character['portrait'])
+    ))
+    if needs_editor:
+        edit = load_config().get('comfy', {}).get('edit')
+        if not edit or not edit.get('enabled', True):
+            return ok({'error': '出图服务未启用参考图工作流'}, 422)
+    if action == 'portrait-reference':
+        C.save_reference(C.pending_reference(scope, ident), reference, content_type)
+    label = '旁白测试' if action == 'sample' else ('补齐定妆照' if view == 'missing' else C.PORTRAIT_VIEWS[view][0])
+    job = manager().submit('character', ['character', scope, ident, action, '--view', view],
+                           f"{character['name']} · {label}", project)
+    return ok({'id': job.id, 'status': job.status}, 201)
+
+
+@handle
+async def character_job_status(request: Request):
+    scope, ident, job_id = (request.path_params[k] for k in ('scope', 'ident', 'job_id'))
+    return asset_job_status(job_id, C.job_project(scope, ident))
+
+
+def asset_job_status(job_id, owner):
+    try:
+        job = manager().get(job_id)
+    except KeyError:
+        raise P.NotFound('找不到该资产任务') from None
+    if job.project != owner:
+        raise P.NotFound('找不到该资产任务')
+    return ok({'id': job.id, 'status': job.status})
+
+
+@handle
+async def asset_library(request: Request):
+    scope, kind = (request.path_params[k] for k in ('scope', 'kind'))
+    if request.method == 'POST':
+        return ok(A.save(scope, kind, await request.json()), 201)
+    return ok(A.list_profiles(scope, kind))
+
+
+@handle
+async def save_asset(request: Request):
+    scope, kind, ident = (request.path_params[k] for k in ('scope', 'kind', 'ident'))
+    data = await request.json()
+    if kind == 'voices' and manager().busy(A.voice_job_project(scope, ident)):
+        raise ProjectBusy('请先等待试听任务结束')
+    return ok(A.save(scope, kind, data, ident))
+
+
+@handle
+async def voice_sample(request: Request):
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    data = await request.json()
+    owner = A.voice_job_project(scope, ident)
+    if manager().busy(owner):
+        raise ProjectBusy('请先等待试听任务结束')
+    A.prepare_sample(scope, ident, data.get('line') if isinstance(data, dict) else None)
+    job = manager().submit('voice-sample', ['voice-sample', scope, ident], '音色试听', owner)
+    return ok({'id': job.id, 'status': job.status}, 201)
+
+
+@handle
+async def voice_sample_status(request: Request):
+    scope, ident, job_id = (request.path_params[k] for k in ('scope', 'ident', 'job_id'))
+    return asset_job_status(job_id, A.voice_job_project(scope, ident))
 
 
 @handle
@@ -256,7 +382,7 @@ def build_job(body: dict) -> tuple[str, list[str], str, str | None]:
         if not (P.SCRIPT_DIR / script_file).exists():
             raise P.NotFound(f"剧本不存在：{script_file}")
         return kind, ["plan", f"screenplays/{script_file}", "--max-shots", str(int(o.get("max_shots", 12)))], \
-            f"拆分镜 · {script_file}", None
+            f"拆分镜 · {script_file}", f'{Path(script_file).stem}.json'
     if kind == "image":
         argv = ["image", str(o["prompt"])] + (["--seed", str(int(o["seed"]))] if o.get("seed") else [])
         return kind, argv, "试一张图", None
@@ -352,12 +478,20 @@ def create_app() -> Starlette:
         Route("/history", get_history),
         Route("/storyboards", storyboards, methods=["GET", "POST"]),
         Route("/storyboards/{file}", storyboard, methods=["GET", "PUT"]),
-        Route("/projects/{file}", project),
+        Route("/projects/{file}", project, methods=['GET', 'DELETE']),
         Route("/projects/{file}/runs/{run}", run_report),
         Route("/projects/{file}/subtitles.vtt", subtitles),
         Route("/projects/{file}/redo", redo, methods=["POST"]),
         Route("/projects/{file}/label", label, methods=["GET", "POST"]),
         Route("/scripts", scripts, methods=["GET", "POST"]), Route("/scripts/{file}", script),
+        Route('/characters/{scope}', characters, methods=['GET', 'POST']),
+        Route('/characters/{scope}/{ident}', character, methods=['PUT']),
+        Route('/characters/{scope}/{ident}/jobs/{job_id}', character_job_status),
+        Route('/characters/{scope}/{ident}/{action}', character_job, methods=['POST']),
+        Route('/assets/{scope}/{kind}', asset_library, methods=['GET', 'POST']),
+        Route('/assets/{scope}/{kind}/{ident}', save_asset, methods=['PUT']),
+        Route('/assets/{scope}/voices/{ident}/sample', voice_sample, methods=['POST']),
+        Route('/assets/{scope}/voices/{ident}/jobs/{job_id}', voice_sample_status),
         Route("/calibrations", calibrations),
         Route("/jobs", jobs_root, methods=["GET", "POST"]),
         Route("/jobs/{id}", job_detail), Route("/jobs/{id}/cancel", job_cancel, methods=["POST"]),

@@ -2,10 +2,14 @@ import { ValidationPipe } from '@nestjs/common';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { managedMode } from './auth/session';
 import type { Request, Response, NextFunction } from 'express';
+import { raw } from 'express';
 
 /** 应用级配置。main.ts 和端到端测试共用，保证测试跑的是线上同一套校验、跨域和代理设置。 */
 export function configureApp(app: NestExpressApplication): void {
   app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
+  app.use(/^\/api\/characters\/local\/[a-f0-9]{32}\/portrait-reference\/?$/, raw({
+    type: ['image/png', 'image/jpeg', 'image/webp'], limit: '5mb', inflate: false,
+  }));
 
   const origins = (process.env.CORS_ORIGINS ?? '')
     .split(',')
@@ -13,7 +17,7 @@ export function configureApp(app: NestExpressApplication): void {
     .filter(Boolean);
   if (!managedMode()) app.enableCors({
     origin: origins.length > 0 ? origins : true,
-    methods: ['GET', 'POST'],
+    methods: ['GET', 'POST', 'PUT', 'DELETE'],
     allowedHeaders: ['content-type', 'x-device-id'],
   });
   if (managedMode()) app.use((req: Request, res: Response, next: NextFunction) => {

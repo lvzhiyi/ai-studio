@@ -1,6 +1,7 @@
 import { MANAGED, sessionResponse } from "./session";
 
-const base = MANAGED ? "" : (import.meta.env.VITE_AGENT_API_BASE ?? (import.meta.env.DEV ? "" : "http://127.0.0.1:3000")).replace(/\/$/, "");
+export const AGENT_BASE = MANAGED ? "" : (import.meta.env.VITE_AGENT_API_BASE ?? (import.meta.env.DEV ? "" : "http://127.0.0.1:3000")).replace(/\/$/, "");
+const base = AGENT_BASE;
 
 export interface AgentRun {
   id: string;

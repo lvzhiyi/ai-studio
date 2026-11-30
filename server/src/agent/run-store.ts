@@ -1,7 +1,7 @@
 import { ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { EngineJobRef, EngineStep, EngineStoryboard, storyboardFileName } from './engine-port';
 import { ToolTrace } from './tool-loop';
@@ -185,7 +185,31 @@ export class RunStore {
   }
 
   async edit<T>(id: string, write: () => Promise<T>): Promise<T> {
-    if (this.editing.has(id) || this.runs.get(id)?.preview) throw new ConflictException('当前分镜不可编辑');
+    return this.mutate(id, async () => {
+      const result = await write();
+      const run = this.runs.get(id)!;
+      if (run.preview) this.save({ ...run, preview: null });
+      return result;
+    });
+  }
+
+  async remove(id: string, purge: () => Promise<unknown>): Promise<void> {
+    await this.mutate(id, async () => {
+      await purge();
+      if (this.dir) {
+        rmSync(join(this.dir, `${id}.json.tmp`), { force: true });
+        rmSync(join(this.dir, `${id}.json`), { force: true });
+      }
+      this.runs.delete(id);
+    });
+  }
+
+  private async mutate<T>(id: string, write: () => Promise<T>): Promise<T> {
+    const run = this.runs.get(id);
+    if (!run) throw new NotFoundException();
+    if (this.editing.has(id) || (run.preview && ['submitting', 'queued', 'running'].includes(run.preview.status))) {
+      throw new ConflictException('请等待项目任务结束后再操作');
+    }
     this.editing.add(id);
     try { return await write(); }
     finally { this.editing.delete(id); }

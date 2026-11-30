@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, ConflictException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
   ENGINE_STEPS,
@@ -73,6 +73,14 @@ export class StudioEngineAdapter implements EngineAdapter {
     if (result.status === 404) return null;
     if (!result.ok) this.fail('查询预览', result);
     return this.previewJob(result);
+  }
+
+  async deleteProject(file: string, signal: AbortSignal): Promise<void> {
+    const result = await this.send('DELETE', `/api/projects/${encodeURIComponent(file)}`, signal);
+    if (result.ok) return;
+    if (result.status === 409) throw new ConflictException('请先完成或取消任务，再删除项目');
+    if (result.status === 400) throw new BadRequestException('引擎无法确认项目素材的归属');
+    throw new BadGatewayException('引擎未完成删除，可以重试');
   }
 
   private previewJob(result: HttpResult): EnginePreviewJob {

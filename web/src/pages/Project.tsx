@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { api, downloadUrl, fmtSec, type Job, type Project, type ShotView } from "../api";
+import { agentProjectId, api, downloadUrl, fmtSec, type Job, type Project, type ShotView } from "../api";
 import { MANAGED } from "../session";
 import { go, href, useAsync, useJobStream, useJobs, useOnProjectJobFinished, useToast, useModelRouting } from "../hooks";
 import { ErrorBox, FaceScore, JobBadge, Loading, LogView, Markdown, Progress, Tabs, jobElapsed } from "../components/ui";
@@ -15,7 +15,9 @@ const TABS: [string, string][] = [
 export function ProjectPage({ file, tab }: { file: string; tab: string }) {
   const { data, error, reload } = useAsync(() => api.project(file), [file]);
   useOnProjectJobFinished(file, reload);
-  const { jobs } = useJobs();
+  const { jobs, refresh } = useJobs();
+  const toast = useToast();
+  const [deleting, setDeleting] = useState(false);
   const busy = jobs.find((j) => j.project === file && (j.status === "running" || j.status === "queued"));
 
   if (error) return <ErrorBox error={error} onRetry={reload} />;
@@ -29,17 +31,24 @@ export function ProjectPage({ file, tab }: { file: string; tab: string }) {
           <h1>{p.title}</h1>
           <div className="muted small">{p.file} · {p.shots.length} 个镜头 · 输出在 {p.dir}/</div>
         </div>
-        {busy ? (
-          <a className="busy" href={href("jobs", busy.id)}><JobBadge status={busy.status} /> {busy.title} {busy.status === "running" ? jobElapsed(busy) : ""}</a>
-        ) : null}
+        <div className="row wrap">
+          {busy && <a className="busy" href={href("jobs", busy.id)}><JobBadge status={busy.status} /> {busy.title}</a>}
+          <button className="btn danger" disabled={!!busy || !!p.storyboard_locked || deleting} onClick={async () => {
+            if (!confirm(`永久删除「${p.title}」？此操作会清理项目的剧本、分镜、生成素材和任务记录，无法撤销。角色库会保留。`)) return;
+            setDeleting(true);
+            try { await api.deleteProject(file); refresh(); go("projects"); toast("项目已删除", "ok"); }
+            catch (e) { toast((e as Error).message, "fail"); }
+            finally { setDeleting(false); }
+          }}>{deleting ? "删除中…" : "删除项目"}</button>
+        </div>
       </div>
       <Tabs tabs={MANAGED ? TABS.filter(([key]) => key !== "label") : TABS} active={tab} onChange={(k) => go("p", file, k)} />
       {tab === "shots" && <ShotWall p={p} />}
-      {tab === "generate" && (MANAGED
-        ? <a className="btn primary" href={href("agent", file.slice("agent-run-".length, -".json".length))}>打开 Agent · 确认或重试预览</a>
+      {tab === "generate" && (agentProjectId(file)
+        ? <a className="btn primary" href={href("agent", agentProjectId(file)!)}>打开 Agent · 确认或重试预览</a>
         : <Generate p={p} />)}
-      {tab === "edit" && (MANAGED && p.storyboard_locked
-        ? <p className="muted">确认预览后分镜已锁定；请从 Agent 新建一轮来修改。</p>
+      {tab === "edit" && (busy || p.storyboard_locked
+        ? <p className="muted">生成期间分镜已锁定；任务结束后可以修改。</p>
         : <StoryboardEditor file={file} onSaved={reload} />)}
       {tab === "cast" && <Cast p={p} />}
       {tab === "preview" && <Preview p={p} />}

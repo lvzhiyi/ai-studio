@@ -98,6 +98,7 @@ function Run({ id }: { id: string }) {
         if (controller.signal.aborted) return;
         setRun(next);
         setReadError("");
+        if (next.preview?.status !== "succeeded") setProject(null);
         if (next.preview?.status === "succeeded") {
           const result = await api.project(next.file);
           if (controller.signal.aborted) return;
@@ -147,7 +148,7 @@ function Run({ id }: { id: string }) {
         {preview?.status === "running" && preview.progress ? ` · ${preview.progress.join("/")}` : ""}
       </div>
       {preview?.jobId && <a href={href("jobs", preview.jobId)}>查看任务详情</a>}
-      {preview && run && <a href={href("p", run.file, "shots")}>打开项目</a>}
+      {run?.status === "succeeded" && <a href={href("p", run.file, "shots")}>打开项目</a>}
       {runError && <ErrorBox error={FAILURES[runError] ?? "任务失败，请检查服务后重试。"} />}
       {(readError || error) && <ErrorBox error={readError || error} onRetry={refreshRun} />}
       {run?.status === "failed" && <button className="btn" disabled={busy} onClick={() => update((signal) => agentApi.retry(id, run.updatedAt, signal))}>重试拆分镜</button>}

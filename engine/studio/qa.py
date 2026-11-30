@@ -32,6 +32,8 @@ def ensure_cast(sb: dict, out: Path, comfy, faces, force: bool = False, metrics=
     refs: dict[str, Path] = {}
     cast_dir = out / "cast"
     for cid, c in sb["characters"].items():
+        if c.get('library_id') and not any(cid in shot['characters'] for shot in sb['shots']):
+            continue  # Voice-only roles do not need a generated face.
         if c.get("ref"):
             p = Path(c["ref"]).expanduser()
             p = p if p.is_absolute() else ROOT / p

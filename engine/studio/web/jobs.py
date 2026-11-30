@@ -75,7 +75,7 @@ class JobManager:
         self.order: list[str] = []
         self.requests: dict[str, Job] = {}
         self.q: "queue.Queue[str]" = queue.Queue()
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.proc: subprocess.Popen | None = None
         self.current: str | None = None
         JOBS_DIR.mkdir(parents=True, exist_ok=True)
@@ -116,6 +116,38 @@ class JobManager:
                 self._signal(signal.SIGINT)
                 threading.Timer(15, self._force_kill, args=(job_id,)).start()
         return job
+
+    def busy(self, project: str) -> bool:
+        with self.lock:
+            return any(self._belongs(j, project) and j.status in ('queued', 'running') for j in self.jobs.values())
+
+    @staticmethod
+    def _belongs(job: Job, project: str) -> bool:
+        if job.project == project:
+            return True
+        script = Path(project).with_suffix('.txt').name
+        return job.kind == 'plan' and f'screenplays/{script}' in job.argv
+
+    def delete_project(self, project: str, remove_files) -> None:
+        # An old worker may still hold the lock after the web process restarts.
+        with (JOBS_DIR / '.worker.lock').open('a') as gate:
+            try:
+                fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ProjectBusy('请等待当前执行中的任务结束，再删除项目') from None
+            with self.lock:
+                if self.busy(project):
+                    raise ProjectBusy('请先取消或完成该项目的排队任务')
+                remove_files()
+                for job in list(self.jobs.values()):
+                    if not self._belongs(job, project):
+                        continue
+                    for suffix in ('log', 'json', 'tmp'):
+                        (JOBS_DIR / f'{job.id}.{suffix}').unlink(missing_ok=True)
+                    del self.jobs[job.id]
+                    self.order.remove(job.id)
+                    if job.request_id:
+                        self.requests.pop(job.request_id, None)
 
     def _force_kill(self, job_id: str) -> None:
         if self.current == job_id and self.proc and self.proc.poll() is None:
@@ -261,3 +293,7 @@ def project_paths(path: Path) -> str:
         return str(path.resolve().relative_to(ROOT))
     except ValueError:
         return str(path)
+
+
+class ProjectBusy(Exception):
+    pass

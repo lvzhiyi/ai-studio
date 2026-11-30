@@ -13,6 +13,7 @@ dependencies = [
     "uvicorn",
     "mcp>=2.3.0",
     "httpx>=0.28.1",
+    "pillow>=11,<13",
 ]
 
 [project.scripts]

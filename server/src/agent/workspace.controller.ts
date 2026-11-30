@@ -1,16 +1,25 @@
-import { BadGatewayException, BadRequestException, Body, Controller, Get, NotFoundException, Param, Post, Put, Query, Req, Res, UseGuards } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, Body, ConflictException, Controller, Get, NotFoundException, Param, Post, Put, Query, Req, Res, UseGuards } from '@nestjs/common';
+import { createHash } from 'node:crypto';
 import { ConfigService } from '@nestjs/config';
 import { Throttle } from '@nestjs/throttler';
 import type { Response } from 'express';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { SessionGuard, type StudioRequest } from '../auth/session';
+import { managedMode, SessionGuard, type StudioRequest } from '../auth/session';
 import { RunStore } from './run-store';
 
 const FILE = /^agent-run-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.json$/;
 const MEDIA = /^(preview\.mp4|subtitles\.srt|images\/(?:_candidates\/)?[a-zA-Z0-9_-]+\.png|audio\/[a-zA-Z0-9_-]+\.wav|clips\/[a-zA-Z0-9_-]+\.mp4|cast\/[a-zA-Z0-9_-]+\.png)$/;
 const JOB_ID = /^\d{4}-\d{6}-[0-9a-f]{4,32}$/;
 const REPORT_ID = /^[a-zA-Z0-9_-]{1,80}$/;
+
+function portraitQuery(view: unknown) {
+  if (view === undefined) return '';
+  if (typeof view !== 'string' || !['half', 'full', 'side', 'close', 'missing'].includes(view)) {
+    throw new BadRequestException('无效的定妆照角度');
+  }
+  return `?view=${view}`;
+}
 
 interface EngineJob {
   id: string;
@@ -44,14 +53,114 @@ export class WorkspaceController {
   @Throttle({ default: { limit: 15, ttl: 60_000 } })
   save(@Req() req: StudioRequest, @Param('file') file: string, @Body() body: { data?: unknown }) {
     const run = this.projectRun(req, file);
-    return this.store.edit(run.id, () => this.json(`/api/storyboards/${file}`, 'PUT', { data: editableStoryboard(body?.data) }));
+    return this.store.edit(run.id, () => this.json(`/api/storyboards/${file}?library=${this.scope(req)}`, 'PUT', { data: editableStoryboard(body?.data) }));
+  }
+
+  @Put('runs/:id/storyboard')
+  @Throttle({ default: { limit: 15, ttl: 60_000 } })
+  saveRunStoryboard(@Req() req: StudioRequest, @Param('id') id: string, @Body() body: { data?: unknown }) {
+    return this.save(req, `agent-run-${id}.json`, body);
   }
 
   @Get('api/projects/:file')
   async project(@Req() req: StudioRequest, @Param('file') file: string) {
     const run = this.projectRun(req, file);
     const project = await this.json<Record<string, unknown>>(`/api/projects/${file}`);
-    return { ...project, storyboard_locked: !!run.preview };
+    return { ...project, storyboard_locked: !!run.preview && ['submitting', 'queued', 'running'].includes(run.preview.status) };
+  }
+
+  @Get('api/characters/local')
+  characters(@Req() req: StudioRequest) {
+    return this.json(`/api/characters/${this.scope(req)}`);
+  }
+
+  @Post('api/characters/local')
+  createCharacter(@Req() req: StudioRequest, @Body() body: unknown) {
+    return this.json(`/api/characters/${this.scope(req)}`, 'POST', body);
+  }
+
+  @Put('api/characters/local/:id')
+  saveCharacter(@Req() req: StudioRequest, @Param('id') id: string, @Body() body: unknown) {
+    return this.json(this.characterPath(req, id), 'PUT', body);
+  }
+
+  @Post('api/characters/local/:id/portrait-reference')
+  @Throttle({ default: { limit: 8, ttl: 60_000 } })
+  async referencePortrait(@Req() req: StudioRequest, @Param('id') id: string, @Query('view') view?: string) {
+    const path = this.characterPath(req, id);
+    const body: unknown = req.body;
+    const type = req.get('content-type') ?? '';
+    if (!Buffer.isBuffer(body) || !body.length || !['image/png', 'image/jpeg', 'image/webp'].includes(type)) {
+      throw new BadRequestException('请上传不超过 5 MB 的 PNG、JPEG 或 WebP 图片');
+    }
+    const response = await this.engine(`${path}/portrait-reference${portraitQuery(view)}`, {
+      method: 'POST', headers: { 'Content-Type': type }, body: new Uint8Array(body),
+    }, true);
+    return response.json();
+  }
+
+  @Post('api/characters/local/:id/:action')
+  generateCharacter(@Req() req: StudioRequest, @Param('id') id: string, @Param('action') action: string, @Body() body: unknown, @Query('view') view?: string) {
+    if (action !== 'portrait' && action !== 'sample') throw new NotFoundException();
+    return this.json(`${this.characterPath(req, id)}/${action}${portraitQuery(view)}`, 'POST', body);
+  }
+
+  @Get('api/characters/local/:id/jobs/:job')
+  characterJob(@Req() req: StudioRequest, @Param('id') id: string, @Param('job') job: string) {
+    if (!JOB_ID.test(job)) throw new NotFoundException();
+    return this.json(`${this.characterPath(req, id)}/jobs/${job}`);
+  }
+
+  @Get('files/_characters/:scope/:id/:asset')
+  characterMedia(@Req() req: StudioRequest, @Res() res: Response, @Param('scope') scope: string,
+    @Param('id') id: string, @Param('asset') asset: string) {
+    this.characterPath(req, id);
+    if (scope !== this.scope(req) || !/^(portrait(?:-full|-side|-close|-[a-f0-9]{64})?\.png|sample\.wav)$/.test(asset)) throw new NotFoundException();
+    return this.stream(req, res, `/files/_characters/${scope}/${id}/${asset}`, asset.endsWith('.wav') ? 'audio/wav' : 'image/png');
+  }
+
+  private characterPath(req: StudioRequest, id: string) {
+    if (!/^[a-f0-9]{32}$/.test(id)) throw new NotFoundException();
+    return `/api/characters/${this.scope(req)}/${id}`;
+  }
+
+  private scope(req: StudioRequest) { return managedMode() ? createHash('sha256').update(this.user(req)).digest('hex') : 'local'; }
+
+  @Get('api/assets/local/:kind')
+  assets(@Req() req: StudioRequest, @Param('kind') kind: string) {
+    return this.json(this.assetPath(req, kind));
+  }
+
+  @Post('api/assets/local/:kind')
+  createAsset(@Req() req: StudioRequest, @Param('kind') kind: string, @Body() body: unknown) {
+    return this.json(this.assetPath(req, kind), 'POST', body);
+  }
+
+  @Put('api/assets/local/:kind/:id')
+  saveAsset(@Req() req: StudioRequest, @Param('kind') kind: string, @Param('id') id: string, @Body() body: unknown) {
+    return this.json(this.assetPath(req, kind, id), 'PUT', body);
+  }
+
+  @Post('api/assets/local/voices/:id/sample')
+  voiceSample(@Req() req: StudioRequest, @Param('id') id: string, @Body() body: unknown) {
+    return this.json(`${this.assetPath(req, 'voices', id)}/sample`, 'POST', body);
+  }
+
+  @Get('api/assets/local/voices/:id/jobs/:job')
+  voiceJob(@Req() req: StudioRequest, @Param('id') id: string, @Param('job') job: string) {
+    if (!JOB_ID.test(job)) throw new NotFoundException();
+    return this.json(`${this.assetPath(req, 'voices', id)}/jobs/${job}`);
+  }
+
+  @Get('files/_assets/:scope/voices/:id/sample.wav')
+  voiceMedia(@Req() req: StudioRequest, @Res() res: Response, @Param('scope') scope: string, @Param('id') id: string) {
+    if (scope !== this.scope(req) || !/^[a-f0-9]{32}$/.test(id)) throw new NotFoundException();
+    return this.stream(req, res, `/files/_assets/${scope}/voices/${id}/sample.wav`, 'audio/wav');
+  }
+
+  private assetPath(req: StudioRequest, kind: string, id?: string) {
+    if ((kind !== 'scenes' && kind !== 'voices') || (id !== undefined && !/^[a-f0-9]{32}$/.test(id))) throw new NotFoundException();
+    return `/api/assets/${this.scope(req)}/${kind}${id ? `/${id}` : ''}`;
   }
 
   @Get('api/projects/:file/runs/:run')
@@ -111,7 +220,7 @@ export class WorkspaceController {
 
   private projectRun(req: StudioRequest, file: string) {
     const id = FILE.exec(file)?.[1];
-    const run = id ? this.store.owned(id, this.user(req)) : undefined;
+    const run = id ? this.store.owned(id, req.studioUser) : undefined;
     if (!run || run.file !== file || run.status !== 'succeeded') throw new NotFoundException();
     return run;
   }
@@ -131,7 +240,7 @@ export class WorkspaceController {
     return response.json() as Promise<T>;
   }
 
-  private async engine(path: string, init?: RequestInit): Promise<globalThis.Response> {
+  private async engine(path: string, init?: RequestInit, referenceUpload = false): Promise<globalThis.Response> {
     const base = this.config.get('ENGINE_BASE_URL', 'http://127.0.0.1:8780').replace(/\/+$/, '');
     let response: globalThis.Response;
     try {
@@ -140,8 +249,17 @@ export class WorkspaceController {
       throw new BadGatewayException('执行引擎暂不可用');
     }
     if (response.ok) return response;
+    if (referenceUpload && response.status === 400) {
+      await response.body?.cancel();
+      throw new BadRequestException('无法读取参考图，请上传最长边不超过 4096 像素的静态 PNG、JPEG 或 WebP 图片');
+    }
+    if (referenceUpload && response.status === 422) {
+      await response.body?.cancel();
+      throw new BadRequestException('出图服务未启用参考图工作流');
+    }
     await response.body?.cancel();
     if (response.status === 404) throw new NotFoundException();
+    if (response.status === 409) throw new ConflictException('请等待相关任务结束后再操作');
     if (response.status === 416) return response;
     if (response.status === 400) throw new BadRequestException('引擎拒绝了该请求，请检查分镜格式');
     throw new BadGatewayException('执行引擎暂不可用');
@@ -196,7 +314,9 @@ function editableStoryboard(value: unknown) {
   const characters = Object.fromEntries(characterEntries.map(([id, character]) => {
     if (!/^[A-Za-z_][A-Za-z0-9_]{0,39}$/.test(id) || id === '__proto__') throw new BadRequestException('角色编号不正确');
     const c = object(character);
-    return [id, { name: text(c.name, 80, true), look: text(c.look, 2000) }];
+    const library_id = text(c.library_id, 32, true);
+    if (library_id !== undefined && (!/^[a-f0-9]{32}$/.test(library_id) || id !== `role_${library_id}`)) throw new BadRequestException('角色库绑定不正确');
+    return [id, { name: text(c.name, 80, true), look: text(c.look, 2000), library_id }];
   }));
   if (!Array.isArray(data.shots) || !data.shots.length || data.shots.length > 60) throw new BadRequestException('镜头数须在 1–60 之间');
   const ids = new Set<number>();
@@ -217,7 +337,14 @@ function editableStoryboard(value: unknown) {
     if (seed !== undefined && (typeof seed !== 'number' || !Number.isSafeInteger(seed) || seed < 0)) {
       throw new BadRequestException('种子须为非负整数');
     }
-    return { id, duration, seed, characters: cast, image: text(s.image, 4000), motion: text(s.motion, 2000, true),
+    const speaker = text(s.speaker, 40, true);
+    if (speaker !== undefined && (!Object.hasOwn(characters, speaker) || !characters[speaker].library_id)) throw new BadRequestException('旁白角色不正确');
+    const scene_id = text(s.scene_id, 32, true);
+    const voice_id = text(s.voice_id, 32, true);
+    if ([scene_id, voice_id].some((id) => id !== undefined && !/^[a-f0-9]{32}$/.test(id)) || (voice_id && speaker)) {
+      throw new BadRequestException('场景或音色绑定不正确');
+    }
+    return { id, duration, seed, characters: cast, speaker, scene_id, voice_id, image: text(s.image, 4000), motion: text(s.motion, 2000, true),
       line: text(s.line, 1000, true), voice: text(s.voice, 80, true), emotion: text(s.emotion, 300, true) };
   });
   return { title: text(data.title, 80), defaults: { voice: text(object(data.defaults ?? {}).voice, 80, true) }, characters, shots };

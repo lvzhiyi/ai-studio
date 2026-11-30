@@ -6,18 +6,23 @@
 from __future__ import annotations
 
 import json
+import csv
 import re
+import shlex
+import shutil
 import time
 from pathlib import Path
 
 from .. import storyboard as sbmod
 from ..config import ROOT
 from ..pipeline import project_dir
+from ..artifacts import artifact_path
 
 SB_DIR = ROOT / "storyboards"
 SCRIPT_DIR = ROOT / "screenplays"
 OUTPUT = ROOT / "output"
 _SAFE = re.compile(r"^[\w\-\u4e00-\u9fff.]+$")
+AGENT_FILE = re.compile(r"agent-run-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.json")
 
 
 class NotFound(Exception):
@@ -39,6 +44,74 @@ def sb_path(file: str) -> Path:
     if not p.exists():
         raise NotFound(f"分镜表不存在：{file}")
     return p
+
+
+def _legacy_dir(path: Path) -> Path:
+    try:
+        return project_dir(sbmod.load(path), path)
+    except (ValueError, KeyError, TypeError):
+        raw = _json(path, {})
+        title = raw.get('title') if isinstance(raw, dict) else None
+        return project_dir({'title': title if isinstance(title, str) else path.stem}, path)
+
+
+def _check_legacy_directory(path: Path, out: Path) -> None:
+    if out.parent != OUTPUT or out.name.casefold() in {'.', '..', 'agent'} or out.name.startswith('_'):
+        raise ValueError('该旧项目的目录与系统目录重叠')
+    for other in SB_DIR.glob('*.json'):
+        if other == path or AGENT_FILE.fullmatch(other.name):
+            continue
+        other_dir = _legacy_dir(other)
+        if other_dir == out or (other_dir.exists() and out.exists() and other_dir.samefile(out)):
+            raise ValueError('两个旧项目共用素材目录，请先分离素材')
+
+
+def delete_project(file: str) -> None:
+    """Called under the queue's write lock; an Agent deletion can safely be retried."""
+    name = safe_name(file)
+    path = SB_DIR / name
+    agent = AGENT_FILE.fullmatch(name) is not None
+    if not path.exists() and not agent:
+        raise NotFound("找不到该项目")
+    if path.is_symlink():
+        raise ValueError("不能从网页删除链接指向的项目")
+    out = OUTPUT / 'agent' / path.stem if agent else _legacy_dir(path)
+    if out.is_symlink() or out.parent.is_symlink() or not out.resolve().is_relative_to(OUTPUT.resolve()):
+        raise ValueError("无法确认项目素材目录的归属")
+    if out.exists() and not out.is_dir():
+        raise ValueError("项目素材路径不是目录")
+    if not agent:
+        _check_legacy_directory(path, out)
+    if out == OUTPUT:
+        raise ValueError("无法确认项目素材目录的归属")
+
+    history = OUTPUT / 'runs.csv'
+    if history.exists():
+        with history.open(encoding='utf-8', newline='') as source:
+            reader = csv.DictReader(source)
+            fields = reader.fieldnames
+            rows = [row for row in reader if not _command_mentions(row.get('command', ''), name)]
+        if fields:
+            with artifact_path(history) as temp, temp.open('w', encoding='utf-8', newline='') as dest:
+                writer = csv.DictWriter(dest, fieldnames=fields)
+                writer.writeheader()
+                writer.writerows(rows)
+    if out.exists():
+        shutil.rmtree(out)
+    if not agent:
+        (SCRIPT_DIR / f'{path.stem}.txt').unlink(missing_ok=True)
+    (SB_DIR / f'.{name}.tmp').unlink(missing_ok=True)
+    path.unlink(missing_ok=True)
+
+
+def _command_mentions(command: str, file: str) -> bool:
+    # The legacy CLI joined argv without quoting; the board may contain spaces in its absolute parent path.
+    try:
+        if any(arg in (f'storyboards/{file}', str(SB_DIR / file)) for arg in shlex.split(command)):
+            return True
+    except ValueError:
+        pass
+    return re.search(r'(?:^|\s)' + re.escape(str(SB_DIR / file)) + r'(?=\s|$)', command) is not None
 
 
 def file_url(path: Path) -> str | None:
@@ -97,7 +170,7 @@ def read_storyboard(file: str) -> dict:
     return {"file": p.name, "data": raw}
 
 
-def write_storyboard(file: str, data: dict, create: bool = False) -> dict:
+def write_storyboard(file: str, data: dict, create: bool = False, invalidate: bool = False) -> dict:
     """先写临时文件，用和命令行一样的 storyboard.load 校验，通过了再替换。"""
     name = safe_name(file)
     p = SB_DIR / name
@@ -109,11 +182,43 @@ def write_storyboard(file: str, data: dict, create: bool = False) -> dict:
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     try:
         sbmod.load(tmp)
+        if invalidate and p.exists() and _json(p, None) != data:
+            old = _json(p, {})
+            # Confirmed previews and changed library bindings must not reuse stale assets.
+            out = _legacy_dir(p)
+            if AGENT_FILE.fullmatch(name) or (out / 'preview.mp4').exists() or _uses_library(data) or _uses_library(old):
+                if not AGENT_FILE.fullmatch(name):
+                    _check_legacy_directory(p, out)
+                _archive_generated(out)
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
     tmp.replace(p)
     return read_storyboard(name)
+
+
+def _uses_library(data) -> bool:
+    chars = data.get('characters') if isinstance(data, dict) else None
+    if isinstance(chars, dict) and any(isinstance(c, dict) and c.get('library_id') for c in chars.values()):
+        return True
+    shots = data.get('shots') if isinstance(data, dict) else None
+    return isinstance(shots, list) and any(isinstance(s, dict) and (s.get('scene_id') or s.get('voice_id')) for s in shots)
+
+
+def _archive_generated(out: Path) -> None:
+    from uuid import uuid4
+
+    parts = out.relative_to(OUTPUT).parts
+    internal = parts and (parts[0].startswith('_') or (parts[0].casefold() == 'agent' and len(parts) != 2))
+    if internal or out.is_symlink() or (out / '_history').is_symlink() or not out.resolve().is_relative_to(OUTPUT.resolve()) or out.resolve() == OUTPUT.resolve():
+        raise ValueError('无法确认旧素材目录')
+    archive = out / '_history' / f'edit-{uuid4().hex}'
+    files = ('images', 'audio', 'clips', 'cast', 'preview.mp4', 'subtitles.srt', 'timeline.json', 'qa.json', 'qa_report.md', 'i2v.json')
+    for name in files:
+        source = out / name
+        if source.exists():
+            archive.mkdir(parents=True, exist_ok=True)
+            source.replace(archive / name)
 
 
 def new_storyboard(file: str, title: str) -> dict:

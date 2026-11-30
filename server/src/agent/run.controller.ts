@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, Logger, NotFoundException, Param, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, Logger, NotFoundException, Param, Post, Req, Res, UseGuards } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Response } from 'express';
@@ -7,6 +7,7 @@ import { RunInput, RunStore } from './run-store';
 import { pipeRun } from './run-sse';
 import { RunWorker } from './run-worker';
 import { SessionGuard, type StudioRequest } from '../auth/session';
+import { StudioEngineAdapter } from './studio-engine.adapter';
 
 @Controller('runs')
 @UseGuards(SessionGuard)
@@ -16,6 +17,7 @@ export class RunController {
   constructor(
     private readonly store: RunStore,
     private readonly worker: RunWorker,
+    private readonly engine: StudioEngineAdapter,
   ) {}
 
   @Post()
@@ -31,6 +33,14 @@ export class RunController {
   @Throttle({ default: { limit: 120, ttl: 60_000 } })
   get(@Param('id') id: string, @Req() req: StudioRequest) {
     return this.worker.reconcile(this.requireRun(id, req.studioUser));
+  }
+
+  @Delete(':id')
+  async remove(@Param('id') id: string, @Req() req: StudioRequest) {
+    const run = this.requireRun(id, req.studioUser);
+    if (run.status !== 'succeeded' || run.file !== `agent-run-${id}.json`) throw new NotFoundException();
+    await this.store.remove(id, () => this.engine.deleteProject(run.file, this.worker.shutdownSignal));
+    return { deleted: true };
   }
 
   @Post(':id/retry')

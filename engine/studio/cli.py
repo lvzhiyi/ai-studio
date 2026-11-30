@@ -219,6 +219,20 @@ def cmd_web(cfg: dict, args) -> int:
     return 0
 
 
+def cmd_character(cfg: dict, args) -> int:
+    from .web.characters import generate
+
+    generate(cfg, args.scope, args.id, args.action, args.view)
+    return 0
+
+
+def cmd_voice_sample(cfg: dict, args) -> int:
+    from .web.assets import generate_sample
+
+    generate_sample(cfg, args.scope, args.id)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="studio", description="本地 AI 短剧生产线")
     p.add_argument("--llm-mode", choices=["local", "cloud", "auto"], help="拆分镜/看图：仅本地、仅云端或自动兜底")
@@ -258,6 +272,16 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--host", default="127.0.0.1", help="只给本机用；局域网访问改成 0.0.0.0")
     s.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
 
+    s = sub.add_parser('character', help='生成角色库定妆照或旁白')
+    s.add_argument('scope')
+    s.add_argument('id')
+    s.add_argument('action', choices=['portrait', 'portrait-reference', 'sample'])
+    s.add_argument('--view', choices=['half', 'full', 'side', 'close', 'missing'], default='half')
+
+    s = sub.add_parser('voice-sample', help='生成资产库音色试听')
+    s.add_argument('scope')
+    s.add_argument('id')
+
     s = sub.add_parser("runs", help="查看运行历史（耗时、通过率）")
     s.add_argument("--project", help="只看某个项目（分镜表里的 title）")
     s.add_argument("-n", type=int, default=15, help="显示最近几次")
@@ -292,7 +316,8 @@ def main(argv: list[str] | None = None) -> int:
         label = {"local": "仅本地", "cloud": "仅云端", "auto": "本地优先、云端兜底"}.get(mode, "未知模式")
         print(f"[{time.strftime('%H:%M:%S')}] 模型路由：{label}（用于拆分镜和看图质检；出图由 ComfyUI 执行）", flush=True)
     handler = {"check": cmd_check, "image": cmd_image, "plan": cmd_plan, "import": cmd_import, "run": cmd_run,
-               "cast": cmd_cast, "qa": cmd_qa, "calibrate": cmd_calibrate, "label": cmd_label, "runs": cmd_runs, "i2v": cmd_i2v, "web": cmd_web}[args.cmd]
+               "cast": cmd_cast, "qa": cmd_qa, "calibrate": cmd_calibrate, "label": cmd_label, "runs": cmd_runs,
+               "i2v": cmd_i2v, "web": cmd_web, 'character': cmd_character, 'voice-sample': cmd_voice_sample}[args.cmd]
     try:
         return handler(cfg, args)
     except KeyboardInterrupt:

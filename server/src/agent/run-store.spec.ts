@@ -103,4 +103,28 @@ describe('RunStore', () => {
       rmSync(dir, { recursive: true });
     }
   });
+
+  it('执行中不能编辑或删除，结束后编辑可重新确认，删除失败可重试', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'studio-run-remove-'));
+    try {
+      const config = new ConfigService({ RUN_DATA_DIR: dir });
+      const store = new RunStore(config);
+      const run = store.create(input(''));
+      store.finish(run.id, { status: 'succeeded', tools: [] });
+      const preview = store.requestPreview(run.id).preview!;
+      const purge = jest.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(undefined);
+      await expect(store.remove(run.id, purge)).rejects.toMatchObject({ status: 409 });
+      expect(purge).not.toHaveBeenCalled();
+      store.updatePreview(run.id, { ...preview, status: 'succeeded' });
+      await expect(store.edit(run.id, async () => true)).resolves.toBe(true);
+      expect(store.get(run.id)?.preview).toBeNull();
+      await expect(store.remove(run.id, purge)).rejects.toThrow('offline');
+      expect(new RunStore(config).get(run.id)).toBeDefined();
+      await store.remove(run.id, purge);
+      expect(new RunStore(config).get(run.id)).toBeUndefined();
+      await expect(store.remove(run.id, purge)).rejects.toMatchObject({ status: 404 });
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
+  });
 });
