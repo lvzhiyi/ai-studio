@@ -19,6 +19,7 @@ export default defineConfig(({ mode }) => {
     server: {
       port: 5173,
       proxy: {
+        "/api/vlogs": { target: env.VITE_AGENT_PROXY_TARGET || "http://127.0.0.1:3000", changeOrigin: true },
         "/api": { target, changeOrigin: true },
         "/files": { target, changeOrigin: true },
         "/runs": { target: env.VITE_AGENT_PROXY_TARGET || "http://127.0.0.1:3000", changeOrigin: true },

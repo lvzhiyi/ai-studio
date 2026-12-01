@@ -21,6 +21,14 @@ web ──REST + SSE──▶ server ──HTTP──▶ engine ──▶ ComfyU
 
 Web 的「短剧 Agent」把故事交给 server 拆分镜，用户审阅并保存修改后才由 server 提交预览。旧控制台和素材读取仍走 engine 的本机接口（`127.0.0.1:8780`）。各阶段怎么过渡见 [架构说明](docs/architecture.md)。
 
+## 角色 Vlog
+
+在「项目 → 新建角色 Vlog」选择已有角色。新建一期时，文本模型结合角色资料、记忆和资产库场景，以主角第一人称生成三个故事。可以补充灵感，也可以输入 `@` 指定场景。从三个故事中选一个，再让模型生成节拍；镜头类型、顺序和配比由模型根据故事决定。你可以编辑每段的画面、动作、台词和环境音。当前视频模型支持每段 4–5 秒。保存节拍后可逐段生成或重做，再合成、预览并下载竖屏 MP4。露脸片段使用旁白，暂不做口型同步。合成成功后，后台自动记录该期的新事件，关页也能记录。「角色记忆」可展开查看和纠错。
+
+可用 `VLOG_LLM_BASE_URL` 和 `VLOG_LLM_MODEL` 为 Vlog 指定独立的 OpenAI 兼容文本模型。Docker 内访问 Mac 上的 LM Studio 时，地址设为 `http://host.docker.internal:1234/v1`；端点需要鉴权时再设 `VLOG_LLM_API_KEY`。未设置独立地址时，Vlog 沿用 `LLM_*` 配置。生成候选故事需要可用的文本模型。
+
+项目与 `character_diary.json` 默认保存在 `RUN_DATA_DIR` 下的 `vlog/`，也可指定 `VLOG_DATA_DIR`。Docker 重建时应保留对应的数据卷。详见[首版方案](docs/superpowers/specs/2026-11-30-character-vlog-design.md)。
+
 ## 本地运行
 
 ### 资产库

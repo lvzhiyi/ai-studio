@@ -31,7 +31,7 @@ export interface Character { name?: string; look: string; ref?: string; library_
 export type PortraitView = 'half' | 'full' | 'side' | 'close';
 export interface CharacterProfile { id: string; name: string; look: string; voice: string; emotion: string; portrait: string | null; portraits?: Record<PortraitView, string | null>; sample: string | null }
 export type CharacterFields = Pick<CharacterProfile, 'name' | 'look' | 'voice' | 'emotion'>;
-export interface SceneAsset { id: string; name: string; description: string }
+export interface SceneAsset { id: string; name: string; description: string; image?: string | null }
 export interface VoiceAsset { id: string; name: string; voice: string; emotion: string; sample: string | null }
 export interface Shot {
   id: number | string; image: string; motion?: string; line?: string; voice?: string;
@@ -109,6 +109,20 @@ const assets = '/api/assets/local';
 export const VOICES = ["Vivian", "Serena", "Uncle_Fu", "Eric", "Dylan"];
 export const agentProjectId = (file: string) => /^agent-run-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.json$/.exec(file)?.[1];
 export const downloadUrl = (url: string) => `${url}${url.includes("?") ? "&" : "?"}download=1`;
+async function uploadImage<T>(path: string, file: File, method: 'PUT' | 'POST' = 'PUT'): Promise<T> {
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || !file.size || file.size > 5 * 1024 * 1024) {
+    throw new ApiError('请上传不超过 5 MB 的 PNG、JPEG 或 WebP 图片');
+  }
+  const response = await fetch(API_BASE + path, { method, headers: { 'Content-Type': file.type }, body: file });
+  sessionResponse(response.status);
+  if (!response.ok) {
+    if (response.status === 413) throw new ApiError('图片不能超过 5 MB');
+    const data = await response.json().catch(() => null);
+    throw new ApiError(data?.message || data?.error || '图片上传失败，请重试');
+  }
+  return response.json();
+}
+
 export const api = {
   overview: () => req<Overview>("GET", "/api/overview"),
   checks: () => req<Check[]>("GET", "/api/checks"),
@@ -134,23 +148,18 @@ export const api = {
   saveCharacter: (data: CharacterFields, id?: string) => req<CharacterProfile>(id ? 'PUT' : 'POST', id ? `${library}/${enc(id)}` : library, data),
   generateCharacter: (id: string, action: 'portrait' | 'sample', line?: string, view?: PortraitView | 'missing') =>
     req<{ id: string; status: JobStatus }>('POST', `${library}/${enc(id)}/${action}${view ? `?view=${view}` : ''}`, { line }),
-  generateReferencePortrait: async (id: string, file: File, view: PortraitView | 'missing') => {
-    const response = await fetch(`${API_BASE}${library}/${enc(id)}/portrait-reference?view=${view}`, {
-      method: 'POST', headers: { 'Content-Type': file.type }, body: file,
-    });
-    sessionResponse(response.status);
-    if (!response.ok) {
-      if (response.status === 413) throw new ApiError('参考图不能超过 5 MB');
-      const data = await response.json().catch(() => null);
-      throw new ApiError(data?.message || data?.error || '参考图提交失败，请重试');
-    }
-    return response.json() as Promise<{ id: string; status: JobStatus }>;
-  },
+  generateReferencePortrait: (id: string, file: File, view: PortraitView | 'missing') =>
+    uploadImage<{ id: string; status: JobStatus }>(`${library}/${enc(id)}/portrait-reference?view=${view}`, file, 'POST'),
+  uploadPortrait: (id: string, file: File, view: PortraitView) =>
+    uploadImage<CharacterProfile>(`${library}/${enc(id)}/portrait-upload?view=${view}`, file),
   characterJob: (id: string, job: string) => req<{ status: JobStatus }>('GET', `${library}/${enc(id)}/jobs/${enc(job)}`),
   scenes: () => req<SceneAsset[]>('GET', `${assets}/scenes`),
   voices: () => req<VoiceAsset[]>('GET', `${assets}/voices`),
-  saveScene: (data: Omit<SceneAsset, 'id'>, id?: string) =>
+  saveScene: (data: Pick<SceneAsset, 'name' | 'description'>, id?: string) =>
     req<SceneAsset>(id ? 'PUT' : 'POST', `${assets}/scenes${id ? `/${enc(id)}` : ''}`, data),
+  uploadScene: (id: string, file: File) => uploadImage<SceneAsset>(`${assets}/scenes/${enc(id)}/image`, file),
+  generateSceneImage: (id: string) => req<{ id: string }>('POST', `${assets}/scenes/${enc(id)}/image/generate`),
+  sceneJob: (id: string, job: string) => req<{ status: JobStatus }>('GET', `${assets}/scenes/${enc(id)}/jobs/${enc(job)}`),
   saveVoice: (data: Omit<VoiceAsset, 'id' | 'sample'>, id?: string) =>
     req<VoiceAsset>(id ? 'PUT' : 'POST', `${assets}/voices${id ? `/${enc(id)}` : ''}`, data),
   generateVoiceSample: (id: string, line: string) => req<{ id: string }>('POST', `${assets}/voices/${enc(id)}/sample`, { line }),

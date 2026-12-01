@@ -37,7 +37,7 @@ def project_dir(sb: dict, sb_path: Path) -> Path:
 
 
 def run(sb_path: Path, cfg: dict, only: str | None = None, force: bool = False, command: str = "",
-        shots: set[str] | None = None) -> Path:
+        shots: set[str] | None = None, vlog_shot: int | None = None, vlog_export: bool = False) -> Path:
     from .metrics import Metrics
 
     sb = sbmod.load(sb_path)
@@ -49,7 +49,10 @@ def run(sb_path: Path, cfg: dict, only: str | None = None, force: bool = False, 
     m = Metrics(sb["title"], out, cfg, command=command)
     status, error = "ok", None
     try:
-        _run(sb, out, cfg, only, force, m, shots)
+        if vlog_shot is not None or vlog_export:
+            _vlog(sb, out, cfg, m, vlog_shot, force)
+        else:
+            _run(sb, out, cfg, only, force, m, shots)
     except BaseException as e:
         status, error = "failed", f"{type(e).__name__}: {e}"
         raise
@@ -58,6 +61,62 @@ def run(sb_path: Path, cfg: dict, only: str | None = None, force: bool = False, 
         _log(f"运行报告：{(run_dir / 'report.md').relative_to(ROOT)}（总耗时 {m.summary()['total_sec']:.0f}s）")
     _log(f"全部完成 ✅  打开文件夹：open \"{out}\"")
     return out
+
+
+def _vlog(sb: dict, out: Path, cfg: dict, m, shot_id: int | None, redo: bool) -> None:
+    """Render one beat, or assemble only verified motion clips in storyboard order."""
+    from .i2v import frames_for
+    from .tts import duration
+
+    vcfg = {**cfg['video'], 'width': 720, 'height': 1280}
+    icfg = cfg.get('i2v', {})
+    fps, cap = int(icfg.get('fps', 24)), int(icfg.get('max_frames', 121))
+    if shot_id is not None:
+        shot = next((row for row in sb['shots'] if row['id'] == shot_id), None)
+        if shot is None:
+            raise ValueError('找不到该节拍')
+        seconds = shot['duration']
+        if frames_for(seconds, fps, cap) < seconds * fps:
+            raise ValueError('节拍长于当前图生视频模型的上限')
+        single = {**sb, 'shots': [shot], 'characters': {cid: sb['characters'][cid] for cid in shot['characters']}}
+        cfg = {**cfg, 'qa': {**cfg.get('qa', {}), 'cast_angles': False}}
+        with m.stage('images'):
+            _images(single, out, cfg, False, m, free_after=True)
+        with m.stage('audio'):
+            _audio(single, out, cfg, False, m)
+        timeline = _timeline(single['shots'], out, vcfg)
+        if timeline[0]['speech'] > seconds + 0.05:
+            _log('配音超过片段时长，合成时将轻微加速以保留完整台词')
+        with m.stage('i2v'):
+            if redo:
+                from random import randint
+                cfg = {**cfg, 'i2v': {**icfg, 'seed': randint(1, 2**31 - 1)}}
+            _i2v(single, out, cfg, timeline, redo, m, None, strict=True)
+        return
+
+    timeline = _timeline(sb['shots'], out, vcfg)
+    clips = [out / 'clips' / f"{row['name']}.mp4" for row in timeline]
+    if not all(clip.is_file() for clip in clips):
+        raise ValueError('所有节拍都生成后才能合成')
+    import tempfile
+    _log('预览视频：合成 Vlog')
+    with tempfile.TemporaryDirectory(dir=out) as folder:
+        temp = Path(folder)
+        tracks = []
+        for row, clip in zip(timeline, clips):
+            audio = out / 'audio' / f"{row['name']}.wav"
+            audio = audio if row['line'] and audio.is_file() else None
+            if row['line'] and audio is None:
+                raise ValueError('有台词的节拍缺少配音')
+            speech = duration(audio) if audio else 0
+            tracks.append(video.make_clip_from_video(clip, audio, row['duration'], temp / clip.name, vcfg,
+                                                     strict=True, speech=speech))
+            row['speech'] = min(speech, row['duration'])
+        _subtitle(timeline, temp, cfg)
+        final = temp / 'preview.mp4'
+        srt = temp / 'subtitles.srt'
+        video.concat(tracks, srt if srt.stat().st_size else None, final)
+        final.replace(out / 'preview.mp4')
 
 
 def _run(sb: dict, out: Path, cfg: dict, only: str | None, force: bool, m, shots: set[str] | None = None) -> None:
@@ -142,7 +201,8 @@ def _release_memory(cfg: dict) -> None:
         pass
 
 
-def _i2v(sb: dict, out: Path, cfg: dict, timeline: list[dict], force: bool, m, shots: set[str] | None) -> None:
+def _i2v(sb: dict, out: Path, cfg: dict, timeline: list[dict], force: bool, m, shots: set[str] | None,
+         *, strict: bool = False) -> None:
     """每个镜头：图 + 动作描述 → 视频片段 clips/NN.mp4，长度按时间线（台词时长）定。"""
     from . import i2v
     from .samples import reference_images
@@ -163,10 +223,20 @@ def _i2v(sb: dict, out: Path, cfg: dict, timeline: list[dict], force: bool, m, s
         if shots and name not in shots and str(s["id"]) not in shots:
             continue
         if not (out / "images" / f"{name}.png").exists():
+            if strict:
+                raise ValueError(f'镜头 {name} 没有首帧图')
             _log(f"  镜头 {name} 还没有图片，跳过")
             continue
-        if force or not (clips / f"{name}.mp4").exists():
-            todo.append(s)
+        clip = clips / f"{name}.mp4"
+        if not force and clip.exists():
+            if not strict:
+                continue
+            try:
+                video.require_video_duration(clip, dur[name])
+                continue
+            except ValueError:
+                _log(f'  镜头 {name} 的已有片段不可用，重新生成')
+        todo.append(s)
     _log(f"图生视频：{len(todo)} 个镜头待生成（{icfg.get('model')}，{icfg.get('width', 448)}×{icfg.get('height', 768)}）")
     if not todo:
         return
@@ -188,6 +258,8 @@ def _i2v(sb: dict, out: Path, cfg: dict, timeline: list[dict], force: bool, m, s
         seed = int(icfg.get("seed") or s.get("seed") or 42)  # --seed 覆盖 > 镜头自己的 seed > 42
         with artifact_path(clip) as temp:
             r = engine.generate(img, i2v.build_prompt(s, sb["characters"]), frames, temp, seed=seed)
+            if strict:
+                video.require_video_duration(temp, dur[name])
         ev = {"shot": name, "sec": r["sec"], "frames": frames, "video_sec": round(frames / fps, 2), "seed": seed,
               "peak_gb": r["peak_gb"], "motion": bool(s.get("motion"))}
         msg = ""

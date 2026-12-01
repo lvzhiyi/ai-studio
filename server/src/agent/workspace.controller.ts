@@ -86,15 +86,30 @@ export class WorkspaceController {
 
   @Post('api/characters/local/:id/portrait-reference')
   @Throttle({ default: { limit: 8, ttl: 60_000 } })
-  async referencePortrait(@Req() req: StudioRequest, @Param('id') id: string, @Query('view') view?: string) {
-    const path = this.characterPath(req, id);
+  referencePortrait(@Req() req: StudioRequest, @Param('id') id: string, @Query('view') view?: string) {
+    return this.uploadImage(req, `${this.characterPath(req, id)}/portrait-reference${portraitQuery(view)}`, 'POST');
+  }
+
+  @Put('api/characters/local/:id/portrait-upload')
+  @Throttle({ default: { limit: 8, ttl: 60_000 } })
+  uploadPortrait(@Req() req: StudioRequest, @Param('id') id: string, @Query('view') view?: string) {
+    return this.uploadImage(req, `${this.characterPath(req, id)}/portrait-upload${portraitQuery(view)}`, 'PUT');
+  }
+
+  @Put('api/assets/local/scenes/:id/image')
+  @Throttle({ default: { limit: 8, ttl: 60_000 } })
+  uploadScene(@Req() req: StudioRequest, @Param('id') id: string) {
+    return this.uploadImage(req, `${this.assetPath(req, 'scenes', id)}/image`, 'PUT');
+  }
+
+  private async uploadImage(req: StudioRequest, path: string, method: 'POST' | 'PUT') {
     const body: unknown = req.body;
     const type = req.get('content-type') ?? '';
     if (!Buffer.isBuffer(body) || !body.length || !['image/png', 'image/jpeg', 'image/webp'].includes(type)) {
       throw new BadRequestException('请上传不超过 5 MB 的 PNG、JPEG 或 WebP 图片');
     }
-    const response = await this.engine(`${path}/portrait-reference${portraitQuery(view)}`, {
-      method: 'POST', headers: { 'Content-Type': type }, body: new Uint8Array(body),
+    const response = await this.engine(path, {
+      method, headers: { 'Content-Type': type }, body: new Uint8Array(body),
     }, true);
     return response.json();
   }
@@ -146,6 +161,17 @@ export class WorkspaceController {
     return this.json(`${this.assetPath(req, 'voices', id)}/sample`, 'POST', body);
   }
 
+  @Post('api/assets/local/scenes/:id/image/generate')
+  generateSceneImage(@Req() req: StudioRequest, @Param('id') id: string) {
+    return this.json(`${this.assetPath(req, 'scenes', id)}/image/generate`, 'POST');
+  }
+
+  @Get('api/assets/local/scenes/:id/jobs/:job')
+  sceneJob(@Req() req: StudioRequest, @Param('id') id: string, @Param('job') job: string) {
+    if (!JOB_ID.test(job)) throw new NotFoundException();
+    return this.json(`${this.assetPath(req, 'scenes', id)}/jobs/${job}`);
+  }
+
   @Get('api/assets/local/voices/:id/jobs/:job')
   voiceJob(@Req() req: StudioRequest, @Param('id') id: string, @Param('job') job: string) {
     if (!JOB_ID.test(job)) throw new NotFoundException();
@@ -156,6 +182,13 @@ export class WorkspaceController {
   voiceMedia(@Req() req: StudioRequest, @Res() res: Response, @Param('scope') scope: string, @Param('id') id: string) {
     if (scope !== this.scope(req) || !/^[a-f0-9]{32}$/.test(id)) throw new NotFoundException();
     return this.stream(req, res, `/files/_assets/${scope}/voices/${id}/sample.wav`, 'audio/wav');
+  }
+
+  @Get('files/_assets/:scope/scenes/:id/image.png')
+  sceneMedia(@Req() req: StudioRequest, @Res() res: Response, @Param('scope') scope: string, @Param('id') id: string) {
+    this.assetPath(req, 'scenes', id);
+    if (scope !== this.scope(req)) throw new NotFoundException();
+    return this.stream(req, res, `/files/_assets/${scope}/scenes/${id}/image.png`, 'image/png');
   }
 
   private assetPath(req: StudioRequest, kind: string, id?: string) {

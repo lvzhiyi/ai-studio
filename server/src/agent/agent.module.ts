@@ -7,12 +7,15 @@ import { RunStore } from './run-store';
 import { StudioEngineAdapter } from './studio-engine.adapter';
 import { RunWorker } from './run-worker';
 import { WorkspaceController } from './workspace.controller';
+import { VlogController } from '../vlog/vlog.controller';
+import { VlogStore } from '../vlog/vlog.store';
 
 @Module({
   imports: [LlmModule],
-  controllers: [RunController, WorkspaceController],
+  controllers: [RunController, WorkspaceController, VlogController],
   providers: [
     RunStore,
+    VlogStore,
     DramaRunService,
     RunWorker,
     StudioEngineAdapter,

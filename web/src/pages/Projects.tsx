@@ -3,6 +3,7 @@ import { api, fmtTime } from "../api";
 import { go, href, useAsync, useOnProjectJobFinished, useToast } from "../hooks";
 import { Empty, ErrorBox, Field, Loading } from "../components/ui";
 import { MANAGED } from "../session";
+import { VlogProjects } from "./Vlog";
 
 export function Projects() {
   const { data, error, reload } = useAsync(() => api.storyboards(), []);
@@ -14,9 +15,12 @@ export function Projects() {
         <h1>项目</h1>
         <div className="row">
           {!MANAGED && <button className="btn" onClick={() => setCreating(!creating)}>新建空白分镜表</button>}
-          <a className="btn primary" href={href("agent")}>从故事拆分镜</a>
+          <a className="btn" href={href("agent")}>新建短剧</a>
+          <a className="btn primary" href={href("vlog", "new")}>新建角色 Vlog</a>
         </div>
       </div>
+      <VlogProjects />
+      <h2>短剧</h2>
       {creating ? <NewStoryboard onDone={() => setCreating(false)} /> : null}
       {error ? <ErrorBox error={error} onRetry={reload} /> : !data ? <Loading /> : !data.length ? (
         <Empty title="还没有分镜表">在「短剧 Agent」里提交故事，生成分镜后会出现在这里。{!MANAGED && "也可以新建一张空白分镜表手写。"}</Empty>

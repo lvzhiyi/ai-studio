@@ -56,14 +56,15 @@ function PresetForm({ item, label, onSaved, reload }: {
   const dirty = name !== (item?.name ?? "") || description !== (scene?.description ?? "")
     || tone !== (voice?.voice ?? "") || emotion !== (voice?.emotion ?? "");
   const voiceId = voice?.id;
+  const sceneId = scene?.id;
 
   useEffect(() => {
-    if (!voiceId || !job) return;
+    if ((!voiceId && !sceneId) || !job) return;
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       try {
-        const result = await api.voiceJob(voiceId, job);
+        const result = sceneId ? await api.sceneJob(sceneId, job) : await api.voiceJob(voiceId!, job);
         if (!active) return;
         setError("");
         if (result.status === "queued" || result.status === "running") {
@@ -71,7 +72,9 @@ function PresetForm({ item, label, onSaved, reload }: {
           timer = setTimeout(poll, 2000);
           return;
         }
-        setStatus(result.status === "succeeded" ? "试听已生成" : "试听未生成，请检查配音模型后重试。");
+        setStatus(sceneId
+          ? (result.status === "succeeded" ? "场景图已生成" : "场景图未生成，请检查出图服务后重试。")
+          : (result.status === "succeeded" ? "试听已生成" : "试听未生成，请检查配音模型后重试。"));
         if (result.status === "succeeded") setSampleVersion(Date.now());
         setJob(undefined);
         reload();
@@ -83,7 +86,7 @@ function PresetForm({ item, label, onSaved, reload }: {
     };
     void poll();
     return () => { active = false; clearTimeout(timer); };
-  }, [voiceId, job, reload]);
+  }, [sceneId, voiceId, job, reload]);
 
   async function run(action: () => Promise<void>) {
     setBusy(true);
@@ -107,7 +110,7 @@ function PresetForm({ item, label, onSaved, reload }: {
       });
     }}>
       <Field label={`${label}名称`}><input required maxLength={80} value={name} onChange={(e) => setName(e.target.value)} /></Field>
-      {label === "场景" ? <Field label="场景描述" hint="建议用英文描述地点、布景与光线，会添加到镜头的出图描述。">
+      {label === "场景" ? <Field label="场景描述" hint="描述地点、布景与光线。用于生成场景图，也会添加到镜头的出图描述。">
         <textarea required maxLength={2000} rows={4} value={description} onChange={(e) => setDescription(e.target.value)} />
       </Field> : <div className="row wrap">
         <Field label="基础音色"><select required value={tone} onChange={(e) => setTone(e.target.value)}>
@@ -119,6 +122,29 @@ function PresetForm({ item, label, onSaved, reload }: {
       </div>}
       <div><button className="btn primary" disabled={!dirty || busy || !!job}>保存{label}</button></div>
     </form>
+    {label === "场景" && <div className="stack tight">
+      <h3>场景图</h3>
+      <p className="muted small">{scene ? "按描述生成或直接上传，任选一种。" : "先保存场景，再选择生成或上传。"}</p>
+      {scene?.image && <a href={API_BASE + scene.image} target="_blank" rel="noreferrer">
+        <img src={API_BASE + scene.image} alt={`${scene.name} · 场景图`} style={{ maxWidth: "100%", maxHeight: 320 }} />
+      </a>}
+      <div><button className="btn" disabled={!scene || dirty || busy || !!job} onClick={() => void run(async () => {
+        if (!scene) return;
+        const result = await api.generateSceneImage(scene.id);
+        setJob(result.id);
+        setStatus("已提交");
+      })}>{scene?.image ? "按描述重新生成" : "按描述生成场景图"}</button></div>
+      <Field label={scene?.image ? "上传图片替换" : "直接上传场景图"} hint="选图后直接保存。支持 PNG、JPEG、WebP，最大 5 MB。">
+        <input type="file" accept="image/png,image/jpeg,image/webp" disabled={!scene || busy || !!job} onChange={(event) => {
+          const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = "";
+          if (scene && file) void run(async () => {
+            onSaved(await api.uploadScene(scene.id, file));
+            setStatus("场景图已上传");
+          });
+        }} />
+      </Field>
+    </div>}
     {label === "音色" && <div className="stack tight">
       <h3>旁白试听</h3>
       <Field label="试听文本"><textarea maxLength={500} rows={2} value={line} onChange={(e) => setLine(e.target.value)} /></Field>
@@ -130,8 +156,8 @@ function PresetForm({ item, label, onSaved, reload }: {
       })}>生成试听</button></div>
       {voice?.sample && <div className="stack tight"><span className="muted small">上一次生成的试听</span>
         <audio controls src={`${API_BASE}${voice.sample}&refresh=${sampleVersion}`} /></div>}
-      {status && <div role="status">{status}</div>}
     </div>}
+    {status && <div role="status">{status}</div>}
     {error && <ErrorBox error={error} />}
   </section>;
 }

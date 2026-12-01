@@ -34,6 +34,29 @@ describe('StudioEngineAdapter', () => {
     warn.mockRestore();
   });
 
+  it('submits a single segment and fetches protected media with range support', async () => {
+    const engine = adapter();
+    const signal = new AbortController().signal;
+    const file = 'agent-run-episode.json';
+    fetchMock.mockResolvedValueOnce(json({ id: 'job-1', status: 'queued' }, 201));
+    expect((await engine.submitVlog(file, 'request', 2, true, signal)).status).toBe('queued');
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ kind: 'vlog-shot', options: { shot: 2, redo: true } });
+    fetchMock.mockResolvedValueOnce(json({ id: 'job-2', status: 'running' }, 201));
+    await engine.submitVlog(file, 'request-2', null, false, signal);
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({ kind: 'vlog-export' });
+    for (const code of [206, 416]) {
+      fetchMock.mockResolvedValueOnce(json({}, code));
+      expect((await engine.vlogMedia(file, 'preview.mp4', signal, 'bytes=0-3')).status).toBe(code);
+    }
+    expect(fetchMock.mock.calls[2][1]?.headers).toEqual({ range: 'bytes=0-3' });
+    fetchMock.mockResolvedValueOnce(json({}, 404));
+    await expect(engine.vlogMedia(file, 'preview.mp4', signal)).rejects.toThrow('视频文件不存在');
+    fetchMock.mockResolvedValueOnce(json({}, 500));
+    await expect(engine.vlogMedia(file, 'preview.mp4', signal)).rejects.toThrow('读取视频失败');
+    fetchMock.mockRejectedValueOnce(new Error('offline'));
+    await expect(engine.vlogMedia(file, 'preview.mp4', signal)).rejects.toThrow('执行引擎暂不可用');
+  });
+
   it('探活、创建、保存，并按白名单提交步骤；响应正文不进日志', async () => {
     fetchMock
       .mockResolvedValueOnce(json([]))

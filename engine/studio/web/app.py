@@ -180,6 +180,64 @@ async def character(request: Request):
     return ok(C.save(scope, data, ident))
 
 
+async def uploaded_image(request: Request):
+    content_type = request.headers.get('content-type', '')
+    if content_type not in C.REFERENCE_TYPES:
+        raise ValueError('仅支持 PNG、JPEG 或 WebP 图片')
+    image = bytearray()
+    async for chunk in request.stream():
+        if len(image) + len(chunk) > C.MAX_REFERENCE_BYTES:
+            return None, content_type
+        image.extend(chunk)
+    return image, content_type
+
+
+@handle
+async def portrait_upload(request: Request):
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    view = request.query_params.get('view', 'half')
+    if view not in C.PORTRAIT_VIEWS:
+        raise ValueError('无效的定妆照角度')
+    image, content_type = await uploaded_image(request)
+    if image is None:
+        return ok({'error': '图片不能超过 5 MB'}, 413)
+    C.profile(scope, ident)
+    if manager().busy(C.job_project(scope, ident)):
+        raise ProjectBusy('请先等待该角色的生成任务结束')
+    C.save_reference(C.folder(scope, ident) / C.PORTRAIT_VIEWS[view][1], image, content_type)
+    return ok(C.profile(scope, ident))
+
+
+@handle
+async def scene_image(request: Request):
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    image, content_type = await uploaded_image(request)
+    if image is None:
+        return ok({'error': '图片不能超过 5 MB'}, 413)
+    A.profile(scope, 'scenes', ident)
+    if manager().busy(A.scene_job_project(scope, ident)):
+        raise ProjectBusy('请先等待场景图生成结束')
+    C.save_reference(A.folder(scope, 'scenes', ident) / 'image.png', image, content_type)
+    return ok(A.profile(scope, 'scenes', ident))
+
+
+@handle
+async def scene_image_generate(request: Request):
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    scene = A.profile(scope, 'scenes', ident)
+    owner = A.scene_job_project(scope, ident)
+    if manager().busy(owner):
+        raise ProjectBusy('请先等待场景图生成结束')
+    job = manager().submit('scene-image', ['scene-image', scope, ident], f"{scene['name']} · 场景图", owner)
+    return ok({'id': job.id, 'status': job.status}, 201)
+
+
+@handle
+async def scene_image_status(request: Request):
+    scope, ident, job_id = (request.path_params[k] for k in ('scope', 'ident', 'job_id'))
+    return asset_job_status(job_id, A.scene_job_project(scope, ident))
+
+
 @handle
 async def character_job(request: Request):
     scope, ident, action = (request.path_params[k] for k in ('scope', 'ident', 'action'))
@@ -192,14 +250,9 @@ async def character_job(request: Request):
     if action == 'sample':
         data = await request.json()
     if action == 'portrait-reference':
-        content_type = request.headers.get('content-type', '')
-        if content_type not in C.REFERENCE_TYPES:
-            raise ValueError('仅支持 PNG、JPEG 或 WebP 参考图')
-        reference = bytearray()
-        async for chunk in request.stream():
-            if len(reference) + len(chunk) > C.MAX_REFERENCE_BYTES:
-                return ok({'error': '参考图不能超过 5 MB'}, 413)
-            reference.extend(chunk)
+        reference, content_type = await uploaded_image(request)
+        if reference is None:
+            return ok({'error': '参考图不能超过 5 MB'}, 413)
     if manager().busy(project):
         raise ProjectBusy('请先等待该角色的生成任务结束')
     character = C.profile(scope, ident)
@@ -252,6 +305,8 @@ async def save_asset(request: Request):
     data = await request.json()
     if kind == 'voices' and manager().busy(A.voice_job_project(scope, ident)):
         raise ProjectBusy('请先等待试听任务结束')
+    if kind == 'scenes' and manager().busy(A.scene_job_project(scope, ident)):
+        raise ProjectBusy('请先等待场景图生成结束')
     return ok(A.save(scope, kind, data, ident))
 
 
@@ -371,6 +426,18 @@ def build_job(body: dict) -> tuple[str, list[str], str, str | None]:
             argv += ["--seed", str(int(o["seed"]))]
         shots = f"（镜头 {','.join(map(str, o['shots']))}）" if o.get("shots") else ""
         return kind, argv, f"{title} · 图生视频{shots}", file
+    if kind in ('vlog-shot', 'vlog-export'):
+        if not file or not P.AGENT_FILE.fullmatch(file):
+            raise ValueError('Vlog 必须使用独立分镜文件')
+        if kind == 'vlog-export':
+            return kind, ['run', sb, '--vlog-export'], f'{title} · 合成成片', file
+        shot = o.get('shot')
+        if type(shot) is not int or not 1 <= shot <= 8:
+            raise ValueError('无效的 Vlog 节拍')
+        argv = ['run', sb, '--vlog-shot', str(shot)]
+        if o.get('redo') is True:
+            argv.append('--force')
+        return kind, argv, f'{title} · 第 {shot} 段', file
     if kind == "cast":
         return kind, ["cast", sb] + (["--force"] if o.get("force") else []), f"{title} · 定妆照", file
     if kind == "qa":
@@ -487,9 +554,13 @@ def create_app() -> Starlette:
         Route('/characters/{scope}', characters, methods=['GET', 'POST']),
         Route('/characters/{scope}/{ident}', character, methods=['PUT']),
         Route('/characters/{scope}/{ident}/jobs/{job_id}', character_job_status),
+        Route('/characters/{scope}/{ident}/portrait-upload', portrait_upload, methods=['PUT']),
         Route('/characters/{scope}/{ident}/{action}', character_job, methods=['POST']),
         Route('/assets/{scope}/{kind}', asset_library, methods=['GET', 'POST']),
         Route('/assets/{scope}/{kind}/{ident}', save_asset, methods=['PUT']),
+        Route('/assets/{scope}/scenes/{ident}/image', scene_image, methods=['PUT']),
+        Route('/assets/{scope}/scenes/{ident}/image/generate', scene_image_generate, methods=['POST']),
+        Route('/assets/{scope}/scenes/{ident}/jobs/{job_id}', scene_image_status),
         Route('/assets/{scope}/voices/{ident}/sample', voice_sample, methods=['POST']),
         Route('/assets/{scope}/voices/{ident}/jobs/{job_id}', voice_sample_status),
         Route("/calibrations", calibrations),

@@ -7,7 +7,7 @@ import { raw } from 'express';
 /** 应用级配置。main.ts 和端到端测试共用，保证测试跑的是线上同一套校验、跨域和代理设置。 */
 export function configureApp(app: NestExpressApplication): void {
   app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
-  app.use(/^\/api\/characters\/local\/[a-f0-9]{32}\/portrait-reference\/?$/, raw({
+  app.use(/^\/api\/(?:characters\/local\/[a-f0-9]{32}\/portrait-(?:reference|upload)|assets\/local\/scenes\/[a-f0-9]{32}\/image)\/?$/, raw({
     type: ['image/png', 'image/jpeg', 'image/webp'], limit: '5mb', inflate: false,
   }));
 

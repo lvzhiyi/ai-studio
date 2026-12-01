@@ -1,0 +1,75 @@
+{
+  "title": "角色 Vlog",
+  "defaults": {
+    "voice": ""
+  },
+  "characters": {
+    "host": {
+      "name": "林霞",
+      "look": "长相与气质　林霞一头黑长发垂到腰际，身形偏瘦，腰细，胸部丰满，臀线圆润。她的眼睛偏长，笑起来左脸有个浅窝。上班前，她喜欢把头发梳顺，拢到一边，露出一只小银圈耳环。眼线只在眼尾挑一点，隔着一桌人听谁讲话，她的目光也落得很稳。卸了妆，眉尾淡下来，脸颊还带一点圆。她挺喜欢自己素颜的样子，尤其刚洗完头那会儿，睡衣都换上了，经过镜子还会倒回来多看两眼。\n\n她在姐妹中间的位置　她在苏州一家酒吧做订台和熟客接待。附近几家店办活动，缺迎宾或临时接待，也习惯找她组人。她带着十几个常来常往的小姐妹，记得谁住得远，得赶末班车，也记得谁上回的钱还没结。她有点江湖气，尤其在算账的时候。别人想拿一句“都自己人”把事糊过去，她照样笑着把收款码推回来。可她也好面子，最经不起一句“霞姐，这事儿只有你能帮”。嘴上应了，回家脱鞋时才开始后悔。\n\n她回去的地方　苏州吴中区，一间自己租的带独卫的小公寓。窗边有张折叠桌，吃面、化妆、架手机都靠它。桌上有块被洗甲水擦白的印子，平时拿纸巾盒盖着。每回为了自拍把纸巾盒挪开，那块白印就露出来，时间久了，倒成了她视频里最容易认的地方。",
+      "ref": "output/_characters/local/d12d152911684d029e992533caab44ff/portrait.png"
+    }
+  },
+  "shots": [
+    {
+      "id": 1,
+      "duration": 5,
+      "characters": [],
+      "image": "Vertical smartphone first-person POV, no visible faces. 苏州公寓 - 入口/黄昏光线. 厚重的皮质鞋，钥匙串，帆布包。. 林霞带着一身疲惫的氣息回到公寓，将沉重的物件放下。镜头跟随她走进门。\nSetting reference — 苏州街道: 苏州街道",
+      "motion": "Subtle handheld smartphone movement. 林霞带着一身疲惫的氣息回到公寓，将沉重的物件放下。镜头跟随她走进门。. Ambient sound: 门锁喀哒一声，沉重的脚步声停住。",
+      "line": "（叹气声）终于到家了。",
+      "emotion": ""
+    },
+    {
+      "id": 2,
+      "duration": 5,
+      "characters": [
+        "host"
+      ],
+      "image": "Vertical smartphone front-camera selfie of {host}, natural expression. 公寓内部 - 客厅/低灯光. 林霞，身上仍是工作服的痕迹，黑长发散落在肩头。她摘下耳环，动作缓慢。. 卸下职业性的仪态，揉着酸痛的颈部肌肉。眼神从警惕转为松弛。\nSetting reference — 苏州街道: 苏州街道",
+      "motion": "Subtle handheld smartphone movement. 卸下职业性的仪态，揉着酸痛的颈部肌肉。眼神从警惕转为松弛。. Ambient sound: 衣物摩擦声，微弱的城市背景音。",
+      "line": "外面那个林霞，得先放下来。",
+      "emotion": ""
+    },
+    {
+      "id": 3,
+      "duration": 5,
+      "characters": [],
+      "image": "Vertical smartphone first-person POV, no visible faces. 窗边 - 折叠桌/自然光. 一张小巧的折叠桌，上面放着今天工作的痕迹：账本、水渍。镜头聚焦在桌面中央。. 手指轻轻拂过桌面上残留的物件，那是今天忙碌的见证。\nSetting reference — 苏州街道: 苏州街道",
+      "motion": "Subtle handheld smartphone movement. 手指轻轻拂过桌面上残留的物件，那是今天忙碌的见证。. Ambient sound: 轻轻的摩擦声，安静。",
+      "line": "（无台词）",
+      "emotion": ""
+    },
+    {
+      "id": 4,
+      "duration": 5,
+      "characters": [
+        "host"
+      ],
+      "image": "Vertical smartphone front-camera selfie of {host}, natural expression. 浴室门口 - 半素颜/柔和灯光. 林霞，换上了柔软的家居服，头发湿漉漉地散着。妆容已是卸下的状态。. 对着镜子里的自己，不再是那个需要保持镇定的接待员，而是带着倦意的、真实的她。\nSetting reference — 苏州街道: 苏州街道",
+      "motion": "Subtle handheld smartphone movement. 对着镜子里的自己，不再是那个需要保持镇定的接待员，而是带着倦意的、真实的她。. Ambient sound: 流水声的尾音，舒缓的呼吸声。",
+      "line": "只有换上睡衣，踢掉这些鞋子……我才是我。",
+      "emotion": ""
+    },
+    {
+      "id": 5,
+      "duration": 5,
+      "characters": [],
+      "image": "Vertical smartphone first-person POV, no visible faces. 窗边 - 折叠桌特写/自然光. 折叠桌上，那块被洗甲水擦白的印子。镜头缓慢推近，那是她放空的安静角落。. 手指轻轻覆盖在那个印子上，如同触摸一个沉默的秘密。\nSetting reference — 苏州街道: 苏州街道",
+      "motion": "Subtle handheld smartphone movement. 手指轻轻覆盖在那个印子上，如同触摸一个沉默的秘密。. Ambient sound: 极度安静，只有微弱的心跳声。",
+      "line": "（低语）这块印子，见过太多忙碌的形状。",
+      "emotion": ""
+    },
+    {
+      "id": 6,
+      "duration": 5,
+      "characters": [
+        "host"
+      ],
+      "image": "Vertical smartphone front-camera selfie of {host}, natural expression. 公寓内 - 沙发旁/温暖光线. 林霞，窝在沙发里，抱着膝盖，黑长发散落在肩上。她终于卸下了所有防备。. 身体彻底放松，眼前的疲惫慢慢被夜晚的宁静取代。她只是想安静地待着。\nSetting reference — 苏州街道: 苏州街道",
+      "motion": "Subtle handheld smartphone movement. 身体彻底放松，眼前的疲惫慢慢被夜晚的宁静取代。她只是想安静地待着。. Ambient sound: 远处的虫鸣声，温暖的背景音乐响起。",
+      "line": "真正的放空，是把那身铠甲，真的卸下来。",
+      "emotion": ""
+    }
+  ]
+}

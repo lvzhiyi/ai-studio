@@ -195,7 +195,7 @@ def cmd_run(cfg: dict, args) -> int:
     if args.i2v:
         cfg.setdefault("i2v", {})["enabled"] = True
     run(Path(args.storyboard), cfg, only=args.only, force=args.force,
-        command="studio " + " ".join(sys.argv[1:]))
+        command="studio " + " ".join(sys.argv[1:]), vlog_shot=args.vlog_shot, vlog_export=args.vlog_export)
     return 0
 
 
@@ -233,6 +233,13 @@ def cmd_voice_sample(cfg: dict, args) -> int:
     return 0
 
 
+def cmd_scene_image(cfg: dict, args) -> int:
+    from .web.assets import generate_scene_image
+
+    generate_scene_image(cfg, args.scope, args.id)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="studio", description="本地 AI 短剧生产线")
     p.add_argument("--llm-mode", choices=["local", "cloud", "auto"], help="拆分镜/看图：仅本地、仅云端或自动兜底")
@@ -260,6 +267,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--force", action="store_true", help="已有文件也重新生成")
     s.add_argument("--no-qa", action="store_true", help="关闭 AI 质检（只画一次）")
     s.add_argument("--no-edit", action="store_true", help="不用参考图编辑，全部文生图（做对比实验用）")
+    vlog = s.add_mutually_exclusive_group()
+    vlog.add_argument('--vlog-shot', type=int, help='只生成一个 Vlog 节拍')
+    vlog.add_argument('--vlog-export', action='store_true', help='把已完成的 Vlog 片段合成竖屏视频')
 
     s = sub.add_parser("i2v", help="图生视频：镜头图 → 动态镜头，并重拼预览视频")
     s.add_argument("storyboard")
@@ -279,6 +289,10 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument('--view', choices=['half', 'full', 'side', 'close', 'missing'], default='half')
 
     s = sub.add_parser('voice-sample', help='生成资产库音色试听')
+    s.add_argument('scope')
+    s.add_argument('id')
+
+    s = sub.add_parser('scene-image', help='根据描述生成资产库场景图')
     s.add_argument('scope')
     s.add_argument('id')
 
@@ -317,7 +331,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[{time.strftime('%H:%M:%S')}] 模型路由：{label}（用于拆分镜和看图质检；出图由 ComfyUI 执行）", flush=True)
     handler = {"check": cmd_check, "image": cmd_image, "plan": cmd_plan, "import": cmd_import, "run": cmd_run,
                "cast": cmd_cast, "qa": cmd_qa, "calibrate": cmd_calibrate, "label": cmd_label, "runs": cmd_runs,
-               "i2v": cmd_i2v, "web": cmd_web, 'character': cmd_character, 'voice-sample': cmd_voice_sample}[args.cmd]
+               "i2v": cmd_i2v, "web": cmd_web, 'character': cmd_character,
+               'voice-sample': cmd_voice_sample, 'scene-image': cmd_scene_image}[args.cmd]
     try:
         return handler(cfg, args)
     except KeyboardInterrupt:

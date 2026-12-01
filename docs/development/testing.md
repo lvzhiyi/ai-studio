@@ -1,6 +1,6 @@
 # 验证规范
 
-命令与根目录 `ai-workflow.yaml` 的 `verify` 保持一致，二者不一致时以本文件为准并同步配置。
+项目的日常验证命令见下文。
 
 默认验证平台：web（本机浏览器）；engine 依赖 Apple Silicon 上的 MLX，只在本机验证。
 

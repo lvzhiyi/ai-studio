@@ -110,6 +110,7 @@ function CharacterForm({ profile, onSaved, reload }: { profile?: CharacterProfil
     </form>
     <div className="stack tight">
       <h3>定妆照 · {views.length - missing}/{views.length}</h3>
+      <p className="muted small">可直接上传任一角度的成图，选图后即保存。Vlog 自拍优先使用正面半身照。</p>
       <Field label="上传参考图（可选）" hint="先保存角色。推荐清晰的单人正脸照，支持 PNG、JPEG、WebP，最大 5 MB，最长边 4096 像素。">
         <input type="file" accept="image/png,image/jpeg,image/webp" disabled={!profile || busy || !!job} onChange={(event) => {
           const file = event.currentTarget.files?.[0];
@@ -143,6 +144,17 @@ function CharacterForm({ profile, onSaved, reload }: { profile?: CharacterProfil
             <button className="btn small" disabled={locked} onClick={() => generate('portrait', view)}>
               {url ? '重画' : '生成'}{label}
             </button>
+            <Field label={`${url ? '更换' : '直接上传'}${label}`}>
+              <input type="file" accept="image/png,image/jpeg,image/webp" disabled={locked} onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                event.currentTarget.value = '';
+                if (profile && file) void run(async () => {
+                  await api.uploadPortrait(profile.id, file, view);
+                  setStatus(`${label}已保存`);
+                  reload();
+                });
+              }} />
+            </Field>
           </div>;
         })}
       </div>

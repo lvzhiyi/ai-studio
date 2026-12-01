@@ -1,5 +1,6 @@
-import { BadGatewayException, BadRequestException, ConflictException, Injectable, Logger } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import type { Character, SceneReference } from '../vlog/vlog.store';
 import {
   ENGINE_STEPS,
   EngineAdapter,
@@ -38,6 +39,30 @@ export class StudioEngineAdapter implements EngineAdapter {
 
   constructor(private readonly config: ConfigService) {}
 
+  async characters(scope: string): Promise<Character[]> {
+    const result = await this.send('GET', `/api/characters/${scope}`, AbortSignal.timeout(10_000));
+    if (!result.ok) throw new BadGatewayException('暂时无法读取角色资产库');
+    try {
+      const rows: unknown = JSON.parse(result.text);
+      if (!Array.isArray(rows)) throw new Error();
+      return rows;
+    } catch {
+      throw new BadGatewayException('角色资产库返回格式不正确');
+    }
+  }
+
+  async scenes(scope: string): Promise<SceneReference[]> {
+    const result = await this.send('GET', `/api/assets/${scope}/scenes`, AbortSignal.timeout(10_000));
+    if (!result.ok) throw new BadGatewayException('暂时无法读取场景资产库');
+    try {
+      const rows: unknown = JSON.parse(result.text);
+      if (!Array.isArray(rows)) throw new Error();
+      return rows;
+    } catch {
+      throw new BadGatewayException('场景资产库返回格式不正确');
+    }
+  }
+
   async handoff(input: EngineHandoff, signal: AbortSignal): Promise<EngineHandoffResult> {
     const file = storyboardFileName(input.file);
     if (!file || (input.step !== undefined && !ENGINE_STEPS.includes(input.step))) {
@@ -66,6 +91,24 @@ export class StudioEngineAdapter implements EngineAdapter {
     const result = await this.send('POST', '/api/jobs', signal, { kind: 'run', file, request_id: requestId });
     if (!result.ok) this.fail('提交预览', result);
     return this.previewJob(result);
+  }
+
+  async submitVlog(file: string, requestId: string, shot: number | null, redo: boolean, signal: AbortSignal) {
+    const result = await this.send('POST', '/api/jobs', signal, {
+      kind: shot === null ? 'vlog-export' : 'vlog-shot', file, request_id: requestId, options: { shot, redo },
+    });
+    if (!result.ok) this.fail('提交 Vlog', result);
+    return this.previewJob(result);
+  }
+
+  async vlogMedia(file: string, asset: string, signal: AbortSignal, range?: string) {
+    const response = await fetch(`${this.baseUrl}/files/agent/${file.slice(0, -5)}/${asset}`, {
+      signal, redirect: 'error', headers: range ? { range } : {},
+    }).catch(() => { throw new BadGatewayException('执行引擎暂不可用'); });
+    if (response.ok || response.status === 416) return response;
+    await response.body?.cancel();
+    if (response.status === 404) throw new NotFoundException('视频文件不存在');
+    throw new BadGatewayException('读取视频失败');
   }
 
   async previewStatus(id: string, signal: AbortSignal): Promise<EnginePreviewJob | null> {

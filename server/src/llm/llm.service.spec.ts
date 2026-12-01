@@ -65,6 +65,23 @@ describe('LlmService', () => {
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body)).model).toBe('deepseek-chat');
   });
 
+  it('Vlog 可使用独立的本地文本模型，并且不会把全局密钥发送给它', async () => {
+    fetchMock.mockResolvedValue(new Response(sseBody(['data: [DONE]\n\n'])));
+    const signal = new AbortController().signal;
+    const messages = [{ role: 'user' as const, content: '今天泡茶' }];
+    const llm = service({
+      LLM_API_KEY: 'sk-test',
+      VLOG_LLM_BASE_URL: 'http://local-model.test/v1/',
+      VLOG_LLM_MODEL: 'gemma',
+    });
+    await collect(llm.streamVlog(messages, signal)!);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe('http://local-model.test/v1/chat/completions');
+    expect(new Headers(init?.headers).has('Authorization')).toBe(false);
+    expect(JSON.parse(String(init?.body))).toMatchObject({ model: 'gemma', messages });
+    expect(service({}).streamVlog(messages, signal)).toBeNull();
+  });
+
   it('上游返回非 2xx 时抛 UpstreamError', async () => {
     fetchMock.mockResolvedValue(new Response('quota exceeded', { status: 429 }));
     const stream = service({ LLM_API_KEY: 'sk-test' }).streamStoryboard(input, new AbortController().signal);

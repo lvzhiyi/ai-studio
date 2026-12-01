@@ -13,6 +13,7 @@ import { History } from "./pages/History";
 import { Quick } from "./pages/Quick";
 import { Agent } from "./pages/Agent";
 import { Assets } from "./pages/Assets";
+import { VlogCreate, VlogDetail } from "./pages/Vlog";
 import { MANAGED, SessionGate } from "./session";
 
 const NAV: [string, string, string][] = [
@@ -46,7 +47,7 @@ function JobBar() {
   );
 }
 
-const MANAGED_PAGES = new Set(["agent", "projects", "p", "jobs", "assets"]);
+const MANAGED_PAGES = new Set(["agent", "projects", "p", "jobs", "assets", "vlog"]);
 
 function App({ user, logout }: { user?: string; logout?: () => void }) {
   const route = useRoute();
@@ -63,6 +64,7 @@ function App({ user, logout }: { user?: string; logout?: () => void }) {
     case "": body = <Dashboard />; break;
     case "agent": body = <Agent id={oldScriptLink ? undefined : rest[0]} user={user} />; break;
     case "projects": body = <Projects />; break;
+    case "vlog": body = !rest[0] || rest[0] === "new" ? <VlogCreate /> : <VlogDetail key={rest[0]} id={rest[0]} />; break;
     case "assets": body = <Assets tab={rest[0]} />; break;
     case "p": body = <ProjectPage file={rest[0]} tab={rest[1] || "shots"} />; break;
     case "quick": body = <Quick />; break;
@@ -72,11 +74,11 @@ function App({ user, logout }: { user?: string; logout?: () => void }) {
     default: body = <div className="pad">页面不存在</div>;
   }
   if (MANAGED && !MANAGED_PAGES.has(selected)) body = <div className="pad">此工具仅在本机引擎控制台提供。</div>;
-  const active = selected === "p" ? "projects" : selected;
+  const active = selected === "p" || selected === "vlog" ? "projects" : selected;
   return (
     <div className="shell">
       <aside className="side">
-        <div className="brand">ai-studio<span>本地 AI 短剧工作台</span></div>
+        <div className="brand">ai-studio<span>本地 AI 视频工作台</span></div>
         <nav>
           {NAV.filter(([key]) => !MANAGED || MANAGED_PAGES.has(key)).map(([k, label, icon]) => (
             <a key={k} href={href(...(k ? [k] : []))} className={active === k ? "on" : ""}>

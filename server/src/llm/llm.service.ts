@@ -27,6 +27,18 @@ export class LlmService {
     return this.streamChat(buildStoryboardMessages(input), { temperature: 0.7 }, signal);
   }
 
+  streamVlog(messages: ChatMessage[], signal: AbortSignal): AsyncGenerator<string> | null {
+    const baseUrl = this.config.get<string>('VLOG_LLM_BASE_URL')?.trim();
+    if (baseUrl) {
+      const model = this.config.get<string>('VLOG_LLM_MODEL')?.trim();
+      if (!model) throw new UpstreamError(503);
+      return this.streamChat(messages, { temperature: 0.5 }, signal, {
+        baseUrl, model, apiKey: this.config.get<string>('VLOG_LLM_API_KEY'),
+      });
+    }
+    return this.hasKey ? this.streamChat(messages, { temperature: 0.5 }, signal) : null;
+  }
+
   private get hasKey(): boolean {
     return Boolean(this.config.get<string>('LLM_API_KEY'));
   }
@@ -35,18 +47,18 @@ export class LlmService {
     messages: ChatMessage[],
     options: { temperature: number },
     signal: AbortSignal,
+    endpoint?: { baseUrl: string; model: string; apiKey?: string },
   ): AsyncGenerator<string> {
-    const apiKey = this.config.get<string>('LLM_API_KEY');
-    const baseUrl = (this.config.get<string>('LLM_BASE_URL') ?? 'https://api.deepseek.com/v1').replace(
-      /\/+$/,
-      '',
-    );
-    const model = this.config.get<string>('LLM_MODEL') ?? 'deepseek-chat';
-    const response = await fetch(`${baseUrl}/chat/completions`, {
+    const { apiKey, baseUrl, model } = endpoint ?? {
+      apiKey: this.config.get<string>('LLM_API_KEY'),
+      baseUrl: this.config.get<string>('LLM_BASE_URL') ?? 'https://api.deepseek.com/v1',
+      model: this.config.get<string>('LLM_MODEL') ?? 'deepseek-chat',
+    };
+    const response = await fetch(`${baseUrl.replace(/\/+$/, '')}/chat/completions`, {
       method: 'POST',
       signal,
       headers: {
-        Authorization: `Bearer ${apiKey}`,
+        ...(apiKey && { Authorization: `Bearer ${apiKey}` }),
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
       },

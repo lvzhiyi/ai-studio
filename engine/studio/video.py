@@ -4,6 +4,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 from pathlib import Path
+from math import isfinite
 
 
 def _run(cmd: list[str]) -> None:
@@ -29,20 +30,40 @@ def make_clip(image: Path, audio: Path | None, seconds: float, out: Path, cfg: d
     return out
 
 
-def make_clip_from_video(src: Path, audio: Path | None, seconds: float, out: Path, cfg: dict) -> Path:
-    """图生视频片段 + 配音。片段比镜头短就定格最后一帧补齐，长就截掉；
-    画面按"铺满再裁切"缩放（片段是 448×768，和 9:16 略有差别，不留黑边）。
-    片段自带的音轨不要，换成我们的配音。编码参数和 make_clip 一致，才能无损拼接。"""
+def require_video_duration(src: Path, seconds: float) -> None:
+    if not src.is_file():
+        raise ValueError('没有生成动态视频片段')
+    probe = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                            'stream=duration', '-of', 'csv=p=0', str(src)], capture_output=True, text=True)
+    if probe.returncode or not probe.stdout.strip():
+        raise ValueError('无法读取视频片段')
+    duration = float(probe.stdout.strip())
+    if not isfinite(duration) or duration < seconds - 0.05:
+        raise ValueError('视频片段实际时长不足')
+
+
+def make_clip_from_video(src: Path, audio: Path | None, seconds: float, out: Path, cfg: dict,
+                         *, strict: bool = False, speech: float = 0) -> Path:
+    """铺满画幅并统一编码；Vlog 拒绝补帧，且无配音时保留模型环境音。"""
     w, h, fps = cfg.get("width", 1080), cfg.get("height", 1920), cfg.get("fps", 30)
-    vf = (f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={fps},"
-          f"tpad=stop_mode=clone:stop_duration={seconds:.3f},format=yuv420p")
+    if strict:
+        require_video_duration(src, seconds)
+    pad = '' if strict else f'tpad=stop_mode=clone:stop_duration={seconds:.3f},'
+    vf = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},fps={fps},{pad}format=yuv420p"
     cmd = ["ffmpeg", "-y", "-i", str(src)]
     if audio:
-        cmd += ["-i", str(audio), "-af", "apad"]
+        speed = speech / seconds if strict else 0
+        audio_filter = f'atempo={speed:.6f},apad' if speed > 1 else 'apad'
+        cmd += ["-i", str(audio), "-af", audio_filter]
+    elif strict and subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'a:0', '-show_entries',
+                                    'stream=index', '-of', 'csv=p=0', str(src)], capture_output=True, text=True, check=True).stdout.strip():
+        cmd += ['-map', '0:v:0', '-map', '0:a:0', '-af', 'apad']
     else:
         cmd += ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"]
+    if '-map' not in cmd:
+        cmd += ['-map', '0:v:0', '-map', '1:a:0']
     cmd += [
-        "-map", "0:v:0", "-map", "1:a:0", "-t", f"{seconds:.3f}", "-vf", vf,
+        "-t", f"{seconds:.3f}", "-vf", vf,
         "-c:v", "libx264", "-preset", "veryfast", "-video_track_timescale", "15360",
         "-c:a", "aac", "-ar", "44100", "-ac", "2", str(out),
     ]

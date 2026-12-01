@@ -4,6 +4,7 @@ import re
 from uuid import uuid4
 
 from ..artifacts import artifact_path
+from ..comfy import ComfyClient
 from ..config import ROOT
 from . import characters
 from .projects import NotFound, file_url
@@ -32,6 +33,8 @@ def profile(scope, kind, ident):
     item = {**data, 'id': ident}
     if kind == 'voices':
         item['sample'] = file_url(path / 'sample.wav')
+    if kind == 'scenes':
+        item['image'] = file_url(path / 'image.png')
     return item
 
 
@@ -66,6 +69,19 @@ def save(scope, kind, data, ident=None):
 def voice_job_project(scope, ident):
     folder(scope, 'voices', ident)
     return f'voice:{scope}:{ident}'
+
+
+def scene_job_project(scope, ident):
+    folder(scope, 'scenes', ident)
+    return f'scene:{scope}:{ident}'
+
+
+def generate_scene_image(cfg, scope, ident):
+    scene = profile(scope, 'scenes', ident)
+    target = folder(scope, 'scenes', ident) / 'image.png'
+    prompt = f"Environment reference, an empty scene without people.\n{scene['description']}"
+    with artifact_path(target) as temp:
+        ComfyClient(cfg['comfy']).generate(prompt, temp)
 
 
 def prepare_sample(scope, ident, text):
