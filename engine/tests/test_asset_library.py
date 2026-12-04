@@ -18,7 +18,7 @@ class AssetLibraryTest(unittest.TestCase):
             target = assets.folder('local', 'scenes', scene['id']) / 'image.png'
             target.write_bytes(b'old')
             with (patch.object(projects, 'OUTPUT', Path(directory) / 'output'),
-                  patch.object(assets, 'ComfyClient') as comfy):
+                  patch.object(assets, 'make_image') as comfy):
                 def fail(prompt, path):
                     path.write_bytes(b'invalid')
                     raise RuntimeError('generation failed')

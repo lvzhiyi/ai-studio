@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { agentApi, AgentRequestError, type AgentRun } from "../agent-api";
 import { api, API_BASE, downloadUrl, type Project } from "../api";
 import { ErrorBox, Field } from "../components/ui";
-import { go, href, useJobs, useModelRouting } from "../hooks";
+import { go, href, useJobs } from "../hooks";
 import { StoryboardEditor } from "./StoryboardEditor";
 
 const LAST_RUN = "studio-agent-last-run";
@@ -84,7 +84,6 @@ function Run({ id }: { id: string }) {
   const [readError, setReadError] = useState("");
   const [refreshKey, setRefreshKey] = useState(0);
   const { act, busy, error } = useAction();
-  const routing = useModelRouting();
   const { refresh } = useJobs();
   const preview = run?.preview;
   const refreshRun = () => setRefreshKey((n) => n + 1);
@@ -161,7 +160,7 @@ function Run({ id }: { id: string }) {
       <a className="btn" href={downloadUrl(API_BASE + project.preview)} download>下载预览视频</a>
     </div>}
     {run?.status === "succeeded" && !preview && <StoryboardEditor file={run.file} onSaved={() => {}} reviewAction={
-      <button className="btn primary" disabled={busy || routing.loading || !!routing.error || !!routing.pending || !!readError}
+      <button className="btn primary" disabled={busy || !!readError}
         onClick={() => update((signal) => agentApi.preview(id, signal))}>{busy ? "正在提交…" : "确认分镜并生成预览"}</button>
     } />}
   </>;

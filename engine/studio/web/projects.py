@@ -197,6 +197,40 @@ def write_storyboard(file: str, data: dict, create: bool = False, invalidate: bo
     return read_storyboard(name)
 
 
+def replace_vlog_shot(file: str, shot: dict) -> dict:
+    from uuid import uuid4
+
+    number = shot.get('id') if isinstance(shot, dict) else None
+    if not AGENT_FILE.fullmatch(file) or type(number) is not int or not 1 <= number <= 8:
+        raise ValueError('无效的重拍镜头')
+    data = read_storyboard(file)['data']
+    shots = data['shots']
+    if number > len(shots) or shots[number - 1]['id'] != number:
+        raise ValueError('找不到该镜头')
+    out = OUTPUT / 'agent' / Path(file).stem
+    name = sbmod.shot_name(shots[number - 1])
+    if not name.isdigit() or sbmod.shot_name(shot) != name:
+        raise ValueError('片段素材编号不匹配')
+    archive = out / '_history' / f'retake-{uuid4().hex}'
+    parts = [Path(folder) / f'{name}.{ext}' for folder, ext in [('images', 'png'), ('audio', 'wav'), ('clips', 'mp4')]]
+    parts.append(Path('preview.mp4'))
+    if out.resolve() != OUTPUT.resolve() / 'agent' / Path(file).stem or any((out / p).resolve() != out.resolve() / p for p in [*parts, Path('_history')]):
+        raise ValueError('无法确认片段素材目录')
+    moved = []
+    try:
+        for part in parts:
+            if (out / part).is_file():
+                (archive / part).parent.mkdir(parents=True, exist_ok=True)
+                (out / part).replace(archive / part)
+                moved.append(part)
+        shots[number - 1] = shot
+        return write_storyboard(file, data)
+    except Exception:
+        for part in reversed(moved):
+            (archive / part).replace(out / part)
+        raise
+
+
 def _uses_library(data) -> bool:
     chars = data.get('characters') if isinstance(data, dict) else None
     if isinstance(chars, dict) and any(isinstance(c, dict) and c.get('library_id') for c in chars.values()):

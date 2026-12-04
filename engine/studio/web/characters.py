@@ -10,10 +10,21 @@ from ..artifacts import artifact_path
 from ..config import ROOT
 from .projects import NotFound, file_url
 
-PORTRAIT_VIEWS = {
+STANDARD_PORTRAIT_VIEWS = {
     'half': ('正面半身', 'portrait.png', 'Front-facing half-body portrait, framed from head to waist, both shoulders visible'),
+    'slight-left': ('向左微转', 'portrait-slight-left.png', 'Match the front half-body portrait framing, shoulders square to the camera, face and gaze turned only 15–20 degrees toward the left edge of the image, both eyes visible, lips relaxed and closed'),
+    'three-quarter-left': ('左四分之三侧脸', 'portrait-three-quarter-left.png', 'Chest-up three-quarter portrait, nose turned 35–45 degrees toward the left edge of the image, both eyes visible'),
+    'three-quarter-right': ('右四分之三侧脸', 'portrait-three-quarter-right.png', 'Chest-up three-quarter portrait, nose turned 35–45 degrees toward the right edge of the image, both eyes visible'),
+    'side': ('左 90° 侧脸', 'portrait-side.png', 'True 90-degree side profile, nose pointing toward the left edge of the image, far eye hidden, chest-up portrait'),
+    'profile-right': ('右 90° 侧脸', 'portrait-profile-right.png', 'True 90-degree side profile, nose pointing toward the right edge of the image, far eye hidden, chest-up portrait'),
     'full': ('正面全身', 'portrait-full.png', 'Front-facing full-body shot, head to toe, both shoes visible, leave space above the head and below the feet; do not crop'),
-    'side': ('侧身', 'portrait-side.png', 'True 90-degree side profile, nose pointing left, body and face both turned sideways, framed from head to waist'),
+    'full-side-left': ('左侧全身', 'portrait-full-side-left.png', 'Full-body 90-degree side view from head to toe, face, torso and shoe toes pointing toward the left edge of the image, both shoes uncropped'),
+    'full-side-right': ('右侧全身', 'portrait-full-side-right.png', 'Full-body 90-degree side view from head to toe, face, torso and shoe toes pointing toward the right edge of the image, both shoes uncropped'),
+    'full-back': ('背面全身', 'portrait-full-back.png', 'Full-body back view from head to toe, standing squarely with back to the camera, no face visible, both shoes uncropped'),
+}
+
+PORTRAIT_VIEWS = {
+    **STANDARD_PORTRAIT_VIEWS,
     'close': ('面部特写', 'portrait-close.png', 'Tight frontal facial close-up, face fills the frame from hairline to chin, eyes and facial details in sharp focus'),
 }
 
@@ -46,7 +57,7 @@ def list_profiles(scope: str) -> list[dict]:
 def save(scope: str, data: dict, ident: str | None = None) -> dict:
     if not isinstance(data, dict):
         raise ValueError('角色资料格式不正确')
-    fields = {"name": 80, "look": 2000, "voice": 80, "emotion": 300}
+    fields = {"name": 80, "look": 2000, "background": 1000, "voice": 80, "emotion": 300}
     clean = {}
     for key, limit in fields.items():
         value = data.get(key, "")
@@ -56,7 +67,9 @@ def save(scope: str, data: dict, ident: str | None = None) -> dict:
     if not clean["name"] or not clean["look"]:
         raise ValueError("请填写角色名称和外貌描述")
     if ident is not None:
-        profile(scope, ident)
+        previous = profile(scope, ident)
+        if 'background' not in data:
+            clean['background'] = previous.get('background', '')
     else:
         ident = uuid4().hex
     path = folder(scope, ident)
@@ -167,7 +180,7 @@ def resolve_bindings(scope: str, data: dict) -> None:
 def generate(cfg: dict, scope: str, ident: str, action: str, view: str = 'half') -> None:
     path = folder(scope, ident)
     if action in ("portrait", "portrait-reference"):
-        from ..comfy import ComfyClient, make_editor
+        from ..comfy import make_image, make_editor
         upload = pending_reference(scope, ident) if action == 'portrait-reference' else None
         clients = {}
         try:
@@ -175,13 +188,13 @@ def generate(cfg: dict, scope: str, ident: str, action: str, view: str = 'half')
                 raise ValueError('参考图不存在，请重新上传')
             role = profile(scope, ident)
             primary = path / PORTRAIT_VIEWS['half'][1]
-            views = [key for key, url in role['portraits'].items() if not url] if view == 'missing' else [view]
+            views = [key for key in STANDARD_PORTRAIT_VIEWS if not role['portraits'][key]] if view == 'missing' else [view]
             for key in views:
                 _, filename, framing = PORTRAIT_VIEWS[key]
                 reference = upload or (primary if key != 'half' and primary.is_file() else None)
                 mode = 'edit' if reference else 'text'
                 if mode not in clients:
-                    clients[mode] = make_editor(cfg['comfy']) if reference else ComfyClient(cfg['comfy'])
+                    clients[mode] = make_editor(cfg['comfy']) if reference else make_image(cfg['comfy'])
                     if clients[mode] is None:
                         raise ValueError('出图服务未启用参考图工作流')
                 prompt = (f'{framing}. Single subject, plain gray studio background, soft even lighting. '

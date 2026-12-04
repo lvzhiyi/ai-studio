@@ -19,6 +19,7 @@ export interface Beat {
 }
 
 export interface Episode {
+  filmingStyle?: string;
   id: string;
   topic: string;
   story?: string;
@@ -35,7 +36,10 @@ export interface StoryBatch {
   stories: Array<{ title: string; story: string; scene?: { id: string; name: string } }>;
 }
 
+export interface ManualStory { id?: string; title: string; story: string }
+
 export interface RenderTask { status: string; id?: string; stage?: string }
+export interface Opening { prompt: string | null; version: string | null; status: string | null; noImage: boolean }
 export interface RenderStatus { shots: Array<RenderTask | null>; export: RenderTask | null; locked: boolean; diary: Diary }
 const renderPath = (id: string, episode: string) => `/${encodeURIComponent(id)}/episodes/${encodeURIComponent(episode)}`;
 
@@ -60,15 +64,34 @@ async function request<T>(path = '', method = 'GET', body?: object): Promise<T> 
 }
 
 export const vlogApi = {
+  saveFilmingStyle: (id: string, episode: Episode, filmingStyle: string) => request<Episode>(`${renderPath(id, episode.id)}/filming-style`, 'PUT', { revision: episode.revision, filmingStyle }),
+  structure: (id: string, episode: Episode, number: number, action: 'insert' | 'remove') =>
+    request<Episode>(`${renderPath(id, episode.id)}/structure`, 'POST', { revision: episode.revision, number, action }),
+  opening: (id: string, eid: string) => request<Opening>(`${renderPath(id, eid)}/opening`),
+  clearOpening: (id: string, eid: string) => request<Opening>(`${renderPath(id, eid)}/opening`, 'DELETE'),
+  saveOpening: (id: string, eid: string, prompt: string, generate: boolean) => request<Opening>(`${renderPath(id, eid)}/opening`, 'POST', { prompt, generate }),
+  openingUrl: (id: string, eid: string) => `${AGENT_BASE}/api/vlogs${renderPath(id, eid)}/opening`,
+  uploadOpening: async (id: string, eid: string, file: File): Promise<Opening> => {
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 5 * 1024 * 1024) throw new Error('请选择 5 MB 以内的 PNG、JPEG 或 WebP 图片');
+    const res = await fetch(`${AGENT_BASE}/api/vlogs${renderPath(id, eid)}/opening`, { method: 'PUT', body: file });
+    sessionResponse(res.status);
+    if (!res.ok) throw new Error((await res.json().catch(() => null))?.message || `上传失败（${res.status}）`);
+    return res.json();
+  },
+  editShot: (id: string, episode: Episode, number: number, beat: Beat) =>
+    request<Episode>(`${renderPath(id, episode.id)}/shots/${number}`, 'PUT', { revision: episode.revision, beat }),
   status: (id: string, episode: string) => request<RenderStatus>(`${renderPath(id, episode)}/render`),
   render: (id: string, episode: Episode, shot: number | null, redo = false) =>
     request<RenderTask>(`${renderPath(id, episode.id)}/render`, 'POST', { shot, redo, revision: episode.revision }),
   video: (id: string, episode: string, part: string, version?: string) =>
     `${AGENT_BASE}/api/vlogs${renderPath(id, episode)}/video/${part}${version ? `?v=${encodeURIComponent(version)}` : ''}`,
-  list: () => request<Array<Vlog & { episodeCount: number }>>(),
+  list: () => request<Array<Vlog & { episodeCount: number; shotCount: number; episodeIds: string[] }>>(),
+  cover: (id: string) => `${AGENT_BASE}/api/vlogs/${encodeURIComponent(id)}/cover`,
+  remove: (id: string) => request(`/${encodeURIComponent(id)}`, 'DELETE'),
+  removeRole: (id: string) => request(`/characters/${encodeURIComponent(id)}`, 'DELETE'),
   roles: () => request<CharacterProfile[]>('/characters'),
   create: (title: string, characterId: string) => request<Vlog>('', 'POST', { title, characterId }),
-  detail: (id: string) => request<{ project: Vlog & { episodes: Episode[]; storyBatch?: StoryBatch }; diary: Diary }>(`/${encodeURIComponent(id)}`),
+  detail: (id: string) => request<{ project: Vlog & { episodes: Episode[]; storyBatch?: StoryBatch; manualStory?: ManualStory }; diary: Diary }>(`/${encodeURIComponent(id)}`),
   saveDiary: (id: string, version: number, corrections: Array<{ id: string; text: string }>) =>
     request<Diary>(`/${encodeURIComponent(id)}/diary`, 'PUT', { version, corrections }),
   proposeStories: (id: string, inspiration: string, references: { sceneId?: string; characterId?: string }) =>
@@ -77,6 +100,12 @@ export const vlogApi = {
     request<{ batch: StoryBatch | null }>(`/${encodeURIComponent(id)}/stories/${encodeURIComponent(batchId)}/${storyIndex}`, 'DELETE'),
   generate: (id: string, storyBatchId: string, storyIndex: number) =>
     request<Episode>(`/${encodeURIComponent(id)}/episodes`, 'POST', { storyBatchId, storyIndex }),
+  saveManualStory: (id: string, draft: ManualStory) =>
+    request<ManualStory & { id: string }>(`/${encodeURIComponent(id)}/manual-story`, 'PUT', draft),
+  deleteManualStory: (id: string, draftId: string) =>
+    request<{ deleted: boolean }>(`/${encodeURIComponent(id)}/manual-story/${encodeURIComponent(draftId)}`, 'DELETE'),
+  generateManual: (id: string, manualStoryId: string) =>
+    request<Episode>(`/${encodeURIComponent(id)}/episodes`, 'POST', { manualStoryId }),
   deleteEpisode: (id: string, episode: Episode) =>
     request<{ deleted: boolean }>(`${renderPath(id, episode.id)}?revision=${episode.revision}`, 'DELETE'),
   saveEpisode: (id: string, episode: Episode) => request<Episode>(`/${encodeURIComponent(id)}/episodes/${episode.id}`, 'PUT', {

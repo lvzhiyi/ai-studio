@@ -55,9 +55,11 @@ class Job:
     lines: list[str] = field(default_factory=list, repr=False)
     cancel_requested: bool = False
     request_id: str | None = None
+    remote_media: bool = False
+    media_env: dict[str, str] = field(default_factory=dict, repr=False)
 
     def public(self, with_lines: bool = False) -> dict:
-        d = asdict(self)
+        d = {key: value for key, value in asdict(self).items() if key not in ('media_env', 'remote_media')}
         d.pop("lines")
         d.pop("cancel_requested")
         d.pop("request_id")
@@ -84,9 +86,8 @@ class JobManager:
 
     # ---------------------------------------------------------------- 提交 / 取消
     def submit(self, kind: str, argv: list[str], title: str, project: str | None = None,
-               request_id: str | None = None) -> Job:
-        from .model_routing import get_mode
-        argv = ["--llm-mode", get_mode(), *argv]
+               request_id: str | None = None, *, media_env: dict[str, str] | None = None) -> Job:
+        argv = ["--llm-mode", "local", *argv]
         with self.lock:
             existing = self.requests.get(request_id)
             if existing:
@@ -94,7 +95,8 @@ class JobManager:
                     raise ValueError("任务提交凭据已用于其它操作")
                 return existing
             job = Job(id=time.strftime("%m%d-%H%M%S-") + uuid.uuid4().hex, kind=kind, title=title,
-                      argv=argv, project=project, request_id=request_id)
+                      argv=argv, project=project, request_id=request_id,
+                      remote_media=bool(media_env), media_env=media_env or {})
             self._persist(job)
             self.jobs[job.id] = job
             self.order.append(job.id)
@@ -108,6 +110,7 @@ class JobManager:
             job = self.jobs[job_id]
             if job.status == "queued":
                 job.status, job.finished = "cancelled", time.time()
+                job.media_env.clear()
                 self._append(job, "（排队中被取消）")
                 self._persist(job)
             elif job.status == "running" and self.proc and self.current == job_id:
@@ -189,8 +192,11 @@ class JobManager:
                     self._execute(job, gate.fileno())
 
     def _execute(self, job: Job, lock_fd: int) -> None:
-        env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
-        cmd = [self.python, "-m", "studio.cli", *job.argv]
+        env = {**os.environ, **job.media_env, "STUDIO_WEB_JOB": "1", "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
+        job.media_env.clear()
+        # Old queued web jobs may still have a retired cloud/auto selection.
+        args = job.argv[2:] if job.argv[:1] == ["--llm-mode"] else job.argv
+        cmd = [self.python, "-m", "studio.cli", "--llm-mode", "local", *args]
         try:
             with self.lock:
                 if job.status != "queued":
@@ -254,7 +260,7 @@ class JobManager:
     def _persist(self, job: Job) -> None:
         target = JOBS_DIR / f"{job.id}.json"
         tmp = target.with_suffix(".tmp")
-        tmp.write_text(json.dumps({**job.public(), "request_id": job.request_id}, ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(json.dumps({**job.public(), "request_id": job.request_id, "remote_media": job.remote_media}, ensure_ascii=False), encoding="utf-8")
         tmp.replace(target)
 
     def _load_history(self) -> None:
@@ -266,7 +272,7 @@ class JobManager:
                 continue
             job = Job(**{k: d.get(k) for k in ("id", "kind", "title", "argv", "project", "status", "created",
                                                "started", "finished", "returncode", "progress", "stage", "request_id")})
-            if job.status == "running":
+            if job.status == "running" or (job.status == "queued" and d.get("remote_media")):
                 job.status, job.finished = "failed", time.time()
                 self._append(job, "（执行引擎重启，任务中断，可重试）")
                 self._persist(job)

@@ -18,15 +18,15 @@ const MAX_DRAFT_CHARS = 200_000;
  * 本切片的一轮计划：先用现有分镜网关起草，再交给引擎适配器。
  * 工具本身不决定要不要再跑一轮，也不接收 run id。
  */
-export function createDramaTools(llm: LlmService, engine: EngineAdapter): Array<Tool<DramaBag>> {
-  return [draftTool(llm), handoffTool(engine)];
+export function createDramaTools(llm: LlmService, engine: EngineAdapter, owner = 'local'): Array<Tool<DramaBag>> {
+  return [draftTool(llm, owner), handoffTool(engine, owner)];
 }
 
 export function bagWithInput(input: RunInput): DramaBag {
   return { input };
 }
 
-function draftTool(llm: LlmService): Tool<DramaBag> {
+function draftTool(llm: LlmService, owner: string): Tool<DramaBag> {
   return {
     name: 'draft_storyboard',
     async execute(ctx) {
@@ -39,6 +39,7 @@ function draftTool(llm: LlmService): Tool<DramaBag> {
         for await (const chunk of llm.streamStoryboard(
           { story: input.story, characters: input.characters },
           ctx.signal,
+          owner,
         )) {
           text += chunk;
           if (text.length > MAX_DRAFT_CHARS) {
@@ -59,7 +60,7 @@ function draftTool(llm: LlmService): Tool<DramaBag> {
   };
 }
 
-function handoffTool(engine: EngineAdapter): Tool<DramaBag> {
+function handoffTool(engine: EngineAdapter, owner: string): Tool<DramaBag> {
   return {
     name: 'engine_handoff',
     async execute(ctx) {
@@ -70,6 +71,7 @@ function handoffTool(engine: EngineAdapter): Tool<DramaBag> {
         const result = await engine.handoff(
           { file: input.file, title: input.title, storyboard, step: input.step, requestId: input.requestId },
           ctx.signal,
+          owner,
         );
         ctx.bag.handoff = result;
         const step = result.job ? `，已提交 ${result.job.step} 步骤` : '，仅保存';

@@ -1,4 +1,5 @@
-import { BadGatewayException, BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, ConflictException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import { ModelSettings } from '../llm/model-settings';
 import { ConfigService } from '@nestjs/config';
 import type { Character, SceneReference } from '../vlog/vlog.store';
 import {
@@ -37,7 +38,7 @@ export interface EnginePreviewJob {
 export class StudioEngineAdapter implements EngineAdapter {
   private readonly logger = new Logger(StudioEngineAdapter.name);
 
-  constructor(private readonly config: ConfigService) {}
+  constructor(private readonly config: ConfigService, @Optional() private readonly models?: ModelSettings) {}
 
   async characters(scope: string): Promise<Character[]> {
     const result = await this.send('GET', `/api/characters/${scope}`, AbortSignal.timeout(10_000));
@@ -63,7 +64,7 @@ export class StudioEngineAdapter implements EngineAdapter {
     }
   }
 
-  async handoff(input: EngineHandoff, signal: AbortSignal): Promise<EngineHandoffResult> {
+  async handoff(input: EngineHandoff, signal: AbortSignal, owner = 'local'): Promise<EngineHandoffResult> {
     const file = storyboardFileName(input.file);
     if (!file || (input.step !== undefined && !ENGINE_STEPS.includes(input.step))) {
       throw new EngineError('engine_rejected');
@@ -83,22 +84,50 @@ export class StudioEngineAdapter implements EngineAdapter {
     });
     if (!saved.ok) this.fail('保存分镜表', saved);
 
-    const job = input.step ? await this.submit(file, input.step, signal, input.requestId) : null;
+    const job = input.step ? await this.submit(file, input.step, signal, input.requestId, owner) : null;
     return { file, shotCount: input.storyboard.shots.length, job };
   }
 
-  async submitPreview(file: string, requestId: string, signal: AbortSignal): Promise<EnginePreviewJob> {
-    const result = await this.send('POST', '/api/jobs', signal, { kind: 'run', file, request_id: requestId });
+  async submitPreview(file: string, requestId: string, signal: AbortSignal, owner = 'local'): Promise<EnginePreviewJob> {
+    const result = await this.send('POST', '/api/jobs', signal, { kind: 'run', file, request_id: requestId }, this.mediaHeaders(owner, 'image', 'text'));
     if (!result.ok) this.fail('提交预览', result);
     return this.previewJob(result);
   }
 
-  async submitVlog(file: string, requestId: string, shot: number | null, redo: boolean, signal: AbortSignal) {
+  async replaceVlogShot(file: string, shot: EngineHandoff['storyboard']['shots'][number], signal: AbortSignal) {
+    const result = await this.send('PUT', `/api/storyboards/${encodeURIComponent(file)}`, signal, { replacement_shot: shot });
+    if (result.status === 409) throw new ConflictException('本期仍有任务，请等结束后再编辑重拍');
+    if (!result.ok) this.fail('更新重拍镜头', result);
+  }
+
+  async updateVlogOrder(file: string, storyboard: EngineHandoff['storyboard']) {
+    const result = await this.send('PUT', `/api/storyboards/${encodeURIComponent(file)}`, AbortSignal.timeout(10000), { vlog_order: storyboard });
+    if (result.status === 409) throw new ConflictException('本期仍有任务，请稍后再调整片段');
+    if (!result.ok) throw new BadGatewayException('未能更新片段顺序，请重试');
+  }
+
+  async submitVlog(file: string, requestId: string, shot: number | null, redo: boolean, signal: AbortSignal, owner = 'local') {
     const result = await this.send('POST', '/api/jobs', signal, {
       kind: shot === null ? 'vlog-export' : 'vlog-shot', file, request_id: requestId, options: { shot, redo },
-    });
+    }, shot === null ? {} : this.mediaHeaders(owner, 'image', 'video', 'text'));
     if (!result.ok) this.fail('提交 Vlog', result);
     return this.previewJob(result);
+  }
+
+  async opening(file: string, method: string, owner: string, body?: Record<string, unknown> | Buffer, mime?: string) {
+    const binary = Buffer.isBuffer(body);
+    const response = await fetch(`${this.baseUrl}/api/vlog-opening/${encodeURIComponent(file)}`, {
+      method, signal: AbortSignal.timeout(15000), redirect: 'error',
+      headers: { ...(body && { 'content-type': binary ? mime! : 'application/json' }),
+        ...(body && !Buffer.isBuffer(body) && body.generate === true ? this.mediaHeaders(owner, 'image') : {}) },
+      body: binary ? new Uint8Array(body) : body ? JSON.stringify(body) : undefined,
+    }).catch(() => { throw new BadGatewayException('首帧服务暂不可用'); });
+    if (response.status === 409) throw new ConflictException('本期任务进行中，请完成后再修改首帧');
+    if (!response.ok) {
+      const failure = await response.json().catch(() => null) as { error?: string } | null;
+      throw new BadRequestException(failure?.error || '首帧操作失败');
+    }
+    return response.json();
   }
 
   async vlogMedia(file: string, asset: string, signal: AbortSignal, range?: string) {
@@ -126,6 +155,13 @@ export class StudioEngineAdapter implements EngineAdapter {
     throw new BadGatewayException('引擎未完成删除，可以重试');
   }
 
+  async removeRole(owner: string, role: string) {
+    const result = await this.send('DELETE', `/api/characters/${owner}/${role}`, AbortSignal.timeout(10000));
+    if (result.status === 409) throw new ConflictException('角色任务尚未完成');
+    if (result.status === 404) throw new NotFoundException('角色不存在');
+    if (!result.ok) throw new BadGatewayException('删除角色失败');
+  }
+
   private previewJob(result: HttpResult): EnginePreviewJob {
     const parsed = parseJob(result.text, 'images');
     if (!parsed || !['queued', 'running', 'succeeded', 'failed', 'cancelled'].includes(parsed.status)) {
@@ -136,8 +172,9 @@ export class StudioEngineAdapter implements EngineAdapter {
     return { id: parsed.id, status: parsed.status as EnginePreviewJob['status'], stage, progress };
   }
 
-  private async submit(file: string, step: EngineStep, signal: AbortSignal, requestId?: string): Promise<EngineJobRef> {
-    const posted = await this.send('POST', '/api/jobs', signal, { ...jobBody(file, step), request_id: requestId });
+  private async submit(file: string, step: EngineStep, signal: AbortSignal, requestId: string | undefined, owner: string): Promise<EngineJobRef> {
+    const posted = await this.send('POST', '/api/jobs', signal, { ...jobBody(file, step), request_id: requestId },
+      step === 'audio' ? {} : this.mediaHeaders(owner, 'image', 'text'));
     if (!posted.ok) this.fail('提交步骤', posted);
     const parsed = parseJob(posted.text, step);
     if (!parsed) throw new EngineError('engine_rejected');
@@ -159,7 +196,16 @@ export class StudioEngineAdapter implements EngineAdapter {
     return Number.isFinite(raw) && raw > 0 ? raw : 10_000;
   }
 
-  private async send(method: string, path: string, signal: AbortSignal, body?: unknown): Promise<HttpResult> {
+  mediaHeaders(owner: string, ...kinds: Array<'text' | 'image' | 'video'>) {
+    const headers: Record<string, string> = {};
+    for (const kind of kinds) {
+      const grant = this.models?.grant(owner, kind);
+      if (grant) headers[`x-studio-${kind}-grant`] = grant;
+    }
+    return headers;
+  }
+
+  private async send(method: string, path: string, signal: AbortSignal, body?: unknown, headers?: Record<string, string>): Promise<HttpResult> {
     // 自己计时并在结束后清掉，避免成功请求也把超时句柄留到 10 秒后。
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(), this.timeoutMs);
@@ -170,6 +216,7 @@ export class StudioEngineAdapter implements EngineAdapter {
         signal: combined,
         headers: {
           accept: 'application/json',
+          ...headers,
           ...(body === undefined ? {} : { 'content-type': 'application/json' }),
         },
         body: body === undefined ? undefined : JSON.stringify(body),

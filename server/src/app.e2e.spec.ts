@@ -58,6 +58,7 @@ describe('ai-studio 后端', () => {
     expect(llm.streamStoryboard).toHaveBeenCalledWith(
       { story, characters: [{ name: '林夏', outfit: '米色风衣' }] },
       expect.any(AbortSignal),
+      'local',
     );
   });
 
@@ -107,7 +108,7 @@ describe('ai-studio 后端', () => {
 
     llm.streamStoryboard.mockImplementation(async function* () {});
     await (await postStream({ story, extra: 'x' })).text();
-    expect(llm.streamStoryboard).toHaveBeenLastCalledWith({ story, characters: [] }, expect.any(AbortSignal));
+    expect(llm.streamStoryboard).toHaveBeenLastCalledWith({ story, characters: [] }, expect.any(AbortSignal), 'local');
   });
 
   it('同一设备超过每分钟额度返回 429，换设备不受影响', async () => {
@@ -137,7 +138,7 @@ describe('ai-studio 后端', () => {
 
   it('健康检查报告运行模式', async () => {
     const response = await fetch(`${baseUrl}/health`);
-    // setup-env 清空了 Key，所以是模拟模式
+    // setup-env 显式开启演示模式。
     expect(await response.json()).toEqual({ ok: true, mode: 'mock' });
   });
 });

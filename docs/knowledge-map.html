@@ -3,10 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ai-tools 模型知识图谱</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<title>AI Studio · 架构与模型知识地图</title>
 <style>
 :root {
   /* 布局思路：一张横向流水线主图（阶段 → 模型 → 运行引擎），下面是对照表和模型档案，按"先全局、再细节"往下读 */
@@ -133,19 +130,31 @@ li + li { margin-top: 4px; }
 code { font-family: var(--mono); font-size: 0.9em; background: var(--bg); padding: 1px 5px; border-radius: 4px; }
 @media (max-width: 480px) { main { padding: 20px 14px 48px; } h1 { font-size: 24px; } }
 </style>
+<style>
+a { color: var(--accent); }
+nav { display: flex; flex-wrap: wrap; gap: 8px 20px; }
+main > *, section > * { min-width: 0; }
+.route { display:flex; flex-wrap:wrap; align-items:center; gap:10px; padding:14px 0; border-bottom:1px solid var(--line); }
+.route b { min-width:6em; }
+.route .tag { margin:0; padding:5px 12px; font-size:14px; text-decoration:none; }
+.route i { font-style:normal; color:var(--muted); }
+.route small { color:var(--muted); }
+.source { color:var(--muted); font-size:13px; }
+@media (max-width: 640px) { .two { grid-template-columns: minmax(0, 1fr); } h2 { flex-wrap: wrap; } }
+</style>
 </head>
 <body>
 <main>
 <header>
   <div>
-    <h1>ai-tools 模型知识图谱</h1>
-    <p class="lede">本地 AI 短剧流水线（MacBook Pro M5 Pro · 24G 统一内存）用到的每一个神经网络：它在哪个阶段出场、跑在哪个引擎上、输入什么输出什么，以及在 Mac 上踩过的坑。状态截至 2026-10-31 阶段二结束。</p>
+    <h1>AI Studio · 架构与模型知识地图</h1>
+    <p class="lede">沿箭头读：上方是工作台里的 Vlog，下方是本地短剧流水线。颜色标出每一步由谁执行。</p>
   </div>
   <div class="legend" aria-label="颜色图例：按运行引擎区分">
     <span><i class="dot d-lm"></i>LM Studio（大语言模型）</span>
     <span><i class="dot d-comfy"></i>ComfyUI（扩散模型 · PyTorch MPS）</span>
     <span><i class="dot d-cv"></i>OpenCV DNN（人脸 · CPU）</span>
-    <span><i class="dot d-mlx"></i>MLX（苹果芯片语音）</span>
+    <span><i class="dot d-mlx"></i>MLX（本地视频与语音）</span>
     <span><i class="dot d-plain"></i>非神经网络</span>
   </div>
 </header>
@@ -154,15 +163,25 @@ code { font-family: var(--mono); font-size: 0.9em; background: var(--bg); paddin
   <h2>一、整条链路 <small>阶段 → 模型 → 引擎，颜色 = 运行引擎</small></h2>
   <figure class="panel">
     <div class="scroll">
-    <svg class="map" viewBox="0 0 1200 640" role="img" aria-label="六个流水线阶段从左到右排列，每个阶段下方是它调用的模型，模型按运行引擎着色，最底层是 M5 Pro 上的五个运行引擎；右侧虚线隔开的是离线校准和独立字幕工具">
+    <svg class="map" viewBox="0 -175 1200 815" role="img" aria-label="上方展示工作台 Vlog 从编辑、分镜到逐段视频和合成的路径；下方六个流水线阶段从左到右排列，每个阶段下方是它调用的模型，模型按运行引擎着色，最底层是 M5 Pro 上的五个运行引擎；右侧虚线隔开的是离线校准和独立字幕工具">
       <defs>
         <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
           <path d="M0,0 L10,5 L0,10 z" fill="currentColor"/>
         </marker>
       </defs>
 
+      <g transform="translate(0,-170)">
+        <text class="zone" x="16" y="22">工作台 · Vlog 从故事到成片</text>
+        <g class="chip c-plain" transform="translate(16,40)"><rect width="174" height="56" rx="8"/><text class="name" x="87" y="23" text-anchor="middle">React 工作台</text><text class="sub" x="87" y="42" text-anchor="middle">角色 · 故事 · 本期拍摄要求</text></g>
+        <g class="chip c-lm" transform="translate(224,40)"><rect width="174" height="56" rx="8"/><text class="name" x="87" y="23" text-anchor="middle">Server 拆节拍</text><text class="sub" x="87" y="42" text-anchor="middle">LM Studio 或远端文字模型</text></g>
+        <g class="chip c-comfy" transform="translate(432,40)"><rect width="174" height="56" rx="8"/><text class="name" x="87" y="23" text-anchor="middle">准备片段首帧</text><text class="sub" x="87" y="42" text-anchor="middle">生成 / 上传 · 可选无图</text></g>
+        <a href="#video-models" aria-label="查看三款视频生成模型"><g class="chip c-comfy" transform="translate(658,40)"><rect width="222" height="56" rx="8"/><text class="name" x="111" y="23" text-anchor="middle">逐段生成 / 重拍</text><text class="sub" x="111" y="42" text-anchor="middle">LTX-2.3 / Kling 2.6 Pro / MiniMax H3 Max</text></g></a>
+        <g class="chip c-mlx" transform="translate(658,109)"><rect width="222" height="42" rx="8"/><text class="name" x="111" y="26" text-anchor="middle">台词 → 单独配音</text></g>
+        <g class="chip c-plain" transform="translate(958,40)"><rect width="226" height="56" rx="8"/><text class="name" x="113" y="23" text-anchor="middle">FFmpeg 合成竖屏成片</text><text class="sub" x="113" y="42" text-anchor="middle">各段视频 + 音轨 → MP4</text></g>
+        <g class="flow" style="color:var(--ink)" marker-end="url(#arr)"><path d="M192 68h28"/><path d="M400 68h28"/><path d="M608 68h46"/><path d="M882 68h72"/><path d="M311 98v32h343"/><path d="M882 130h190v-30"/></g>
+      </g>
       <!-- 区域标签 -->
-      <text class="zone" x="16" y="22">主流水线 · studio run</text>
+      <text class="zone" x="16" y="22">本地短剧 · CLI 流程（阶段二）</text>
       <text class="zone" x="906" y="22">离线 / 旁路</text>
       <line class="divider" x1="892" y1="10" x2="892" y2="440"/>
 
@@ -268,12 +287,12 @@ code { font-family: var(--mono); font-size: 0.9em; background: var(--bg); paddin
       <text class="flowlabel" x="16" y="610">提示：同一阶段里的模型自上而下就是调用顺序；虚线箭头是反馈回路（重画、阈值回写）。</text>
     </svg>
     </div>
-    <figcaption>主流水线 6 个阶段共用 4 类神经网络：FLUX.2 klein（画）、gemma-4（读和看）、YuNet + SFace（认脸）、Qwen3-TTS（说）。字幕和视频不需要神经网络。</figcaption>
+    <figcaption>下半图为阶段二的短剧预览流程，6 个阶段共用 4 类神经网络：FLUX.2 klein（画）、gemma-4（读和看）、YuNet + SFace（认脸）、Qwen3-TTS（说）。这里由静态剧照合成预览；上半图的 Vlog 则由视频模型生成动态片段。</figcaption>
   </figure>
 </section>
 
 <section>
-  <h2>二、阶段 × 模型对照表 <small>谁在什么时候干什么</small></h2>
+  <h2>二、阶段 × 模型对照表 <small>阶段二本地 CLI 配置与实测</small></h2>
   <div class="panel scroll">
   <table>
     <thead><tr><th>阶段</th><th>命令 / 代码</th><th>用到的模型</th><th>输入 → 输出</th><th>实测</th></tr></thead>
@@ -292,6 +311,14 @@ code { font-family: var(--mono); font-size: 0.9em; background: var(--bg); paddin
   </div>
 </section>
 
+<section id="video-models">
+  <h2>视频生成模型 <small>模型管理 → 视频，三选一</small></h2>
+  <div class="cards">
+    <article class="card k-mlx"><span class="tag t-mlx">本地 · Apple 芯片</span><h3>LTX-2.3</h3><p class="who">Lightricks · MLX 4 位量化版</p><dl><dt>输入</dt><dd>动作提示词，首帧可选</dd><dt>无图时</dt><dd>直接按文字生成视频</dd><dt>权重</dt><dd><code>dgrauet/ltx-2.3-mlx-q4</code></dd></dl><a href="../engine/studio/i2v.py">本机生成实现</a></article>
+    <article class="card k-comfy"><span class="tag t-comfy">远端 · fal</span><h3>Kling 2.6 Pro</h3><p class="who">首帧图生视频</p><dl><dt>输入</dt><dd>首帧 PNG + 动作提示词</dd><dt>时长</dt><dd>当前适配器固定请求 5 秒</dd><dt>声音</dt><dd>请求关闭模型音频，台词单独配音</dd></dl><a href="../server/src/llm/model-media.controller.ts">远端请求参数</a></article>
+    <article class="card k-lm"><span class="tag t-lm">远端 · fal</span><h3>MiniMax H3 Max</h3><p class="who">参考图生成视频</p><dl><dt>输入</dt><dd>参考 PNG + 动作提示词</dd><dt>画面</dt><dd>当前请求使用 768P</dd><dt>提示词</dt><dd>关闭自动扩写，可传随机种子</dd></dl><a href="../server/src/llm/model-settings.ts">服务商与模型配置</a></article>
+  </div><p class="source">Vlog 允许手填 1–60 秒；当前两个远端接入均需要图片，片段超过 5 秒时工作台会拦截。这是项目限制。</p>
+</section>
 <section>
   <h2>三、模型档案 <small>每个神经网络是什么</small></h2>
   <div class="cards">
@@ -427,6 +454,39 @@ code { font-family: var(--mono); font-size: 0.9em; background: var(--bg); paddin
     </ul>
   </div>
 </section>
+<section id="architecture">
+  <h2>服务分工 <small>沿箭头看请求交给谁；点节点可读实现</small></h2>
+  <div>
+    <div class="route"><b>生成请求</b><a class="tag t-comfy" href="../web/src/main.tsx">Web · 编辑与预览</a><i>→</i><a class="tag t-lm" href="../server/src/agent/studio-engine.adapter.ts">Server · 保存分镜、派发任务</a><i>→</i><a class="tag t-mlx" href="../engine/studio/pipeline.py">Engine · 执行并写出素材</a></div>
+    <div class="route"><b>远端媒体</b><a class="tag t-mlx" href="../engine/studio/remote_media.py">Engine 请求生成</a><i>→</i><a class="tag t-lm" href="../server/src/llm/model-media.controller.ts">Server 加入账号密钥</a><i>→</i><span class="tag t-comfy">服务商返回素材</span></div>
+  </div>
+  <p class="source">托管模式下，页面由 <a href="../server/src/main.ts">Server</a> 提供；Mac 上的引擎单独运行。开发模式见 <a href="../web/vite.config.ts">Vite 请求转发</a>。</p>
+</section>
+<section id="flows">
+  <h2>从故事到成片 <small>短剧交付分镜，Vlog 逐段重拍</small></h2>
+  <div>
+    <div class="route"><b><a href="../server/src/plugins/drama/drama-run.service.ts">短剧</a></b><span class="tag t-lm">剧本 → 分镜</span><i>→</i><span class="tag t-cv">保存并交付</span><i>→</i><span class="tag t-comfy">引擎生成素材与预览</span><small>分镜交付成功 ≠ 素材已生成</small></div>
+    <div class="route"><b><a href="../server/src/vlog/vlog.controller.ts">Vlog</a></b><span class="tag t-lm">手写 / 候选故事</span><i>→</i><span class="tag t-cv">编辑节拍</span><i>→</i><a class="tag t-comfy" href="#video-models">逐段生成 / 重拍</a><i>→</i><span class="tag t-plain">全段成功后合成</span><i>→</i><span class="tag t-cv">写入角色记忆</span></div>
+  </div>
+  <h3>一段视频的输入去哪了？</h3>
+  <div>
+    <div class="route"><b>画面</b><a class="tag t-comfy" href="../engine/studio/web/opening.py">首帧：生成或上传</a><i>＋</i><span class="tag t-lm">拍摄要求、场景、动作</span><i>→</i><a class="tag t-comfy" href="#video-models">视频模型</a><small>本地可无图；后段不自动接上段尾帧</small></div>
+    <div class="route"><b>声音</b><span class="tag t-lm">台词</span><i>→</i><span class="tag t-mlx">单独配音</span><i>→</i><span class="tag t-plain">与视频合成</span></div>
+    <div class="route"><b>外部创作</b><span class="tag t-cv">角色背景、场景素材</span><i>→</i><a class="tag t-lm" href="../web/src/vlog-export.ts">即梦提示词 / 脚本包</a><small>导出包不会整包传给站内视频模型</small></div>
+  </div>
+</section>
+<section id="routing">
+  <h2>模型路由 <small>文字、图片、视频独立选择</small></h2>
+  <div class="panel scroll"><table><thead><tr><th>任务</th><th>本地路径</th><th>可选远端路径</th></tr></thead><tbody>
+    <tr><td>写故事、拆分镜、看图质检</td><td>LM Studio；看图要求所选模型支持图像输入</td><td>OpenAI、DeepSeek、通义千问、自定义 OpenAI 兼容地址；文字可用不等于支持看图</td></tr>
+    <tr><td>定妆照、参考图编辑、首帧</td><td>ComfyUI 图片工作流</td><td>OpenAI GPT Image；不复用文字模型的基础地址</td></tr>
+    <tr><td>逐段视频</td><td>LTX 视频工作流；支持有图或无图</td><td>通过 fal 调用 Kling 2.6 Pro 或 MiniMax H3 Max；当前接入需要参考图</td></tr>
+    <tr><td>配音、字幕、合成</td><td>语音合成生成音轨；字幕时间轴与 FFmpeg 负责封装成片</td><td>不属于上述三个模型选择项</td></tr>
+  </tbody></table></div>
+  <p>服务商密钥由 Server 加密保存，页面读回的是配置摘要。核对实现：<a href="../server/src/llm/model-settings.ts">服务商与账号配置</a> · <a href="../server/src/llm/llm.service.ts">文字请求</a> · <a href="../server/src/llm/model-media.controller.ts">图片与视频请求</a>。</p>
+</section>
+
+
 </main>
 </body>
 </html>

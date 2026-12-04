@@ -194,8 +194,18 @@ class ComfyClient:
         return out_path
 
 
-def make_editor(cfg: dict) -> "ComfyClient | None":
+def make_image(cfg: dict):
+    from .remote_media import RemoteImage, enabled
+    return RemoteImage() if enabled('image') else ComfyClient(cfg)
+
+
+def make_editor(cfg: dict):
     """参考图编辑客户端：config.toml 里有 [comfy.edit] 且 enabled = true 才启用。"""
+    from .remote_media import RemoteImage, enabled
+    if cfg.get('disable_edit'):
+        return None
+    if enabled('image'):
+        return RemoteImage()
     edit = cfg.get("edit")
     if not edit or not edit.get("enabled", True):
         return None

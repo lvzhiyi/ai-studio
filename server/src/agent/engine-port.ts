@@ -63,7 +63,7 @@ export class EngineError extends Error {
 export const ENGINE_ADAPTER = Symbol('ENGINE_ADAPTER');
 
 export interface EngineAdapter {
-  handoff(input: EngineHandoff, signal: AbortSignal): Promise<EngineHandoffResult>;
+  handoff(input: EngineHandoff, signal: AbortSignal, modelOwner?: string): Promise<EngineHandoffResult>;
 }
 
 const FILE_NAME = /^(?!.*\.\.)(?!\.)[\p{L}\p{N}_\-.]+$/u;

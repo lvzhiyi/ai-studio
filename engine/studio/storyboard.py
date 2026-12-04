@@ -82,5 +82,8 @@ def render_prompt(shot: dict, characters: dict, ref_char: str | None = None) -> 
 
 
 def shot_name(shot: dict) -> str:
+    number = shot.get('asset_number')
+    if type(number) is int and number > 0:
+        return f'{number:02d}'
     sid = shot["id"]
     return f"{sid:02d}" if isinstance(sid, int) else str(sid)

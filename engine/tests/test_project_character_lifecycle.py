@@ -9,7 +9,7 @@ from studio.web import characters, jobs, projects
 
 
 class ProjectCharacterLifecycle(unittest.TestCase):
-    def test_fill_missing_views_keeps_legacy_half_and_uses_it_as_reference(self):
+    def test_fill_missing_views_completes_ten_standard_views_and_keeps_legacy_photos(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with patch.object(characters, 'ROOT', root), patch.object(projects, 'OUTPUT', root / 'output'):
@@ -17,20 +17,28 @@ class ProjectCharacterLifecycle(unittest.TestCase):
                 folder = characters.folder('local', role['id'])
                 half = folder / 'portrait.png'
                 half.write_bytes(b'legacy half')
+                legacy = {'portrait-full.png': b'legacy full', 'portrait-side.png': b'legacy side',
+                          'portrait-close.png': b'legacy close'}
+                for filename, contents in legacy.items():
+                    (folder / filename).write_bytes(contents)
                 with patch('studio.comfy.make_editor') as editor:
                     generate = editor.return_value.generate
                     generate.side_effect = lambda prompt, target, **options: target.write_bytes(b'new portrait')
                     characters.generate({'comfy': {}}, 'local', role['id'], 'portrait', 'missing')
-                    self.assertEqual(generate.call_count, 3)
-                    for call, framing in zip(generate.call_args_list, ('head to toe', '90-degree', 'facial close-up')):
-                        self.assertIn(framing, call.args[0])
+                    self.assertEqual(generate.call_count, 7)
+                    for call in generate.call_args_list:
                         self.assertEqual(call.kwargs['ref_image'], half)
                     characters.generate({'comfy': {}}, 'local', role['id'], 'portrait', 'missing')
-                    self.assertEqual(generate.call_count, 3)
+                    self.assertEqual(generate.call_count, 7)
                 saved = characters.profile('local', role['id'])
+                self.assertEqual(set(saved['portraits']), {'half', 'full', 'side', 'close', 'slight-left',
+                                                         'three-quarter-left', 'three-quarter-right', 'profile-right',
+                                                         'full-side-left', 'full-side-right', 'full-back'})
                 self.assertTrue(all(saved['portraits'].values()))
                 self.assertEqual(saved['portrait'], saved['portraits']['half'])
                 self.assertEqual(half.read_bytes(), b'legacy half')
+                for filename, contents in legacy.items():
+                    self.assertEqual((folder / filename).read_bytes(), contents)
 
     def test_reference_portrait_uses_edit_workflow_and_consumes_normalized_image(self):
         from PIL import Image

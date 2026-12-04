@@ -65,12 +65,12 @@ class LtxMlx:
             problems.append("没找到 uv")
         return problems
 
-    def generate(self, image: Path, prompt: str, frames: int, out: Path, seed: int) -> dict:
+    def generate(self, image: Path | None, prompt: str, frames: int, out: Path, seed: int) -> dict:
         c = self.cfg
         cmd = ["uv", "run", "--project", str(self.dir), "ltx-2-mlx", "generate",
                *c.get("extra_args", ["--distilled", "--low-ram"]),
                "--model", c.get("model", "dgrauet/ltx-2.3-mlx-q4"),
-               "--image", str(image), "0", "1.0",
+               *(["--image", str(image), "0", "1.0"] if image else []),
                "-p", prompt,
                "-W", str(c.get("width", 448)), "-H", str(c.get("height", 768)),
                "-f", str(frames), "--frame-rate", str(c.get("fps", 24)),
@@ -95,6 +95,9 @@ class LtxMlx:
 
 
 def make_engine(cfg: dict):
+    from .remote_media import RemoteVideo, enabled
+    if enabled('video'):
+        return RemoteVideo(cfg)
     engine = cfg.get("engine", "ltx_mlx")
     if engine == "ltx_mlx":
         return LtxMlx(cfg)

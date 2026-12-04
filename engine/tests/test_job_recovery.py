@@ -9,11 +9,23 @@ from studio.web import jobs
 
 
 class JobRecoveryTest(unittest.TestCase):
+    def test_remote_job_does_not_persist_grant_or_fall_back_to_local_after_restart(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(jobs, "JOBS_DIR", Path(directory)), \
+                patch.object(jobs.threading.Thread, "start"):
+            manager = jobs.JobManager()
+            job = manager.submit("image", ["image", "茶室"], "试一张图",
+                                 media_env={"STUDIO_IMAGE_GRANT": "test-private-grant"})
+            self.assertNotIn("media_env", job.public())
+            self.assertNotIn("test-private-grant", (Path(directory) / f"{job.id}.json").read_text())
+            restored = jobs.JobManager()
+            self.assertEqual(restored.get(job.id).status, "failed")
+            self.assertTrue(restored.q.empty())
+
     def test_atomic_submission_and_queue_recovery(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(jobs, "JOBS_DIR", Path(directory)), \
-                patch.object(jobs.threading.Thread, "start"), \
-                patch("studio.web.model_routing.get_mode", return_value="local"):
+                patch.object(jobs.threading.Thread, "start"):
             first = jobs.JobManager()
             request = str(uuid4())
             args = ("run", ["run", "storyboards/test.json"], "测试", "test.json", request)

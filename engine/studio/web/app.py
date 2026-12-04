@@ -16,7 +16,6 @@
   GET  /calibrations                 校准报告
   GET  /history                      所有运行的历史（runs.csv）
   GET  /config                       当前配置（只读，无效密钥环境变量名隐藏）
-  GET/PUT /model-routing             网页模型模式（local / cloud / auto）
   GET  /jobs  POST /jobs  GET /jobs/{id}  POST /jobs/{id}/cancel
   GET  /jobs/{id}/events             SSE：任务日志和状态，实时推送
 静态文件：/files/... → output/ 下的图、视频、音频；/ → 前端页面（studio/web/static）
@@ -28,6 +27,7 @@ from contextlib import asynccontextmanager
 import copy
 import re
 import json
+import os
 import random
 import threading
 import time
@@ -111,17 +111,6 @@ async def get_config(request: Request):
 
 
 @handle
-async def model_routing(request: Request):
-    from . import model_routing as routing
-    if request.method == "PUT":
-        body = await request.json()
-        if not isinstance(body, dict):
-            raise ValueError("请求必须包含模型模式 mode")
-        routing.set_mode(body.get("mode"))
-    return ok(routing.status())
-
-
-@handle
 async def get_history(request: Request):
     return ok(P.history(request.query_params.get("project")))
 
@@ -143,6 +132,12 @@ async def storyboard(request: Request):
         body = await request.json()
         if manager().busy(P.safe_name(file)):
             raise ProjectBusy("请等待项目任务结束，再保存分镜")
+        if 'replacement_shot' in body:
+            return ok(P.replace_vlog_shot(file, body['replacement_shot']))
+        if 'vlog_order' in body:
+            if not P.AGENT_FILE.fullmatch(file):
+                raise ValueError('无效的 Vlog 分镜')
+            return ok(P.write_storyboard(file, body['vlog_order']))
         data = body["data"]
         scope = request.query_params.get('library', 'local')
         C.resolve_bindings(scope, data)
@@ -173,10 +168,16 @@ async def characters(request: Request):
 @handle
 async def character(request: Request):
     scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
-    data = await request.json()
     project = C.job_project(scope, ident)
     if manager().busy(project):
         raise ProjectBusy('请先等待该角色的生成任务结束')
+    if request.method == 'DELETE':
+        C.profile(scope, ident)
+        # Existing film references can still read their portrait files.
+        path = C.folder(scope, ident) / 'profile.json'
+        path.rename(path.with_suffix('.removed'))
+        return ok({'deleted': True})
+    data = await request.json()
     return ok(C.save(scope, data, ident))
 
 
@@ -209,6 +210,51 @@ async def portrait_upload(request: Request):
 
 
 @handle
+async def story_opening(request: Request):
+    from . import opening
+    file = request.path_params['file']
+    path = opening.folder(file)
+    data = opening.settings(path)
+    picture = path / 'selected.png'
+    if request.method != 'GET':
+        if manager().busy(file):
+            raise ProjectBusy('本期有任务正在执行，请稍后再改首帧')
+        if request.method == 'DELETE':
+            path.mkdir(parents=True, exist_ok=True)
+            (path / 'no-image').touch()
+            picture.unlink(missing_ok=True)
+            data.pop('job', None)
+        elif request.method == 'PUT':
+            image, kind = await uploaded_image(request)
+            if image is None:
+                return ok({'error': '图片不能超过 5 MB'}, 413)
+            C.save_reference(picture, image, kind)
+            data.pop('job', None)
+        else:
+            body = await request.json()
+            prompt = body.get('prompt')
+            if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 4000:
+                raise ValueError('请输入 1–4000 字的首帧提示词')
+            C.folder(body['scope'], body.get('role'))
+            data = dict(prompt=prompt.strip(), scope=body['scope'], role=body.get('role'))
+            data['filmingStyle'] = body.get('filmingStyle', '')
+            opening.save(path, data)
+            if body.get('generate') is True:
+                job = manager().submit('vlog-opening', ['vlog-opening', file], '故事首帧', file,
+                                       media_env=media_environment(request, 'image'))
+                data['job'] = job.id
+        opening.save(path, data)
+    status = None
+    if data.get('job'):
+        try:
+            status = manager().get(data['job']).status
+        except KeyError:
+            pass
+    return ok({'prompt': data.get('prompt'), 'version': str(picture.stat().st_mtime_ns) if picture.exists() else None,
+               'noImage': (path / 'no-image').exists() and not picture.exists(), 'status': status})
+
+
+@handle
 async def scene_image(request: Request):
     scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
     image, content_type = await uploaded_image(request)
@@ -228,7 +274,8 @@ async def scene_image_generate(request: Request):
     owner = A.scene_job_project(scope, ident)
     if manager().busy(owner):
         raise ProjectBusy('请先等待场景图生成结束')
-    job = manager().submit('scene-image', ['scene-image', scope, ident], f"{scene['name']} · 场景图", owner)
+    job = manager().submit('scene-image', ['scene-image', scope, ident], f"{scene['name']} · 场景图", owner,
+                           media_env=media_environment(request, 'image'))
     return ok({'id': job.id, 'status': job.status}, 201)
 
 
@@ -256,14 +303,15 @@ async def character_job(request: Request):
     if manager().busy(project):
         raise ProjectBusy('请先等待该角色的生成任务结束')
     character = C.profile(scope, ident)
-    if view == 'missing' and all(character['portraits'].values()):
+    if view == 'missing' and all(character['portraits'][key] for key in C.STANDARD_PORTRAIT_VIEWS):
         raise ValueError('定妆照已齐全，可单独重画')
     if action == 'sample':
         C.prepare_sample(scope, ident, data.get('line'))
     needs_editor = action == 'portrait-reference' or (action == 'portrait' and (
         (view == 'missing') or (view != 'half' and character['portrait'])
     ))
-    if needs_editor:
+    media_env = media_environment(request, 'image') if action != 'sample' else {}
+    if needs_editor and not media_env:
         edit = load_config().get('comfy', {}).get('edit')
         if not edit or not edit.get('enabled', True):
             return ok({'error': '出图服务未启用参考图工作流'}, 422)
@@ -271,7 +319,7 @@ async def character_job(request: Request):
         C.save_reference(C.pending_reference(scope, ident), reference, content_type)
     label = '旁白测试' if action == 'sample' else ('补齐定妆照' if view == 'missing' else C.PORTRAIT_VIEWS[view][0])
     job = manager().submit('character', ['character', scope, ident, action, '--view', view],
-                           f"{character['name']} · {label}", project)
+                           f"{character['name']} · {label}", project, media_env=media_env)
     return ok({'id': job.id, 'status': job.status}, 201)
 
 
@@ -347,14 +395,16 @@ async def redo(request: Request):
     sb = f"storyboards/{P.sb_path(file).name}"
     if kind == "image":
         moved = P.archive(file, "image", shot)
-        job = manager().submit("run", ["run", sb, "--only", "images"], f"{_title(file)} · 重画镜头 {shot}", file)
+        job = manager().submit("run", ["run", sb, "--only", "images"], f"{_title(file)} · 重画镜头 {shot}", file,
+                               media_env=media_environment(request, 'image', 'text'))
     elif kind == "audio":
         moved = P.archive(file, "audio", shot)
         job = manager().submit("run", ["run", sb, "--only", "audio"], f"{_title(file)} · 重新配音镜头 {shot}", file)
     elif kind == "clip":
         moved, seed = None, random.randint(1, 2**31 - 1)  # 同一张图、同一段描述，只有换种子才会出不同的动作
         job = manager().submit("i2v", ["i2v", sb, "--shots", shot, "--force", "--seed", str(seed)],
-                               f"{_title(file)} · 重做视频片段 {shot}（seed {seed}）", file)
+                               f"{_title(file)} · 重做视频片段 {shot}（seed {seed}）", file,
+                               media_env=media_environment(request, 'video'))
     else:
         raise ValueError(f"不支持的重做类型：{kind}")
     return ok({"job": job.public(), "archived": moved}, 201)
@@ -398,6 +448,19 @@ async def calibrations(request: Request):
 
 
 # ------------------------------------------------------------------ 任务
+def media_environment(request: Request, *kinds: str) -> dict[str, str]:
+    values = {}
+    for kind in kinds:
+        grant = request.headers.get(f'x-studio-{kind}-grant')
+        if grant is not None:
+            if not re.fullmatch(r'[\w-]{1,512}\.[\w-]{43}', grant, re.ASCII):
+                raise ValueError('远端模型任务授权无效')
+            values[f'STUDIO_{kind.upper()}_GRANT'] = grant
+    if values:
+        values['STUDIO_MEDIA_BASE'] = os.environ.get('STUDIO_MODEL_SERVER_URL', 'http://127.0.0.1:3000')
+    return values
+
+
 def build_job(body: dict) -> tuple[str, list[str], str, str | None]:
     """页面传来的是"做什么 + 选项"，命令行参数在这里按白名单拼，不接受任意参数。"""
     kind = body["kind"]
@@ -467,7 +530,8 @@ async def jobs_root(request: Request):
                 raise ValueError("无效的任务提交凭据")
             request_id = str(UUID(request_id))
         kind, argv, title, file = build_job(body)
-        return ok(manager().submit(kind, argv, title, file, request_id).public(), 201)
+        return ok(manager().submit(kind, argv, title, file, request_id,
+                                   media_env=media_environment(request, 'image', 'video', 'text')).public(), 201)
     projects = request.query_params.getlist("project")
     return ok(manager().list(int(request.query_params.get("limit", 50)), set(projects) if projects else None))
 
@@ -541,10 +605,10 @@ def create_app() -> Starlette:
     (ROOT / "output").mkdir(exist_ok=True)
     api = [
         Route("/overview", overview), Route("/checks", get_checks), Route("/config", get_config),
-        Route("/model-routing", model_routing, methods=["GET", "PUT"]),
         Route("/history", get_history),
         Route("/storyboards", storyboards, methods=["GET", "POST"]),
         Route("/storyboards/{file}", storyboard, methods=["GET", "PUT"]),
+        Route('/vlog-opening/{file}', story_opening, methods=['GET', 'POST', 'PUT', 'DELETE']),
         Route("/projects/{file}", project, methods=['GET', 'DELETE']),
         Route("/projects/{file}/runs/{run}", run_report),
         Route("/projects/{file}/subtitles.vtt", subtitles),
@@ -552,7 +616,7 @@ def create_app() -> Starlette:
         Route("/projects/{file}/label", label, methods=["GET", "POST"]),
         Route("/scripts", scripts, methods=["GET", "POST"]), Route("/scripts/{file}", script),
         Route('/characters/{scope}', characters, methods=['GET', 'POST']),
-        Route('/characters/{scope}/{ident}', character, methods=['PUT']),
+        Route('/characters/{scope}/{ident}', character, methods=['PUT', 'DELETE']),
         Route('/characters/{scope}/{ident}/jobs/{job_id}', character_job_status),
         Route('/characters/{scope}/{ident}/portrait-upload', portrait_upload, methods=['PUT']),
         Route('/characters/{scope}/{ident}/{action}', character_job, methods=['POST']),

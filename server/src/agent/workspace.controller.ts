@@ -7,15 +7,19 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { managedMode, SessionGuard, type StudioRequest } from '../auth/session';
 import { RunStore } from './run-store';
+import { StudioEngineAdapter } from './studio-engine.adapter';
 
 const FILE = /^agent-run-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.json$/;
 const MEDIA = /^(preview\.mp4|subtitles\.srt|images\/(?:_candidates\/)?[a-zA-Z0-9_-]+\.png|audio\/[a-zA-Z0-9_-]+\.wav|clips\/[a-zA-Z0-9_-]+\.mp4|cast\/[a-zA-Z0-9_-]+\.png)$/;
 const JOB_ID = /^\d{4}-\d{6}-[0-9a-f]{4,32}$/;
 const REPORT_ID = /^[a-zA-Z0-9_-]{1,80}$/;
+const PORTRAIT_VIEWS = ['full', 'side', 'close', 'slight-left', 'three-quarter-left', 'three-quarter-right',
+  'profile-right', 'full-side-left', 'full-side-right', 'full-back'];
+const CHARACTER_MEDIA = new Set(['portrait.png', 'sample.wav', ...PORTRAIT_VIEWS.map((view) => `portrait-${view}.png`)]);
 
 function portraitQuery(view: unknown) {
   if (view === undefined) return '';
-  if (typeof view !== 'string' || !['half', 'full', 'side', 'close', 'missing'].includes(view)) {
+  if (typeof view !== 'string' || (view !== 'half' && view !== 'missing' && !PORTRAIT_VIEWS.includes(view))) {
     throw new BadRequestException('无效的定妆照角度');
   }
   return `?view=${view}`;
@@ -31,7 +35,38 @@ interface EngineJob {
 @UseGuards(SessionGuard)
 @Throttle({ default: { limit: 120, ttl: 60_000 } })
 export class WorkspaceController {
-  constructor(private readonly store: RunStore, private readonly config: ConfigService) {}
+  constructor(private readonly store: RunStore, private readonly config: ConfigService, private readonly adapter: StudioEngineAdapter) {}
+
+  @Post('api/local-model-jobs')
+  submitLocal(@Body() body: { kind?: unknown; options?: { only?: unknown; i2v?: unknown } }) {
+    if (managedMode()) throw new NotFoundException();
+    const kinds: Array<'text' | 'image' | 'video'> = [];
+    const only = body?.options?.only;
+    if (['image', 'cast', 'qa', 'calibrate'].includes(String(body?.kind)) || (body?.kind === 'run' && (!only || only === 'images'))) kinds.push('image');
+    if (body?.kind === 'i2v' || (body?.kind === 'run' && (only === 'i2v' || (!only && body.options?.i2v)))) kinds.push('video');
+    if (['plan', 'qa', 'calibrate'].includes(String(body?.kind)) || (body?.kind === 'run' && (!only || only === 'images'))) kinds.push('text');
+    return this.json('/api/jobs', 'POST', body, this.adapter.mediaHeaders('local', ...kinds));
+  }
+
+  @Post('api/local-model-jobs/:file/redo')
+  redoLocal(@Param('file') file: string, @Body() body: unknown) {
+    if (managedMode()) throw new NotFoundException();
+    return this.json(`/api/projects/${encodeURIComponent(file)}/redo`, 'POST', body, this.adapter.mediaHeaders('local', 'image', 'video', 'text'));
+  }
+
+  @Post('api/local-model-jobs/characters/:id/:action')
+  localPortrait(@Req() req: StudioRequest, @Param('id') id: string, @Param('action') action: string, @Query('view') view?: string) {
+    if (managedMode()) throw new NotFoundException();
+    if (action === 'portrait-reference') return this.referencePortrait(req, id, view);
+    if (action === 'portrait') return this.generateCharacter(req, id, action, req.body, view);
+    throw new NotFoundException();
+  }
+
+  @Post('api/local-model-jobs/scenes/:id')
+  localScene(@Req() req: StudioRequest, @Param('id') id: string) {
+    if (managedMode()) throw new NotFoundException();
+    return this.generateSceneImage(req, id);
+  }
 
   @Get('api/storyboards')
   async list(@Req() req: StudioRequest) {
@@ -69,6 +104,13 @@ export class WorkspaceController {
     return { ...project, storyboard_locked: !!run.preview && ['submitting', 'queued', 'running'].includes(run.preview.status) };
   }
 
+  @Post('api/projects/:file/redo')
+  redoProject(@Req() req: StudioRequest, @Param('file') file: string, @Body() body: { kind?: unknown; shot?: unknown }) {
+    this.projectRun(req, file);
+    return this.json(`/api/projects/${file}/redo`, 'POST', body,
+      this.adapter.mediaHeaders(this.scope(req), 'image', 'video', 'text'));
+  }
+
   @Get('api/characters/local')
   characters(@Req() req: StudioRequest) {
     return this.json(`/api/characters/${this.scope(req)}`);
@@ -91,7 +133,7 @@ export class WorkspaceController {
   }
 
   @Put('api/characters/local/:id/portrait-upload')
-  @Throttle({ default: { limit: 8, ttl: 60_000 } })
+  @Throttle({ default: { limit: 12, ttl: 60_000 } })
   uploadPortrait(@Req() req: StudioRequest, @Param('id') id: string, @Query('view') view?: string) {
     return this.uploadImage(req, `${this.characterPath(req, id)}/portrait-upload${portraitQuery(view)}`, 'PUT');
   }
@@ -109,7 +151,7 @@ export class WorkspaceController {
       throw new BadRequestException('请上传不超过 5 MB 的 PNG、JPEG 或 WebP 图片');
     }
     const response = await this.engine(path, {
-      method, headers: { 'Content-Type': type }, body: new Uint8Array(body),
+      method, headers: { 'Content-Type': type, ...(method === 'POST' ? this.adapter.mediaHeaders(this.scope(req), 'image') : {}) }, body: new Uint8Array(body),
     }, true);
     return response.json();
   }
@@ -117,7 +159,8 @@ export class WorkspaceController {
   @Post('api/characters/local/:id/:action')
   generateCharacter(@Req() req: StudioRequest, @Param('id') id: string, @Param('action') action: string, @Body() body: unknown, @Query('view') view?: string) {
     if (action !== 'portrait' && action !== 'sample') throw new NotFoundException();
-    return this.json(`${this.characterPath(req, id)}/${action}${portraitQuery(view)}`, 'POST', body);
+    return this.json(`${this.characterPath(req, id)}/${action}${portraitQuery(view)}`, 'POST', body,
+      action === 'portrait' ? this.adapter.mediaHeaders(this.scope(req), 'image') : {});
   }
 
   @Get('api/characters/local/:id/jobs/:job')
@@ -130,7 +173,9 @@ export class WorkspaceController {
   characterMedia(@Req() req: StudioRequest, @Res() res: Response, @Param('scope') scope: string,
     @Param('id') id: string, @Param('asset') asset: string) {
     this.characterPath(req, id);
-    if (scope !== this.scope(req) || !/^(portrait(?:-full|-side|-close|-[a-f0-9]{64})?\.png|sample\.wav)$/.test(asset)) throw new NotFoundException();
+    if (scope !== this.scope(req) || (!CHARACTER_MEDIA.has(asset) && !/^portrait-[a-f0-9]{64}\.png$/.test(asset))) {
+      throw new NotFoundException();
+    }
     return this.stream(req, res, `/files/_characters/${scope}/${id}/${asset}`, asset.endsWith('.wav') ? 'audio/wav' : 'image/png');
   }
 
@@ -163,7 +208,7 @@ export class WorkspaceController {
 
   @Post('api/assets/local/scenes/:id/image/generate')
   generateSceneImage(@Req() req: StudioRequest, @Param('id') id: string) {
-    return this.json(`${this.assetPath(req, 'scenes', id)}/image/generate`, 'POST');
+    return this.json(`${this.assetPath(req, 'scenes', id)}/image/generate`, 'POST', undefined, this.adapter.mediaHeaders(this.scope(req), 'image'));
   }
 
   @Get('api/assets/local/scenes/:id/jobs/:job')
@@ -266,10 +311,11 @@ export class WorkspaceController {
     this.projectRun(req, job.project);
   }
 
-  private async json<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
-    const response = await this.engine(path, { method, ...(body !== undefined && {
-      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-    }) });
+  private async json<T>(path: string, method = 'GET', body?: unknown, headers: Record<string, string> = {}): Promise<T> {
+    const response = await this.engine(path, {
+      method, headers: { ...headers, ...(body !== undefined && { 'Content-Type': 'application/json' }) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
     return response.json() as Promise<T>;
   }
 

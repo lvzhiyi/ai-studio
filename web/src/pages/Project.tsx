@@ -1,7 +1,8 @@
+import { useConfirmAction } from "../components/WorkspaceTheme";
 import { useMemo, useState } from "react";
 import { agentProjectId, api, downloadUrl, fmtSec, type Job, type Project, type ShotView } from "../api";
 import { MANAGED } from "../session";
-import { go, href, useAsync, useJobStream, useJobs, useOnProjectJobFinished, useToast, useModelRouting } from "../hooks";
+import { go, href, useAsync, useJobStream, useJobs, useOnProjectJobFinished, useToast } from "../hooks";
 import { ErrorBox, FaceScore, JobBadge, Loading, LogView, Markdown, Progress, Tabs, jobElapsed } from "../components/ui";
 import { StackedBars } from "../components/StackedBars";
 import { StoryboardEditor } from "./StoryboardEditor";
@@ -13,6 +14,7 @@ const TABS: [string, string][] = [
 ];
 
 export function ProjectPage({ file, tab }: { file: string; tab: string }) {
+  const confirmAction = useConfirmAction();
   const { data, error, reload } = useAsync(() => api.project(file), [file]);
   useOnProjectJobFinished(file, reload);
   const { jobs, refresh } = useJobs();
@@ -34,7 +36,7 @@ export function ProjectPage({ file, tab }: { file: string; tab: string }) {
         <div className="row wrap">
           {busy && <a className="busy" href={href("jobs", busy.id)}><JobBadge status={busy.status} /> {busy.title}</a>}
           <button className="btn danger" disabled={!!busy || !!p.storyboard_locked || deleting} onClick={async () => {
-            if (!confirm(`永久删除「${p.title}」？此操作会清理项目的剧本、分镜、生成素材和任务记录，无法撤销。角色库会保留。`)) return;
+            if (!await confirmAction(`永久删除「${p.title}」？此操作会清理项目的剧本、分镜、生成素材和任务记录，无法撤销。角色库会保留。`)) return;
             setDeleting(true);
             try { await api.deleteProject(file); refresh(); go("projects"); toast("项目已删除", "ok"); }
             catch (e) { toast((e as Error).message, "fail"); }
@@ -74,17 +76,15 @@ function ShotWall({ p }: { p: Project }) {
 }
 
 function ShotCard({ s, file }: { s: ShotView; file: string }) {
+  const confirmAction = useConfirmAction();
   const [view, setView] = useState<"clip" | "image">(s.clip ? "clip" : "image");
   const [cand, setCand] = useState<string | null>(null);
   const { jobs } = useJobs();
   const toast = useToast();
   const { refresh } = useJobs();
-  const routing = useModelRouting();
-  const routingBlocked = routing.loading || !!routing.pending || !!routing.error;
-  const busy = routingBlocked || jobs.some((j) => j.project === file && (j.status === "running" || j.status === "queued"));
+  const busy = jobs.some((j) => j.project === file && (j.status === "running" || j.status === "queued"));
   const redo = async (kind: "image" | "audio" | "clip", what: string) => {
-    if (routingBlocked) { toast("模型模式尚未就绪，请先完成切换或重新读取", "info"); return; }
-    if (!confirm(`${what}镜头 ${s.name}？${kind === "clip" ? "会换一个随机种子，出不同的动作。" : "旧文件会移到 _history，不会删除。"}`)) return;
+    if (!await confirmAction(`${what}镜头 ${s.name}？${kind === "clip" ? "会换一个随机种子，出不同的动作。" : "旧文件会移到 _history，不会删除。"}`)) return;
     try {
       const r = await api.redo(file, kind, s.name);
       toast(`已加入队列：${r.job.title}`, "info", href("jobs", r.job.id));
@@ -265,13 +265,14 @@ export function JobPanel({ id, height }: { id: string; height?: number }) {
 
 // ------------------------------------------------------------------ 定妆照
 function Cast({ p }: { p: Project }) {
+  const confirmAction = useConfirmAction();
   const { submit } = useJobs();
   if (!p.cast.length) return <div className="empty"><div className="empty-title">这个分镜表没有定义角色</div>到「编辑分镜」里加角色，镜头描述里用 {"{角色id}"} 引用。</div>;
   return (
     <div className="stack">
       <div className="row">
         <button className="btn" onClick={() => submit("cast", p.file, {})}>补齐定妆照</button>
-        <button className="btn" onClick={() => confirm("重画所有角色的定妆照？之后的镜头质检都会以新定妆照为准。") && submit("cast", p.file, { force: true })}>全部重画</button>
+        <button className="btn" onClick={async () => await confirmAction("重画所有角色的定妆照？之后的镜头质检都会以新定妆照为准。") && submit("cast", p.file, { force: true })}>全部重画</button>
         <span className="muted small">定妆照是质检比对的"标准脸"，也是参考图生成时喂给模型的参考。</span>
       </div>
       {p.cast.map((c) => (

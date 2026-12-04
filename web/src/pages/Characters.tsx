@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
-import { API_BASE, api, VOICES, type CharacterFields, type CharacterProfile, type PortraitView } from "../api";
+import { API_BASE, api, PORTRAIT_VIEWS, VOICES, type CharacterFields, type CharacterProfile, type PortraitView } from "../api";
 import { ErrorBox, Field, Loading } from "../components/ui";
 import { useAsync } from "../hooks";
+import { CardDelete } from '../components/CardDelete';
+import { vlogApi } from '../vlog-api';
 
-const blank: CharacterFields = { name: "", look: "", voice: "", emotion: "" };
-const views: [PortraitView, string][] = [['half', '正面半身'], ['full', '正面全身'], ['side', '侧身'], ['close', '面部特写']];
+const blank: CharacterFields = { name: "", look: "", background: "", voice: "", emotion: "" };
 
 export function Characters() {
   const { data, error, reload } = useAsync(api.characters, []);
@@ -13,9 +14,9 @@ export function Characters() {
   return <div className="stack">
     <div className="page-head"><div><h1>角色管理</h1><p className="muted">定妆照、音色和语气可以在多个项目的镜头里复用。</p></div></div>
     {error ? <ErrorBox error={error} onRetry={reload} /> : !data ? <Loading /> : <div className="split">
-      <aside className="card stack side-list">
+      <aside className="card stack side-list character-picker">
         <button className="btn" onClick={() => select(undefined)}>＋ 新建角色</button>
-        {data.map((item) => <button key={item.id} className={`list-row ${item.id === selected ? "on" : ""}`} onClick={() => select(item.id)}>{item.name}</button>)}
+        {data.map((item) => <div key={item.id} className="deletable role-row"><button className={`list-row ${item.id === selected ? 'on' : ''}`} onClick={() => select(item.id)}>{item.name}</button><CardDelete name={item.name} detail="将从资产库移除此角色，现有作品中的素材保留。" remove={async () => { await vlogApi.removeRole(item.id); if (selected === item.id) select(undefined); reload(); }} /></div>)}
       </aside>
       {selected && !profile ? <Loading /> : <CharacterForm key={selected ?? 'new'} profile={profile} onSaved={(id) => { select(id); reload(); }} reload={reload} />}
     </div>}
@@ -86,7 +87,32 @@ function CharacterForm({ profile, onSaved, reload }: { profile?: CharacterProfil
   });
   const portrait = (view: PortraitView) => profile?.portraits?.[view] ?? (view === 'half' ? profile?.portrait : null);
   const locked = !profile || dirty || busy || !!job;
-  const missing = views.filter(([view]) => !portrait(view)).length;
+  const missing = PORTRAIT_VIEWS.filter(([view]) => !portrait(view)).length;
+
+  function portraitCard(view: PortraitView, label: string) {
+    const url = portrait(view);
+    return <div key={view} className="stack tight">
+      <h4>{label}</h4>
+      <div className="portrait-frame">
+        {url ? <a href={API_BASE + url} target="_blank" rel="noreferrer"><img src={API_BASE + url} alt={`${profile?.name} · ${label}`} /></a>
+          : <span className="muted small">尚未生成</span>}
+      </div>
+      <button className="btn small" disabled={locked} onClick={() => generate('portrait', view)}>
+        {url ? '重画' : '生成'}{label}
+      </button>
+      <Field label={`${url ? '更换' : '直接上传'}${label}`}>
+        <input type="file" accept="image/png,image/jpeg,image/webp" disabled={locked} onChange={(event) => {
+          const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = '';
+          if (profile && file) void run(async () => {
+            await api.uploadPortrait(profile.id, file, view);
+            setStatus(`${label}已保存`);
+            reload();
+          });
+        }} />
+      </Field>
+    </div>;
+  }
 
   return <section className="card stack grow">
     <h2>{profile?.name ?? '新建角色'}</h2>
@@ -99,6 +125,7 @@ function CharacterForm({ profile, onSaved, reload }: { profile?: CharacterProfil
       });
     }}>
       <Field label="角色名称"><input required maxLength={80} value={fields.name} onChange={(e) => change('name', e.target.value)} /></Field>
+      <Field label="人物背景（选填）" hint="复制即梦提示词时会附上。建议用两三句话写年龄、身份和性格。"><textarea rows={3} maxLength={1000} value={fields.background ?? ''} onChange={(e) => change('background', e.target.value)} /></Field>
       <Field label="外貌描述" hint="用于生成定妆照和镜头；建议写英文"><textarea required rows={3} maxLength={2000} value={fields.look} onChange={(e) => change('look', e.target.value)} /></Field>
       <div className="row wrap">
         <Field label="音色"><select value={fields.voice} onChange={(e) => change('voice', e.target.value)}>
@@ -109,8 +136,8 @@ function CharacterForm({ profile, onSaved, reload }: { profile?: CharacterProfil
       <div><button className="btn primary" disabled={!dirty || busy || !!job}>保存角色</button></div>
     </form>
     <div className="stack tight">
-      <h3>定妆照 · {views.length - missing}/{views.length}</h3>
-      <p className="muted small">可直接上传任一角度的成图，选图后即保存。Vlog 自拍优先使用正面半身照。</p>
+      <h3>定妆照 · {PORTRAIT_VIEWS.length - missing}/{PORTRAIT_VIEWS.length}</h3>
+      <p className="muted small">选图后即保存。左右以画面方向为准，Vlog 自拍优先用正面半身照。</p>
       <Field label="上传参考图（可选）" hint="先保存角色。推荐清晰的单人正脸照，支持 PNG、JPEG、WebP，最大 5 MB，最长边 4096 像素。">
         <input type="file" accept="image/png,image/jpeg,image/webp" disabled={!profile || busy || !!job} onChange={(event) => {
           const file = event.currentTarget.files?.[0];
@@ -132,32 +159,11 @@ function CharacterForm({ profile, onSaved, reload }: { profile?: CharacterProfil
         {reference ? '用参考图补齐定妆照' : '补齐定妆照'}
       </button></div>
       <p className="muted small">补齐只生成缺少的图片。未上传参考图时，其他角度优先参考正面半身照。</p>
-      <div className="portrait-grid">
-        {views.map(([view, label]) => {
-          const url = portrait(view);
-          return <div key={view} className="stack tight">
-            <h4>{label}</h4>
-            <div className="portrait-frame">
-              {url ? <a href={API_BASE + url} target="_blank" rel="noreferrer"><img src={API_BASE + url} alt={`${profile?.name} · ${label}`} /></a>
-                : <span className="muted small">尚未生成</span>}
-            </div>
-            <button className="btn small" disabled={locked} onClick={() => generate('portrait', view)}>
-              {url ? '重画' : '生成'}{label}
-            </button>
-            <Field label={`${url ? '更换' : '直接上传'}${label}`}>
-              <input type="file" accept="image/png,image/jpeg,image/webp" disabled={locked} onChange={(event) => {
-                const file = event.currentTarget.files?.[0];
-                event.currentTarget.value = '';
-                if (profile && file) void run(async () => {
-                  await api.uploadPortrait(profile.id, file, view);
-                  setStatus(`${label}已保存`);
-                  reload();
-                });
-              }} />
-            </Field>
-          </div>;
-        })}
-      </div>
+      <div className="portrait-grid">{PORTRAIT_VIEWS.map(([view, label]) => portraitCard(view, label))}</div>
+      {portrait('close') && <details>
+        <summary>旧版面部特写</summary>
+        {portraitCard('close', '面部特写')}
+      </details>}
       <h3>旁白测试</h3>
       <Field label="试听文本"><textarea rows={2} maxLength={500} value={line} onChange={(e) => setLine(e.target.value)} /></Field>
       <div><button className="btn" disabled={!profile || dirty || busy || !!job || !line.trim()} onClick={() => generate('sample')}>生成试听</button></div>

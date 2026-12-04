@@ -52,13 +52,27 @@ function checkOrigin(req: Request): void {
   if (origin !== expected) throw new UnauthorizedException();
 }
 
+export function localBrowserOrigin(origin: string): boolean {
+  if ((process.env.CORS_ORIGINS ?? '').split(',').some(value => value.trim() === origin)) return true;
+  try {
+    const url = new URL(origin);
+    return ['http:', 'https:'].includes(url.protocol) && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
 @Injectable()
 export class SessionGuard implements CanActivate {
   constructor(private readonly sessions: Sessions) {}
 
   canActivate(context: ExecutionContext): boolean {
-    if (!managedMode()) return true;
     const req = context.switchToHttp().getRequest<StudioRequest>();
+    if (!managedMode()) {
+      const origin = req.get('origin');
+      if (origin && !localBrowserOrigin(origin) && !['GET', 'HEAD'].includes(req.method)) throw new UnauthorizedException();
+      return true;
+    }
     if (!['GET', 'HEAD'].includes(req.method)) checkOrigin(req);
     req.studioUser = this.sessions.user(req);
     if (!req.studioUser) throw new UnauthorizedException();

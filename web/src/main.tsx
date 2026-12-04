@@ -1,9 +1,9 @@
 import { useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles.css";
+import { WorkspaceTheme } from "./components/WorkspaceTheme";
 import { Providers, href, useJobs, useRoute } from "./hooks";
 import { Progress, jobElapsed } from "./components/ui";
-import { ModelSelector } from "./components/ModelSelector";
 import { Dashboard } from "./pages/Dashboard";
 import { Projects } from "./pages/Projects";
 import { ProjectPage } from "./pages/Project";
@@ -14,6 +14,7 @@ import { Quick } from "./pages/Quick";
 import { Agent } from "./pages/Agent";
 import { Assets } from "./pages/Assets";
 import { VlogCreate, VlogDetail } from "./pages/Vlog";
+import { Models } from "./pages/Models";
 import { MANAGED, SessionGate } from "./session";
 
 const NAV: [string, string, string][] = [
@@ -21,6 +22,7 @@ const NAV: [string, string, string][] = [
   ["agent", "短剧 Agent", "✦"],
   ["projects", "项目", "▤"],
   ["assets", "资产库", "♙"],
+  ["models", "模型管理", "◈"],
   ["quick", "试一张图", "◐"],
   ["jobs", "任务", "≡"],
   ["history", "运行历史", "▥"],
@@ -47,7 +49,7 @@ function JobBar() {
   );
 }
 
-const MANAGED_PAGES = new Set(["agent", "projects", "p", "jobs", "assets", "vlog"]);
+const MANAGED_PAGES = new Set(["agent", "projects", "p", "jobs", "assets", "vlog", "models"]);
 
 function App({ user, logout }: { user?: string; logout?: () => void }) {
   const route = useRoute();
@@ -66,6 +68,7 @@ function App({ user, logout }: { user?: string; logout?: () => void }) {
     case "projects": body = <Projects />; break;
     case "vlog": body = !rest[0] || rest[0] === "new" ? <VlogCreate /> : <VlogDetail key={rest[0]} id={rest[0]} />; break;
     case "assets": body = <Assets tab={rest[0]} />; break;
+    case "models": body = <Models />; break;
     case "p": body = <ProjectPage file={rest[0]} tab={rest[1] || "shots"} />; break;
     case "quick": body = <Quick />; break;
     case "jobs": body = rest[0] ? <JobDetail id={rest[0]} /> : <Jobs />; break;
@@ -81,7 +84,7 @@ function App({ user, logout }: { user?: string; logout?: () => void }) {
         <div className="brand">ai-studio<span>本地 AI 视频工作台</span></div>
         <nav>
           {NAV.filter(([key]) => !MANAGED || MANAGED_PAGES.has(key)).map(([k, label, icon]) => (
-            <a key={k} href={href(...(k ? [k] : []))} className={active === k ? "on" : ""}>
+            <a key={k} href={href(...(k ? [k] : []))} aria-current={active === k ? "page" : undefined} className={active === k ? "on" : ""}>
               <span className="icon" aria-hidden>{icon}</span>{label}
             </a>
           ))}
@@ -89,7 +92,6 @@ function App({ user, logout }: { user?: string; logout?: () => void }) {
         <div className="side-foot muted small">{user ? <>{user} <button className="btn small" onClick={logout}>退出登录</button></> : "uv run studio web"}</div>
       </aside>
       <main className="main">
-        {!MANAGED && <ModelSelector />}
         <JobBar />
         <div className="content">{body}</div>
       </main>
@@ -97,6 +99,6 @@ function App({ user, logout }: { user?: string; logout?: () => void }) {
   );
 }
 
-createRoot(document.getElementById("root")!).render(MANAGED
+createRoot(document.getElementById("root")!).render(<WorkspaceTheme>{MANAGED
   ? <SessionGate>{(user, logout) => <Providers key={user}><App user={user} logout={logout} /></Providers>}</SessionGate>
-  : <Providers><App /></Providers>);
+  : <Providers><App /></Providers>}</WorkspaceTheme>);

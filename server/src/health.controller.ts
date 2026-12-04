@@ -9,6 +9,6 @@ export class HealthController {
 
   @Get()
   check(): { ok: true; mode: 'live' | 'mock' } {
-    return { ok: true, mode: this.config.get<string>('LLM_API_KEY') ? 'live' : 'mock' };
+    return { ok: true, mode: this.config.get<string>('LLM_DEMO_MODE') === '1' ? 'mock' : 'live' };
   }
 }

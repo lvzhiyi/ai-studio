@@ -3,6 +3,7 @@ import { ENGINE_ADAPTER, EngineAdapter } from '../../agent/engine-port';
 import { RunFinish, RunInput, RunStore, RunView } from '../../agent/run-store';
 import { LoopResult, runToolLoop, Tool, ToolLoopError, ToolTrace } from '../../agent/tool-loop';
 import { LlmService } from '../../llm/llm.service';
+import { modelOwner } from '../../llm/model-settings';
 import { bagWithInput, createDramaTools, DramaBag } from './drama.tools';
 
 export interface RunResultBody {
@@ -52,7 +53,7 @@ export class DramaRunService {
     const trace: ToolTrace[] = [];
     let outcome: LoopResult;
     try {
-      outcome = await runToolLoop(this.toolsOverride ?? createDramaTools(this.llm, this.engine), {
+      outcome = await runToolLoop(this.toolsOverride ?? createDramaTools(this.llm, this.engine, modelOwner(this.store.owner(id))), {
         signal,
         bag,
         emit: (event) => {

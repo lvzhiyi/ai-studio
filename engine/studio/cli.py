@@ -36,11 +36,11 @@ def cmd_check(cfg: dict, _args) -> int:
 
 
 def cmd_image(cfg: dict, args) -> int:
-    from .comfy import ComfyClient
+    from .comfy import make_image
 
     out = ROOT / "output" / "_quick" / f"{time.strftime('%Y%m%d-%H%M%S')}.png"
     t0 = time.time()
-    ComfyClient(cfg["comfy"]).generate(args.prompt, out, seed=args.seed)
+    make_image(cfg["comfy"]).generate(args.prompt, out, seed=args.seed)
     print(f"✅ {out}（用时 {time.time() - t0:.0f}s）")
     return 0
 
@@ -99,7 +99,7 @@ def _load_sb(path: str):
 
 
 def cmd_cast(cfg: dict, args) -> int:
-    from .comfy import ComfyClient, make_editor
+    from .comfy import make_image, make_editor
     from .face import FaceMatcher
     from .qa import cast_angles, ensure_cast
 
@@ -107,7 +107,7 @@ def cmd_cast(cfg: dict, args) -> int:
     if not sb["characters"]:
         print("分镜表里没有定义 characters，不需要定妆照")
         return 0
-    comfy = ComfyClient(cfg["comfy"])
+    comfy = make_image(cfg["comfy"])
     comfy.ping()
     faces = FaceMatcher()
     front = ensure_cast(sb, out, comfy, faces, force=args.force)
@@ -122,13 +122,13 @@ def cmd_cast(cfg: dict, args) -> int:
 
 
 def cmd_qa(cfg: dict, args) -> int:
-    from .comfy import ComfyClient, ComfyError
+    from .comfy import make_image, ComfyError
     from .qa import inspect_existing
 
     sb, out = _load_sb(args.storyboard)
     if args.no_vision:
         cfg.setdefault("qa", {})["vision"] = False
-    comfy = ComfyClient(cfg["comfy"])
+    comfy = make_image(cfg["comfy"])
     try:
         comfy.ping()
     except ComfyError:
@@ -147,10 +147,10 @@ def cmd_label(cfg: dict, args) -> int:
 
 def cmd_calibrate(cfg: dict, args) -> int:
     from .calibrate import run as calibrate
-    from .comfy import ComfyClient, ComfyError
+    from .comfy import make_image, ComfyError
 
     sb, out = _load_sb(args.storyboard)
-    comfy = ComfyClient(cfg["comfy"])
+    comfy = make_image(cfg["comfy"])
     try:
         comfy.ping()
     except ComfyError:
@@ -240,6 +240,12 @@ def cmd_scene_image(cfg: dict, args) -> int:
     return 0
 
 
+def cmd_opening(cfg, args):
+    from .web.opening import generate
+    generate(cfg, args.file)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="studio", description="本地 AI 短剧生产线")
     p.add_argument("--llm-mode", choices=["local", "cloud", "auto"], help="拆分镜/看图：仅本地、仅云端或自动兜底")
@@ -282,11 +288,13 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--host", default="127.0.0.1", help="只给本机用；局域网访问改成 0.0.0.0")
     s.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
 
+    from .web.characters import PORTRAIT_VIEWS
+
     s = sub.add_parser('character', help='生成角色库定妆照或旁白')
     s.add_argument('scope')
     s.add_argument('id')
     s.add_argument('action', choices=['portrait', 'portrait-reference', 'sample'])
-    s.add_argument('--view', choices=['half', 'full', 'side', 'close', 'missing'], default='half')
+    s.add_argument('--view', choices=[*PORTRAIT_VIEWS, 'missing'], default='half')
 
     s = sub.add_parser('voice-sample', help='生成资产库音色试听')
     s.add_argument('scope')
@@ -295,6 +303,8 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser('scene-image', help='根据描述生成资产库场景图')
     s.add_argument('scope')
     s.add_argument('id')
+
+    sub.add_parser('vlog-opening', help='生成故事首帧').add_argument('file')
 
     s = sub.add_parser("runs", help="查看运行历史（耗时、通过率）")
     s.add_argument("--project", help="只看某个项目（分镜表里的 title）")
@@ -323,16 +333,20 @@ def main(argv: list[str] | None = None) -> int:
         cfg["lmstudio"].setdefault("cloud", {})["enabled"] = args.llm_mode != "local"
     if getattr(args, "no_qa", False):
         cfg.setdefault("qa", {})["enabled"] = False
-    if getattr(args, "no_edit", False) and isinstance(cfg["comfy"].get("edit"), dict):
-        cfg["comfy"]["edit"]["enabled"] = False
+    if getattr(args, "no_edit", False):
+        cfg["comfy"]["disable_edit"] = True
     if args.cmd in {"plan", "import", "run", "qa", "calibrate"}:
         mode = cfg["lmstudio"].get("routing_mode", "auto")
         label = {"local": "仅本地", "cloud": "仅云端", "auto": "本地优先、云端兜底"}.get(mode, "未知模式")
-        print(f"[{time.strftime('%H:%M:%S')}] 模型路由：{label}（用于拆分镜和看图质检；出图由 ComfyUI 执行）", flush=True)
+        from .remote_media import enabled
+        if enabled('text'):
+            label = '模型管理 · 已选远端文字模型'
+        image_engine = 'GPT Image' if enabled('image') else 'ComfyUI'
+        print(f"[{time.strftime('%H:%M:%S')}] 模型路由：{label}（用于引擎拆分镜和看图质检；出图由 {image_engine} 执行）", flush=True)
     handler = {"check": cmd_check, "image": cmd_image, "plan": cmd_plan, "import": cmd_import, "run": cmd_run,
                "cast": cmd_cast, "qa": cmd_qa, "calibrate": cmd_calibrate, "label": cmd_label, "runs": cmd_runs,
                "i2v": cmd_i2v, "web": cmd_web, 'character': cmd_character,
-               'voice-sample': cmd_voice_sample, 'scene-image': cmd_scene_image}[args.cmd]
+               'voice-sample': cmd_voice_sample, 'scene-image': cmd_scene_image, 'vlog-opening': cmd_opening}[args.cmd]
     try:
         return handler(cfg, args)
     except KeyboardInterrupt:

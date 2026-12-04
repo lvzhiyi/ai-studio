@@ -13,7 +13,7 @@
 
 ## 约束
 
-- 密钥只放在 `server/.env`（已忽略）；前端不打包任何密钥，调用云端模型只能经过 server。
+- 服务级密钥放在 `server/.env`（已忽略）；用户通过模型管理提交的 API Key 加密保存在 Server 私有数据目录。前端不保存密钥，模型管理的远端调用只能经过 Server。
 - 引擎只监听本机，不直接对外提供服务。
 - 第三方 API 以各自的锁文件（`web/package-lock.json`、`server/pnpm-lock.yaml`、`engine/uv.lock`）锁定的版本为准，不凭记忆写。
 - 日志里不打印故事内容、请求体和响应体。

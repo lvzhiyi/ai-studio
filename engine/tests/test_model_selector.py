@@ -1,5 +1,4 @@
 import asyncio
-import io
 import json
 import os
 import tempfile
@@ -67,50 +66,30 @@ class ModeTests(unittest.TestCase):
 
 
 class SettingsTests(unittest.TestCase):
-    def test_persistence_validation_and_job_snapshot(self):
-        from studio.web import model_routing as routing
+    def test_web_queue_uses_local_mode_without_a_grant(self):
         from studio.web import jobs
-        with tempfile.TemporaryDirectory() as directory, patch.object(routing, "SETTINGS_FILE", Path(directory)/"mode.json"), patch.object(
-                routing, "load_config", return_value={"lmstudio": {"cloud": {"enabled": False}}}), patch.object(
+        with tempfile.TemporaryDirectory() as directory, patch.object(
                 jobs, "JOBS_DIR", Path(directory)/"jobs"), patch.object(jobs.threading.Thread, "start"):
-            self.assertEqual(routing.get_mode(), "local")
-            routing.set_mode("auto")
             manager = jobs.JobManager()
-            first = manager.submit("plan", ["plan", "test.txt"], "test")
-            routing.set_mode("local")
-            second = manager.submit("plan", ["plan", "test.txt"], "test")
-            self.assertEqual(first.argv[:2], ["--llm-mode", "auto"])
-            self.assertEqual(second.argv[:2], ["--llm-mode", "local"])
-            with self.assertRaises(ValueError):
-                routing.set_mode("bad-mode")
-            self.assertEqual(routing.get_mode(), "local")
+            job = manager.submit("plan", ["plan", "test.txt"], "test")
+            self.assertEqual(job.argv[:2], ["--llm-mode", "local"])
             restored = jobs.JobManager()
-            self.assertEqual(restored.get(first.id).argv[:2], ["--llm-mode", "auto"])
+            self.assertEqual(restored.get(job.id).argv[:2], ["--llm-mode", "local"])
 
-    def test_mode_api_round_trip_and_invalid_input(self):
-        from studio.web import model_routing as routing
-        async def request(method, body=None):
-            result = []
-            async def receive():
-                return {"type": "http.request", "body": json.dumps(body or {}).encode()}
-            async def send(message):
-                result.append(message)
-            app = webapp.create_app()
-            await app({"type": "http", "method": method, "path": "/api/model-routing", "raw_path": b"/api/model-routing",
-                       "query_string": b"", "headers": [], "scheme": "http", "server": ("test", 80),
-                       "client": ("127.0.0.1", 1), "root_path": "", "http_version": "1.1"}, receive, send)
-            return result[0]["status"], json.loads(result[-1]["body"])
-        with tempfile.TemporaryDirectory() as directory, patch.object(routing, "SETTINGS_FILE", Path(directory)/"mode.json"), patch.object(
-                routing, "load_config", return_value={"lmstudio": {"model": "local", "cloud": {"enabled": False}}}):
-            status, data = asyncio.run(request("GET"))
-            self.assertEqual(status, 200)
-            self.assertEqual(data["mode"], "local")
-            status, data = asyncio.run(request("PUT", {"mode": "auto"}))
-            self.assertEqual(status, 200)
-            self.assertEqual(data["mode"], "auto")
-            status, _ = asyncio.run(request("PUT", {"mode": "invalid"}))
-            self.assertEqual(status, 400)
-            self.assertEqual(routing.get_mode(), "auto")
+    def test_grant_routes_to_server_without_cloud_or_local_fallback(self):
+        cfg = {"model": "local", "url": "http://localhost:1234/v1", "routing_mode": "local"}
+        with patch.dict(os.environ, {"STUDIO_TEXT_GRANT": "test-grant"}), \
+                patch.object(llm.urllib.request, "build_opener") as opener, \
+                patch.object(llm.urllib.request, "urlopen") as direct:
+            opener.return_value.open.return_value = response()
+            self.assertEqual(llm.chat(cfg, MESSAGES), "ok")
+            req = opener.return_value.open.call_args.args[0]
+            self.assertTrue(req.full_url.endswith("/internal/model-media/text"))
+            self.assertEqual(req.get_header("X-studio-grant"), "test-grant")
+            opener.return_value.open.side_effect = TimeoutError()
+            with self.assertRaises(llm.LLMError):
+                llm.chat(cfg, MESSAGES)
+            direct.assert_not_called()
 
     def test_config_api_masks_invalid_key_env(self):
         from starlette.requests import Request

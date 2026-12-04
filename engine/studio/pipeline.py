@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from . import storyboard as sbmod
 from . import subtitle, video
 from .artifacts import artifact_path
-from .comfy import ComfyClient
+from .comfy import make_image
 from .config import ROOT
 
 STAGES = ("images", "audio", "i2v", "subtitle", "video")
@@ -65,23 +65,39 @@ def run(sb_path: Path, cfg: dict, only: str | None = None, force: bool = False, 
 
 def _vlog(sb: dict, out: Path, cfg: dict, m, shot_id: int | None, redo: bool) -> None:
     """Render one beat, or assemble only verified motion clips in storyboard order."""
-    from .i2v import frames_for
     from .tts import duration
 
     vcfg = {**cfg['video'], 'width': 720, 'height': 1280}
     icfg = cfg.get('i2v', {})
-    fps, cap = int(icfg.get('fps', 24)), int(icfg.get('max_frames', 121))
+    fps = int(icfg.get('fps', 24))
     if shot_id is not None:
         shot = next((row for row in sb['shots'] if row['id'] == shot_id), None)
         if shot is None:
             raise ValueError('找不到该节拍')
         seconds = shot['duration']
-        if frames_for(seconds, fps, cap) < seconds * fps:
-            raise ValueError('节拍长于当前图生视频模型的上限')
+        if not 1 <= seconds <= 60:
+            raise ValueError('Vlog 片段时长应在 1–60 秒之间')
+        # Only this explicit Vlog shot opts into a longer render, in LTX's 8k+1 frame units.
+        import math
+        icfg = {**icfg, 'max_frames': 8 * math.ceil((seconds * fps - 1) / 8) + 1}
+        cfg = {**cfg, 'i2v': icfg}
         single = {**sb, 'shots': [shot], 'characters': {cid: sb['characters'][cid] for cid in shot['characters']}}
         cfg = {**cfg, 'qa': {**cfg.get('qa', {}), 'cast_angles': False}}
-        with m.stage('images'):
-            _images(single, out, cfg, False, m, free_after=True)
+        opening = out / 'opening' / 'selected.png'
+        no_image = (opening.parent / 'no-image').exists() and not opening.is_file()
+        if no_image:
+            from .remote_media import enabled
+            if enabled('video'):
+                raise ValueError('当前远端视频接口要求首帧。请选择本地 LTX 或为故事设置首帧。')
+        else:
+            with m.stage('images'):
+                if shot_id == sb['shots'][0]['id'] and opening.is_file():
+                    target = out / 'images' / f'{sbmod.shot_name(shot)}.png'
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with artifact_path(target) as temp:
+                        shutil.copyfile(opening, temp)
+                else:
+                    _images(single, out, cfg, False, m, free_after=True)
         with m.stage('audio'):
             _audio(single, out, cfg, False, m)
         timeline = _timeline(single['shots'], out, vcfg)
@@ -91,7 +107,7 @@ def _vlog(sb: dict, out: Path, cfg: dict, m, shot_id: int | None, redo: bool) ->
             if redo:
                 from random import randint
                 cfg = {**cfg, 'i2v': {**icfg, 'seed': randint(1, 2**31 - 1)}}
-            _i2v(single, out, cfg, timeline, redo, m, None, strict=True)
+            _i2v(single, out, cfg, timeline, redo, m, None, strict=True, no_image=no_image)
         return
 
     timeline = _timeline(sb['shots'], out, vcfg)
@@ -151,9 +167,10 @@ def _images(sb: dict, out: Path, cfg: dict, force: bool, m, free_after: bool) ->
         _log("出图：复用已完成的镜头")
         return
 
-    comfy = ComfyClient(cfg["comfy"])
+    comfy = make_image(cfg["comfy"])
     source = "本地" if urlsplit(comfy.url).hostname in {"localhost", "127.0.0.1", "::1"} else "远程"
-    _log(f"出图引擎：{source} ComfyUI｜文生图工作流 {comfy.profile}")
+    engine_label = comfy.profile if comfy.profile == 'GPT Image' else f'ComfyUI｜文生图工作流 {comfy.profile}'
+    _log(f"出图引擎：{source} {engine_label}")
     comfy.ping()
     editor = make_editor(cfg["comfy"])
     _log("有角色的镜头：" + ("参考图编辑（照着定妆照画）" if editor else "文生图"))
@@ -202,7 +219,7 @@ def _release_memory(cfg: dict) -> None:
 
 
 def _i2v(sb: dict, out: Path, cfg: dict, timeline: list[dict], force: bool, m, shots: set[str] | None,
-         *, strict: bool = False) -> None:
+         *, strict: bool = False, no_image: bool = False) -> None:
     """每个镜头：图 + 动作描述 → 视频片段 clips/NN.mp4，长度按时间线（台词时长）定。"""
     from . import i2v
     from .samples import reference_images
@@ -222,7 +239,7 @@ def _i2v(sb: dict, out: Path, cfg: dict, timeline: list[dict], force: bool, m, s
         name = sbmod.shot_name(s)
         if shots and name not in shots and str(s["id"]) not in shots:
             continue
-        if not (out / "images" / f"{name}.png").exists():
+        if not no_image and not (out / "images" / f"{name}.png").exists():
             if strict:
                 raise ValueError(f'镜头 {name} 没有首帧图')
             _log(f"  镜头 {name} 还没有图片，跳过")
@@ -246,7 +263,7 @@ def _i2v(sb: dict, out: Path, cfg: dict, timeline: list[dict], force: bool, m, s
     _release_memory(cfg)
 
     faces = None
-    if icfg.get("face_check", True) and any(s["characters"] for s in todo):
+    if not no_image and icfg.get("face_check", True) and any(s["characters"] for s in todo):
         from .face import FaceMatcher
         faces = FaceMatcher()
     thr = float(cfg.get("qa", {}).get("face_threshold", 0.40))
@@ -257,7 +274,7 @@ def _i2v(sb: dict, out: Path, cfg: dict, timeline: list[dict], force: bool, m, s
         frames = i2v.frames_for(dur.get(name, 2.0), fps, max_frames)
         seed = int(icfg.get("seed") or s.get("seed") or 42)  # --seed 覆盖 > 镜头自己的 seed > 42
         with artifact_path(clip) as temp:
-            r = engine.generate(img, i2v.build_prompt(s, sb["characters"]), frames, temp, seed=seed)
+            r = engine.generate(None if no_image else img, i2v.build_prompt(s, sb["characters"]), frames, temp, seed=seed)
             if strict:
                 video.require_video_duration(temp, dur[name])
         ev = {"shot": name, "sec": r["sec"], "frames": frames, "video_sec": round(frames / fps, 2), "seed": seed,

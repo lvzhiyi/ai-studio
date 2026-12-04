@@ -1,5 +1,6 @@
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
+import { getStorageToken, ThrottlerStorageService } from '@nestjs/throttler';
 import { createServer, type Server } from 'node:http';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -8,7 +9,7 @@ import { join } from 'node:path';
 import { AppModule } from '../app.module';
 import { configureApp } from '../app.setup';
 import { addAccount } from '../auth/accounts';
-import { LlmService } from '../llm/llm.service';
+import { LlmService, UpstreamError } from '../llm/llm.service';
 import { VlogStore, type Diary, type Episode, type VlogProject } from '../vlog/vlog.store';
 import { VlogController } from '../vlog/vlog.controller';
 import { ConfigService } from '@nestjs/config';
@@ -41,6 +42,8 @@ describe('托管工作台', () => {
     process.env.STUDIO_MANAGED = '1';
     process.env.ACCOUNT_DATA_DIR = dir;
     process.env.VLOG_DATA_DIR = join(dir, 'vlog');
+    process.env.MODEL_DATA_DIR = join(dir, 'models');
+    process.env.LLM_DEMO_MODE = '1';
     process.env.RATE_LIMIT_PER_MINUTE = '100';
     engine = createServer((req, res) => {
       const path = req.url?.split('?')[0];
@@ -95,7 +98,11 @@ describe('托管工作台', () => {
     });
     await new Promise<void>((resolve) => engine.listen(0, '127.0.0.1', resolve));
     process.env.ENGINE_BASE_URL = `http://127.0.0.1:${(engine.address() as { port: number }).port}`;
-    const mod = await Test.createTestingModule({ imports: [AppModule] }).compile();
+    const rateLimits = new ThrottlerStorageService();
+    const increment = rateLimits.increment.bind(rateLimits);
+    rateLimits.increment = (key, ...options) => increment(`${expect.getState().currentTestName}:${key}`, ...options);
+    const mod = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(getStorageToken()).useValue(rateLimits).compile();
     app = mod.createNestApplication<NestExpressApplication>({ logger: false });
     configureApp(app);
     const store = app.get(RunStore);
@@ -121,6 +128,187 @@ describe('托管工作台', () => {
     if (engine) await new Promise<void>((resolve) => engine.close(() => resolve()));
     if (dir) await rm(dir, { recursive: true, force: true });
     for (const key of ['STUDIO_MANAGED', 'ACCOUNT_DATA_DIR', 'VLOG_DATA_DIR', 'ENGINE_BASE_URL', 'RATE_LIMIT_PER_MINUTE']) delete process.env[key];
+  });
+
+  it('模型由账号独立保存、切换和移除，媒体回调只接受对应类别的签名', async () => {
+    const { ModelSettings } = await import('../llm/model-settings');
+    const models = app.get(ModelSettings);
+    const root = '/api/models';
+    expect((await request(root)).status).toBe(401);
+    const apiKey = 'test-model-key';
+    const response = await request(root, alice, 'POST', { provider: 'gptImage', apiKey });
+    expect(response.status).toBe(201);
+    type View = ReturnType<typeof models.view>;
+    const saved = await response.json() as View;
+    const id = saved.profiles[0].id;
+    expect(JSON.stringify(saved)).not.toContain(apiKey);
+    expect(saved.active).toEqual({});
+    expect((await (await request(root, bob)).json() as View).profiles).toEqual([]);
+    expect((await request(`${root}/active/image`, bob, 'PUT', { id })).status).toBe(404);
+    expect((await request(`${root}/active/image`, alice, 'PUT', { id })).status).toBe(200);
+    const grant = models.grant(aliceScope, 'image')!;
+    const image = Buffer.from('89504e470d0a1a0a', 'hex');
+    const http = global.fetch;
+    const provider = jest.spyOn(global, 'fetch').mockImplementation((url, init) => {
+      if (url === 'https://api.openai.com/v1/images/generations') {
+        expect(new Headers(init?.headers).get('authorization')).toBe(`Bearer ${apiKey}`);
+        return Promise.resolve(Response.json({ data: [{ b64_json: image.toString('base64') }] }));
+      }
+      if (url === 'https://api.openai.com/v1/images/edits') {
+        expect(new Headers(init?.headers).get('authorization')).toBe(`Bearer ${apiKey}`);
+        const form = init?.body as FormData;
+        expect(form.get('model')).toBe(saved.profiles[0].model);
+        expect(form.get('image')).toBeInstanceOf(Blob);
+        return Promise.resolve(Response.json({ data: [{ b64_json: image.toString('base64') }] }));
+      }
+      return http(url, init);
+    });
+    try {
+      const generate = (kind: string, ref?: string) => request(`/internal/model-media/${kind}`, undefined, 'POST', { prompt: '茶室', image: ref }, { 'x-studio-grant': grant });
+      expect((await generate('video')).status).toBe(404);
+      const output = await generate('image');
+      expect(output.status).toBe(201);
+      expect(Buffer.from(await output.arrayBuffer())).toEqual(image);
+      const edited = await generate('image', image.toString('base64'));
+      expect(edited.status).toBe(201);
+      expect(Buffer.from(await edited.arrayBuffer())).toEqual(image);
+      expect((await request(`${root}/${id}`, alice, 'DELETE')).status).toBe(200);
+      expect((await generate('image')).status).toBe(404);
+      expect((await (await request(root, alice)).json() as View).active).toEqual({});
+    } finally {
+      provider.mockRestore();
+    }
+  });
+
+  it('引擎拆分镜与看图质检使用已选文字模型的授权', async () => {
+    const { ModelSettings } = await import('../llm/model-settings');
+    const models = app.get(ModelSettings);
+    const baseUrl = 'https://relay.example.com/compatible/v1';
+    const body = { provider: 'openaiCompatible', model: 'test-vision-model', apiKey: 'test-text-grant-key', baseUrl: `${baseUrl}/` };
+    expect((await request('/api/models', alice, 'POST', body)).status).toBe(400);
+    process.env.STUDIO_TEXT_BASE_URL_ALLOWLIST = baseUrl;
+    const created = await request('/api/models', alice, 'POST', body);
+    expect(created.status).toBe(201);
+    const view = await created.json() as ReturnType<typeof models.view>;
+    const { id } = view.profiles.at(-1)!;
+    expect(view.profiles.at(-1)).toMatchObject({ baseUrl, model: body.model });
+    expect(JSON.stringify(view)).not.toContain(body.apiKey);
+    models.select(aliceScope, 'text', id);
+    const grant = models.grant(aliceScope, 'text')!;
+    const messages = [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,dGVzdA==' } }] }];
+    const http = global.fetch;
+    const upstream = jest.fn(() => Response.json({ choices: [{ message: { content: '{}' } }] }));
+    const mock = jest.spyOn(global, 'fetch').mockImplementation((url, init) => {
+      if (url === `${baseUrl}/chat/completions`) {
+        expect(new Headers(init?.headers).get('authorization')).toBe('Bearer test-text-grant-key');
+        expect(JSON.parse(String(init?.body))).toEqual({ model: 'test-vision-model', messages });
+        return Promise.resolve(upstream());
+      }
+      if (String(url).startsWith('https://')) throw new Error('unexpected upstream');
+      return http(url, init);
+    });
+    const send = (token: string) => request('/internal/model-media/text', undefined, 'POST',
+      { model: 'must-not-override', messages }, { 'x-studio-grant': token });
+    try {
+      expect((await send('invalid')).status).toBe(404);
+      const response = await send(grant);
+      expect(response.status).toBe(201);
+      expect(await response.json()).toMatchObject({ choices: [{ message: { content: '{}' } }] });
+      expect(upstream).toHaveBeenCalledTimes(1);
+    } finally {
+      mock.mockRestore();
+      models.remove(aliceScope, id);
+      delete process.env.STUDIO_TEXT_BASE_URL_ALLOWLIST;
+    }
+  });
+
+  it.each(['openaiResponses', 'jidianResponses'])('旧生图线路 %s 不再接单，使用本地图片模型', async (provider) => {
+    const { ModelSettings } = await import('../llm/model-settings');
+    const models = app.get(ModelSettings);
+    const file = join(dir, 'models', `${aliceScope}.json`);
+    const id = models.add(aliceScope, { provider: 'gptImage', apiKey: 'test-image-key' }).profiles.at(-1)!.id;
+    models.select(aliceScope, 'image', id);
+    const oldGrant = models.grant(aliceScope, 'image')!;
+    const { readFile } = await import('node:fs/promises');
+    const state = JSON.parse(await readFile(file, 'utf8'));
+    state.profiles.find((profile: { id: string }) => profile.id === id).provider = provider;
+    await writeFile(file, JSON.stringify(state));
+    try {
+      const view = models.view(aliceScope);
+      expect(view.active.image).toBeUndefined();
+      expect(view.profiles.some(profile => profile.id === id)).toBe(false);
+      expect(models.grant(aliceScope, 'image')).toBeUndefined();
+      expect((await request('/api/models', alice, 'POST', { provider, apiKey: 'test-image-key' })).status).toBe(400);
+      expect((await request('/api/models/active/image', alice, 'PUT', { id })).status).toBe(404);
+      expect((await request('/internal/model-media/image', undefined, 'POST', { prompt: '茶室' },
+        { 'x-studio-grant': oldGrant })).status).toBe(404);
+    } finally {
+      models.remove(aliceScope, id);
+    }
+  });
+
+  it('远端视频提交到 fal 队列并取回 MP4，不把密钥发送到素材 CDN', async () => {
+    const { ModelSettings } = await import('../llm/model-settings');
+    const models = app.get(ModelSettings);
+    const view = models.add(aliceScope, { provider: 'h3', apiKey: 'test-fal-key' });
+    const id = view.profiles.at(-1)!.id;
+    models.select(aliceScope, 'video', id);
+    const grant = models.grant(aliceScope, 'video')!;
+    const mp4 = Buffer.from('0000001866747970', 'hex');
+    const http = global.fetch;
+    const provider = jest.spyOn(global, 'fetch').mockImplementation((url, init) => {
+      if (url === 'https://queue.fal.run/minimax/h3-max/reference-to-video') {
+        expect(new Headers(init?.headers).get('authorization')).toBe('Key test-fal-key');
+        expect(JSON.parse(String(init?.body))).toMatchObject({ image_url: expect.stringMatching(/^data:image\/png;base64,/), resolution: '768P' });
+        return Promise.resolve(Response.json({ request_id: 'test-id' }));
+      }
+      if (url === 'https://queue.fal.run/minimax/h3-max/requests/test-id/status') return Promise.resolve(Response.json({ status: 'COMPLETED' }));
+      if (url === 'https://queue.fal.run/minimax/h3-max/requests/test-id') return Promise.resolve(Response.json({ video: { url: 'https://v3b.fal.media/test.mp4' } }));
+      if (url === 'https://v3b.fal.media/test.mp4') {
+        expect(new Headers(init?.headers).has('authorization')).toBe(false);
+        return Promise.resolve(new Response(new Uint8Array(mp4)));
+      }
+      if (String(url).startsWith('https://')) throw new Error('unexpected upstream');
+      return http(url, init);
+    });
+    try {
+      const output = await request('/internal/model-media/video', undefined, 'POST',
+        { prompt: '轻轻转头', image: Buffer.from('89504e470d0a1a0a', 'hex').toString('base64'), duration: 5, seed: 42 }, { 'x-studio-grant': grant });
+      expect(output.status).toBe(201);
+      expect(Buffer.from(await output.arrayBuffer())).toEqual(mp4);
+    } finally {
+      provider.mockRestore();
+      models.remove(aliceScope, id);
+    }
+  });
+
+  it('文字模型仅在账号主动选择后切到远端，切回本地不发送服务商密钥', async () => {
+    const { ModelSettings } = await import('../llm/model-settings');
+    const models = app.get(ModelSettings);
+    const { profiles } = models.add(aliceScope, { provider: 'deepseek', apiKey: 'test-text-key' });
+    const id = profiles.at(-1)!.id;
+    const config = new ConfigService({ LLM_DEMO_MODE: '0', LOCAL_LLM_BASE_URL: 'http://127.0.0.1:1234/v1' });
+    const llm = new LlmService(config, models);
+    const provider = jest.spyOn(global, 'fetch').mockImplementation(async () => new Response('data: [DONE]\n\n'));
+    const generate = async () => {
+      const stream = llm.streamVlog([{ role: 'user', content: '泡茶' }], AbortSignal.timeout(1000), aliceScope)!;
+      await stream.next();
+    };
+    try {
+      await generate();
+      expect(provider.mock.calls.at(-1)?.[0]).toBe('http://127.0.0.1:1234/v1/chat/completions');
+      models.select(aliceScope, 'text', id);
+      await generate();
+      expect(provider.mock.calls.at(-1)?.[0]).toBe('https://api.deepseek.com/v1/chat/completions');
+      expect(new Headers(provider.mock.calls.at(-1)?.[1]?.headers).get('Authorization')).toBe('Bearer test-text-key');
+      models.select(aliceScope, 'text', 'local');
+      await generate();
+      expect(provider.mock.calls.at(-1)?.[0]).toBe('http://127.0.0.1:1234/v1/chat/completions');
+      expect(new Headers(provider.mock.calls.at(-1)?.[1]?.headers).has('Authorization')).toBe(false);
+    } finally {
+      provider.mockRestore();
+      models.remove(aliceScope, id);
+    }
   });
 
   it('后台只在合成成功后自动记忆，同一角色的另一档连载可续写', async () => {
@@ -153,8 +341,8 @@ describe('托管工作台', () => {
     expect(first.beats).toHaveLength(7);
     expect(first.snapshot.diary).toEqual({ version: 1, entries: existingEntries });
     const editPath = `${path}/episodes/${first.id}`;
-    const edit = { revision: 0, beats: first.beats, event: '昨天出门忘了带伞' };
-    expect((await request(editPath, alice, 'PUT', { ...edit, beats: first.beats.map((beat: object) => ({ ...beat, seconds: 9 })) })).status).toBe(400);
+    const edit = { revision: 0, beats: first.beats.map((beat, i) => i === 0 ? { ...beat, seconds: 9 } : beat), event: '昨天出门忘了带伞' };
+    expect((await request(editPath, alice, 'PUT', { ...edit, beats: first.beats.map((beat: object) => ({ ...beat, seconds: 61 })) })).status).toBe(400);
     expect((await request(editPath, alice, 'PUT', { ...edit, beats: first.beats.slice(0, 5) })).status).toBe(400);
     expect((await request(editPath, alice, 'PUT', edit)).status).toBe(200);
     expect((await request(editPath, alice, 'PUT', edit)).status).toBe(409);
@@ -275,6 +463,50 @@ describe('托管工作台', () => {
     } finally { model.mockRestore(); }
   });
 
+  it('空白故事可独立保存，失败后可重试，成功时保留手写正文和候选故事', async () => {
+    const project = await (await request('/api/vlogs', alice, 'POST', { title: '手写故事', characterId: roleId })).json() as VlogProject;
+    const path = `/api/vlogs/${project.id}`;
+    const draftPath = `${path}/manual-story`;
+    const save = (body: object) => request(draftPath, alice, 'PUT', body);
+    const generate = (id: string) => request(`${path}/episodes`, alice, 'POST', { manualStoryId: id });
+    const blank = { title: '', story: '' };
+    const model = jest.spyOn(app.get(LlmService), 'streamVlog');
+    try {
+      expect((await request(draftPath, bob, 'PUT', blank)).status).toBe(404);
+      const created = await save(blank);
+      expect(created.status).toBe(200);
+      const draft = await created.json() as { id: string };
+      expect(await (await request(path, alice)).json()).toMatchObject({ project: { manualStory: { ...blank, id: draft.id } } });
+      expect((await generate(draft.id)).status).toBe(400);
+      expect(model).not.toHaveBeenCalled();
+      const story = '下班回家路上随手拍';
+      const edited = await (await save({ ...draft, title: '', story })).json() as { id: string };
+      const candidate = app.get(VlogStore).saveStories(aliceScope, project.id, [{ title: '另一件小事', story: '我去买菜。' }]);
+      expect((await save({ ...draft, ...blank })).status).toBe(409);
+      expect((await generate(draft.id)).status).toBe(409);
+      model.mockImplementationOnce(async function* () { throw new UpstreamError(401); });
+      const rejected = await generate(edited.id);
+      expect(rejected.status).toBe(502);
+      expect(await rejected.json()).toMatchObject({ message: expect.stringContaining('文字模型认证失败（401）') });
+      model.mockImplementationOnce(async function* () { yield 'invalid'; });
+      expect((await generate(edited.id)).status).toBe(502);
+      expect(await (await request(path, alice)).json()).toMatchObject({ project: { manualStory: { ...edited, story } } });
+      model.mockImplementationOnce(async function* (messages) {
+        expect(JSON.parse(messages[1].content)).toMatchObject({ topic: '', story });
+        yield JSON.stringify({ topic: '雨后早餐', beats: Array(6).fill({ type: 'pov', seconds: 5, scene: '窗边', action: '拍窗外' }) });
+      });
+      const generated = await generate(edited.id);
+      expect(generated.status).toBe(201);
+      expect(await generated.json()).toMatchObject({ topic: '雨后早餐', story });
+      const detail = await (await request(path, alice)).json() as { project: VlogProject };
+      expect(detail.project.manualStory).toBeUndefined();
+      expect(detail.project.storyBatch).toEqual(candidate);
+      expect((await generate(edited.id)).status).toBe(409);
+      const another = await (await save(blank)).json() as { id: string };
+      expect((await request(`${draftPath}/${another.id}`, alice, 'DELETE')).status).toBe(200);
+    } finally { model.mockRestore(); }
+  });
+
   it('逐段生成、重做与合成只操作当前期，下载也检查归属', async () => {
     const engine = app.get((await import('./studio-engine.adapter')).StudioEngineAdapter);
     const handoff = jest.spyOn(engine, 'handoff').mockResolvedValue({ file: '', shotCount: 7, job: null });
@@ -315,7 +547,7 @@ describe('托管工作台', () => {
       status.mockImplementationOnce(async (id) => ({ id, status: 'queued', stage: null, progress: null }));
       expect((await render(3, true)).status).toBe(409);
       expect((await render(3, true)).status).toBe(201);
-      expect(submitted).toHaveBeenLastCalledWith(`agent-run-${episode.id}.json`, expect.any(String), 3, true, expect.anything());
+      expect(submitted).toHaveBeenLastCalledWith(`agent-run-${episode.id}.json`, expect.any(String), 3, true, expect.anything(), aliceScope);
       expect((await request(`${path}/video/download`, alice)).status).toBe(404);
       expect((await request(`${path}?revision=0`, alice, 'DELETE')).status).toBe(200);
       expect((await request(`${path}/render`, alice)).status).toBe(404);
@@ -341,6 +573,25 @@ describe('托管工作台', () => {
       method: 'POST', headers: { cookie: alice, 'content-type': 'image/png' }, body: new Uint8Array(5 * 1024 * 1024 + 1),
     });
     expect(badImage.status).toBe(413);
+  });
+
+  it('托管角色库可连续上传十个角度并读取各自的图片', async () => {
+    const rolePath = `/api/characters/local/${roleId}`;
+    const mediaPath = `/files/_characters/${aliceScope}/${roleId}`;
+    const views = ['half', 'slight-left', 'three-quarter-left', 'three-quarter-right', 'side', 'profile-right',
+      'full', 'full-side-left', 'full-side-right', 'full-back'];
+    for (const view of views) {
+      const upload = await fetch(`${base}${rolePath}/portrait-upload?view=${view}`, {
+        method: 'PUT', headers: { cookie: alice, 'content-type': 'image/png' }, body: new Uint8Array([10]),
+      });
+      expect(upload.status).toBe(200);
+      const filename = view === 'half' ? 'portrait.png' : `portrait-${view}.png`;
+      expect(await (await request(`${mediaPath}/${filename}`, alice)).text()).toBe('media');
+    }
+    expect((await request(`${rolePath}/portrait?view=full-back`, alice, 'POST', {})).status).toBe(201);
+    expect((await request(`${rolePath}/portrait?view=unknown`, alice, 'POST', {})).status).toBe(400);
+    expect((await request(`${mediaPath}/portrait-full-back.png`, bob)).status).toBe(404);
+    expect((await request(`${mediaPath}/portrait-unknown.png`, alice)).status).toBe(404);
   });
 
   it('登录后只列出自己的项目；所有项目、任务、素材入口都检查所属账号', async () => {

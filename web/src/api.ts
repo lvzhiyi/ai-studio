@@ -1,14 +1,6 @@
 import { MANAGED, sessionResponse } from "./session";
 import { AGENT_BASE } from "./agent-api";
 
-export type ModelMode = "local" | "cloud" | "auto";
-export interface ModelRouting {
-  mode: ModelMode;
-  local_model: string;
-  cloud_text: { ready: boolean; detail: string };
-  cloud_vision: { ready: boolean; detail: string };
-}
-
 export type Status = "ok" | "warn" | "fail";
 export interface Check { name: string; status: Status; detail: string }
 
@@ -28,9 +20,14 @@ export interface StoryboardItem {
 }
 
 export interface Character { name?: string; look: string; ref?: string; library_id?: string }
-export type PortraitView = 'half' | 'full' | 'side' | 'close';
-export interface CharacterProfile { id: string; name: string; look: string; voice: string; emotion: string; portrait: string | null; portraits?: Record<PortraitView, string | null>; sample: string | null }
-export type CharacterFields = Pick<CharacterProfile, 'name' | 'look' | 'voice' | 'emotion'>;
+export const PORTRAIT_VIEWS = [
+  ['half', '正面半身'], ['slight-left', '向左微转'], ['three-quarter-left', '左四分之三侧脸'],
+  ['three-quarter-right', '右四分之三侧脸'], ['side', '左 90° 侧脸'], ['profile-right', '右 90° 侧脸'],
+  ['full', '正面全身'], ['full-side-left', '左侧全身'], ['full-side-right', '右侧全身'], ['full-back', '背面全身'],
+] as const;
+export type PortraitView = typeof PORTRAIT_VIEWS[number][0] | 'close';
+export interface CharacterProfile { id: string; name: string; look: string; background?: string; voice: string; emotion: string; portrait: string | null; portraits?: Partial<Record<PortraitView, string | null>>; sample: string | null }
+export type CharacterFields = Pick<CharacterProfile, 'name' | 'look' | 'background' | 'voice' | 'emotion'>;
 export interface SceneAsset { id: string; name: string; description: string; image?: string | null }
 export interface VoiceAsset { id: string; name: string; voice: string; emotion: string; sample: string | null }
 export interface Shot {
@@ -109,11 +106,11 @@ const assets = '/api/assets/local';
 export const VOICES = ["Vivian", "Serena", "Uncle_Fu", "Eric", "Dylan"];
 export const agentProjectId = (file: string) => /^agent-run-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.json$/.exec(file)?.[1];
 export const downloadUrl = (url: string) => `${url}${url.includes("?") ? "&" : "?"}download=1`;
-async function uploadImage<T>(path: string, file: File, method: 'PUT' | 'POST' = 'PUT'): Promise<T> {
+async function uploadImage<T>(path: string, file: File, method: 'PUT' | 'POST' = 'PUT', base = API_BASE): Promise<T> {
   if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || !file.size || file.size > 5 * 1024 * 1024) {
     throw new ApiError('请上传不超过 5 MB 的 PNG、JPEG 或 WebP 图片');
   }
-  const response = await fetch(API_BASE + path, { method, headers: { 'Content-Type': file.type }, body: file });
+  const response = await fetch(base + path, { method, headers: { 'Content-Type': file.type }, body: file });
   sessionResponse(response.status);
   if (!response.ok) {
     if (response.status === 413) throw new ApiError('图片不能超过 5 MB');
@@ -126,8 +123,6 @@ async function uploadImage<T>(path: string, file: File, method: 'PUT' | 'POST' =
 export const api = {
   overview: () => req<Overview>("GET", "/api/overview"),
   checks: () => req<Check[]>("GET", "/api/checks"),
-  modelRouting: () => req<ModelRouting>("GET", "/api/model-routing"),
-  setModelRouting: (mode: ModelMode) => req<ModelRouting>("PUT", "/api/model-routing", { mode }),
   config: () => req<Record<string, unknown>>("GET", "/api/config"),
   history: (project?: string) => req<HistoryRow[]>("GET", "/api/history" + (project ? `?project=${enc(project)}` : "")),
   storyboards: () => req<StoryboardItem[]>("GET", "/api/storyboards"),
@@ -146,10 +141,17 @@ export const api = {
   },
   characters: () => req<CharacterProfile[]>('GET', library),
   saveCharacter: (data: CharacterFields, id?: string) => req<CharacterProfile>(id ? 'PUT' : 'POST', id ? `${library}/${enc(id)}` : library, data),
-  generateCharacter: (id: string, action: 'portrait' | 'sample', line?: string, view?: PortraitView | 'missing') =>
-    req<{ id: string; status: JobStatus }>('POST', `${library}/${enc(id)}/${action}${view ? `?view=${view}` : ''}`, { line }),
-  generateReferencePortrait: (id: string, file: File, view: PortraitView | 'missing') =>
-    uploadImage<{ id: string; status: JobStatus }>(`${library}/${enc(id)}/portrait-reference?view=${view}`, file, 'POST'),
+  generateCharacter: async (id: string, action: 'portrait' | 'sample', line?: string, view?: PortraitView | 'missing') => {
+    const remote = !MANAGED && action === 'portrait';
+    const path = remote ? '/api/local-model-jobs/characters' : library;
+    return req<{ id: string; status: JobStatus }>('POST', `${path}/${enc(id)}/${action}${view ? `?view=${view}` : ''}`,
+      { line }, remote ? AGENT_BASE : API_BASE);
+  },
+  generateReferencePortrait: async (id: string, file: File, view: PortraitView | 'missing') => {
+    const remote = !MANAGED;
+    const path = remote ? '/api/local-model-jobs/characters' : library;
+    return uploadImage<{ id: string; status: JobStatus }>(`${path}/${enc(id)}/portrait-reference?view=${view}`, file, 'POST', remote ? AGENT_BASE : API_BASE);
+  },
   uploadPortrait: (id: string, file: File, view: PortraitView) =>
     uploadImage<CharacterProfile>(`${library}/${enc(id)}/portrait-upload?view=${view}`, file),
   characterJob: (id: string, job: string) => req<{ status: JobStatus }>('GET', `${library}/${enc(id)}/jobs/${enc(job)}`),
@@ -158,15 +160,22 @@ export const api = {
   saveScene: (data: Pick<SceneAsset, 'name' | 'description'>, id?: string) =>
     req<SceneAsset>(id ? 'PUT' : 'POST', `${assets}/scenes${id ? `/${enc(id)}` : ''}`, data),
   uploadScene: (id: string, file: File) => uploadImage<SceneAsset>(`${assets}/scenes/${enc(id)}/image`, file),
-  generateSceneImage: (id: string) => req<{ id: string }>('POST', `${assets}/scenes/${enc(id)}/image/generate`),
+  generateSceneImage: async (id: string) => {
+    const remote = !MANAGED;
+    return req<{ id: string }>('POST', remote ? `/api/local-model-jobs/scenes/${enc(id)}` : `${assets}/scenes/${enc(id)}/image/generate`,
+      undefined, remote ? AGENT_BASE : API_BASE);
+  },
   sceneJob: (id: string, job: string) => req<{ status: JobStatus }>('GET', `${assets}/scenes/${enc(id)}/jobs/${enc(job)}`),
   saveVoice: (data: Omit<VoiceAsset, 'id' | 'sample'>, id?: string) =>
     req<VoiceAsset>(id ? 'PUT' : 'POST', `${assets}/voices${id ? `/${enc(id)}` : ''}`, data),
   generateVoiceSample: (id: string, line: string) => req<{ id: string }>('POST', `${assets}/voices/${enc(id)}/sample`, { line }),
   voiceJob: (id: string, job: string) => req<{ status: JobStatus }>('GET', `${assets}/voices/${enc(id)}/jobs/${enc(job)}`),
   runReport: (file: string, run: string) => req<string>("GET", `/api/projects/${enc(file)}/runs/${enc(run)}`),
-  redo: (file: string, kind: "image" | "audio" | "clip", shot: string) =>
-    req<{ job: Job; archived: string | null }>("POST", `/api/projects/${enc(file)}/redo`, { kind, shot }),
+  redo: async (file: string, kind: "image" | "audio" | "clip", shot: string) => {
+    const remote = !MANAGED && kind !== 'audio';
+    return req<{ job: Job; archived: string | null }>("POST", `/api/${remote ? 'local-model-jobs' : 'projects'}/${enc(file)}/redo`,
+      { kind, shot }, remote ? AGENT_BASE : API_BASE);
+  },
   labels: (file: string) =>
     req<{ pairs: LabelPair[]; labels: Record<string, string>; stale: number }>("GET", `/api/projects/${enc(file)}/label`),
   label: (file: string, key: string, value: string) => req("POST", `/api/projects/${enc(file)}/label`, { key, value }),
@@ -176,8 +185,10 @@ export const api = {
   calibrations: () => req<Calibration[]>("GET", "/api/calibrations"),
   jobs: () => req<Job[]>("GET", "/api/jobs"),
   job: (id: string) => req<Job>("GET", `/api/jobs/${enc(id)}`),
-  submit: (kind: string, file: string | null, options: Record<string, unknown> = {}) =>
-    req<Job>("POST", "/api/jobs", { kind, file, options }),
+  submit: async (kind: string, file: string | null, options: Record<string, unknown> = {}) => {
+    const remote = !MANAGED;
+    return req<Job>("POST", remote ? "/api/local-model-jobs" : "/api/jobs", { kind, file, options }, remote ? AGENT_BASE : API_BASE);
+  },
   cancel: (id: string) => req<Job>("POST", `/api/jobs/${enc(id)}/cancel`),
 };
 

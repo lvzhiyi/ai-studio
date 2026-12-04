@@ -1,22 +1,23 @@
 import { ValidationPipe } from '@nestjs/common';
 import { NestExpressApplication } from '@nestjs/platform-express';
-import { managedMode } from './auth/session';
+import { localBrowserOrigin, managedMode } from './auth/session';
 import type { Request, Response, NextFunction } from 'express';
-import { raw } from 'express';
+import { json, raw } from 'express';
 
 /** 应用级配置。main.ts 和端到端测试共用，保证测试跑的是线上同一套校验、跨域和代理设置。 */
 export function configureApp(app: NestExpressApplication): void {
   app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
-  app.use(/^\/api\/(?:characters\/local\/[a-f0-9]{32}\/portrait-(?:reference|upload)|assets\/local\/scenes\/[a-f0-9]{32}\/image)\/?$/, raw({
+  const mediaJson = json({ limit: '7mb', inflate: false });
+  app.use(/^\/api\/vlogs\/[\w-]+\/episodes\/[\w-]+\/opening\/?$/, raw({
+    type: ['image/png', 'image/jpeg', 'image/webp'], limit: '5mb', inflate: false,
+  }));
+  app.use('/internal/model-media', (req: Request, res: Response, next: NextFunction) => mediaJson(req, res, next));
+  app.use(/^\/api\/(?:characters\/local\/[a-f0-9]{32}\/portrait-(?:reference|upload)|assets\/local\/scenes\/[a-f0-9]{32}\/image|local-model-jobs\/characters\/[a-f0-9]{32}\/portrait-reference)\/?$/, raw({
     type: ['image/png', 'image/jpeg', 'image/webp'], limit: '5mb', inflate: false,
   }));
 
-  const origins = (process.env.CORS_ORIGINS ?? '')
-    .split(',')
-    .map((origin) => origin.trim())
-    .filter(Boolean);
   if (!managedMode()) app.enableCors({
-    origin: origins.length > 0 ? origins : true,
+    origin: (origin, callback) => callback(null, !!origin && localBrowserOrigin(origin)),
     methods: ['GET', 'POST', 'PUT', 'DELETE'],
     allowedHeaders: ['content-type', 'x-device-id'],
   });

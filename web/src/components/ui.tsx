@@ -1,3 +1,4 @@
+import { Alert, Button } from "antd";
 import { marked } from "marked";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Job, JobStatus, Status } from "../api";
@@ -5,10 +6,8 @@ import { fmtSec } from "../api";
 
 export function ErrorBox({ error, onRetry }: { error: string; onRetry?: () => void }) {
   return (
-    <div className="error-box">
-      <b>出错了：</b>{error}
-      {onRetry ? <button className="btn small" onClick={onRetry}>重试</button> : null}
-    </div>
+    <Alert showIcon type="error" title="操作失败" description={error}
+      action={onRetry && <Button size="small" onClick={onRetry}>重试</Button>} />
   );
 }
 

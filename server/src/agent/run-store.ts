@@ -143,6 +143,10 @@ export class RunStore {
     };
   }
 
+  owner(id: string): string | undefined {
+    return this.runs.get(id)?.owner;
+  }
+
   noteTools(id: string, tools: ToolTrace[], storyboard?: EngineStoryboard): void {
     const run = this.runs.get(id);
     if (!run) return;

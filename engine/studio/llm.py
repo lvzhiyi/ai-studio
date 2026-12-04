@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from jsonschema.validators import validator_for
+from .remote_media import _NoRedirect
 
 
 class LLMError(RuntimeError):
@@ -54,10 +55,14 @@ def cloud_status(cfg: dict, *, vision: bool = False) -> tuple[bool, str]:
 def _request(cfg: dict, messages: list[dict], schema: dict | None, *,
              model: str, temperature: float, timeout: float, cloud: bool,
              validator) -> dict | str:
-    label = "云端" if cloud else "本地 LM Studio"
+    grant = os.environ.get("STUDIO_TEXT_GRANT")
+    label = "模型管理" if grant else "云端" if cloud else "本地 LM Studio"
     body: dict = {"model": model, "temperature": temperature, "messages": messages}
     headers = {"Content-Type": "application/json"}
-    if cloud:
+    if grant:
+        headers["X-Studio-Grant"] = grant
+        url = os.environ.get("STUDIO_MEDIA_BASE", "http://127.0.0.1:3000").rstrip("/") + "/internal/model-media/text"
+    elif cloud:
         key = os.environ[cfg.get("api_key_env", "STUDIO_CLOUD_API_KEY")].strip()
         headers["Authorization"] = f"Bearer {key}"
     else:
@@ -68,11 +73,12 @@ def _request(cfg: dict, messages: list[dict], schema: dict | None, *,
             "json_schema": {"name": "result", "strict": True, "schema": schema},
         }
     req = urllib.request.Request(
-        cfg["url"].rstrip("/") + "/chat/completions",
+        url if grant else cfg["url"].rstrip("/") + "/chat/completions",
         data=json.dumps(body).encode(), headers=headers,
     )
     try:
-        with urllib.request.urlopen(req, timeout=min(timeout, float(cfg.get("timeout_sec", timeout)))) as resp:
+        opener = urllib.request.build_opener(_NoRedirect()).open if grant else urllib.request.urlopen
+        with opener(req, timeout=300 if grant else min(timeout, float(cfg.get("timeout_sec", timeout)))) as resp:
             data = json.load(resp)
     except urllib.error.HTTPError as e:
         e.close()
@@ -121,7 +127,7 @@ def chat(cfg: dict, messages: list[dict], schema: dict | None = None, *,
     task = "看图质检" if vision else "文本生成"
 
     def request_endpoint(endpoint: dict, chosen_model: str, *, cloud: bool):
-        provider = "云端" if cloud else "本地 LM Studio"
+        provider = "模型管理" if os.environ.get("STUDIO_TEXT_GRANT") else "云端" if cloud else "本地 LM Studio"
         # 只记录路由元数据，不记录消息内容、响应正文、URL 或鉴权信息。
         safe_model = str(chosen_model).replace("\r", " ").replace("\n", " ")
         description = f"{task}｜{provider}｜模型 {safe_model}"
@@ -147,10 +153,13 @@ def chat(cfg: dict, messages: list[dict], schema: dict | None = None, *,
         cloud = cfg["cloud"]
         return request_endpoint(cloud, cloud["vision_model" if vision else "model"], cloud=True)
 
+    if os.environ.get("STUDIO_TEXT_GRANT"):
+        return request_endpoint(cfg, "已选远端文字模型", cloud=False)
     if mode == "cloud":
         return request_cloud()
     try:
-        return request_endpoint(cfg, model or cfg["model"], cloud=False)
+        local_model = cfg["model"] if os.environ.get("STUDIO_WEB_JOB") else model or cfg["model"]
+        return request_endpoint(cfg, local_model, cloud=False)
     except LLMError as local_error:
         if mode == "local":
             raise
@@ -165,6 +174,8 @@ def chat(cfg: dict, messages: list[dict], schema: dict | None = None, *,
 
 
 def available(cfg: dict, *, vision: bool = False) -> bool:
+    if os.environ.get("STUDIO_TEXT_GRANT"):
+        return True
     mode = cfg.get("routing_mode", "auto")
     if mode == "cloud":
         return cloud_status(cfg, vision=vision)[0]

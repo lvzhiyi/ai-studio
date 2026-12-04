@@ -4,9 +4,14 @@ import { go, href, useAsync, useOnProjectJobFinished, useToast } from "../hooks"
 import { Empty, ErrorBox, Field, Loading } from "../components/ui";
 import { MANAGED } from "../session";
 import { VlogProjects } from "./Vlog";
+import { vlogApi } from '../vlog-api';
+import { CardDelete } from '../components/CardDelete';
 
 export function Projects() {
-  const { data, error, reload } = useAsync(() => api.storyboards(), []);
+  const { data: vlogs, error: vlogError, reload: reloadVlogs } = useAsync(vlogApi.list, []);
+  const { data: boards, error, reload } = useAsync(() => api.storyboards(), []);
+  const owned = new Set(vlogs?.flatMap(v => v.episodeIds.map(id => `agent-run-${id}.json`)));
+  const data = vlogs && boards?.filter(p => !owned.has(p.file));
   useOnProjectJobFinished(null, reload);
   const [creating, setCreating] = useState(false);
   return (
@@ -19,7 +24,7 @@ export function Projects() {
           <a className="btn primary" href={href("vlog", "new")}>新建角色 Vlog</a>
         </div>
       </div>
-      <VlogProjects />
+      {vlogError ? <ErrorBox error={vlogError} onRetry={reloadVlogs} /> : vlogs ? <VlogProjects data={vlogs} reload={() => { reload(); reloadVlogs(); }} /> : <Loading />}
       <h2>短剧</h2>
       {creating ? <NewStoryboard onDone={() => setCreating(false)} /> : null}
       {error ? <ErrorBox error={error} onRetry={reload} /> : !data ? <Loading /> : !data.length ? (
@@ -29,7 +34,7 @@ export function Projects() {
           {data.map((p) => {
             const d = p.done;
             return (
-              <a key={p.file} className="project-card" href={href("p", p.file)}>
+              <div key={p.file} className="deletable"><a className="project-card" href={href("p", p.file)}>
                 <div className="cover">{p.cover ? <img src={p.cover} alt="" loading="lazy" /> : <span className="muted">还没出图</span>}</div>
                 <div className="project-body">
                   <div className="project-title">{p.title}</div>
@@ -44,7 +49,7 @@ export function Projects() {
                   )}
                   <div className="muted small">修改于 {fmtTime(p.updated)}</div>
                 </div>
-              </a>
+              </a><CardDelete name={p.title} detail="此项目的分镜、预览和生成素材将被删除。" remove={async () => { await api.deleteProject(p.file); reload(); }} /></div>
             );
           })}
         </div>

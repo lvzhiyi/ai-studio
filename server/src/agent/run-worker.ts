@@ -3,6 +3,7 @@ import { EngineError } from './engine-port';
 import { RunStore, RunView } from './run-store';
 import { StudioEngineAdapter } from './studio-engine.adapter';
 import { DramaRunService } from '../plugins/drama/drama-run.service';
+import { modelOwner } from '../llm/model-settings';
 
 @Injectable()
 export class RunWorker implements OnApplicationBootstrap, OnModuleDestroy {
@@ -68,7 +69,7 @@ export class RunWorker implements OnApplicationBootstrap, OnModuleDestroy {
     try {
       // 不能确定提交是否被引擎接收时，始终重发同一个 requestId。
       const job = preview.jobId ? await this.engine.previewStatus(preview.jobId, signal)
-        : await this.engine.submitPreview(run.file, preview.requestId, signal);
+        : await this.engine.submitPreview(run.file, preview.requestId, signal, modelOwner(this.store.owner(run.id)));
       return this.store.updatePreview(run.id, job ? {
         ...preview, jobId: job.id, status: job.status, stage: job.stage, progress: job.progress, errorCode: null,
       } : { ...preview, errorCode: 'engine_job_missing' });

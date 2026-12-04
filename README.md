@@ -25,7 +25,11 @@ Web 的「短剧 Agent」把故事交给 server 拆分镜，用户审阅并保�
 
 在「项目 → 新建角色 Vlog」选择已有角色。新建一期时，文本模型结合角色资料、记忆和资产库场景，以主角第一人称生成三个故事。可以补充灵感，也可以输入 `@` 指定场景。从三个故事中选一个，再让模型生成节拍；镜头类型、顺序和配比由模型根据故事决定。你可以编辑每段的画面、动作、台词和环境音。当前视频模型支持每段 4–5 秒。保存节拍后可逐段生成或重做，再合成、预览并下载竖屏 MP4。露脸片段使用旁白，暂不做口型同步。合成成功后，后台自动记录该期的新事件，关页也能记录。「角色记忆」可展开查看和纠错。
 
-可用 `VLOG_LLM_BASE_URL` 和 `VLOG_LLM_MODEL` 为 Vlog 指定独立的 OpenAI 兼容文本模型。Docker 内访问 Mac 上的 LM Studio 时，地址设为 `http://host.docker.internal:1234/v1`；端点需要鉴权时再设 `VLOG_LLM_API_KEY`。未设置独立地址时，Vlog 沿用 `LLM_*` 配置。生成候选故事需要可用的文本模型。
+在左侧「模型管理」里，可分别为文字、图片和视频选择模型。默认使用本地 LM Studio、ComfyUI 和 LTX；添加远端模型时选服务商、填自己的 API Key、保存并切换。当前提供 OpenAI / DeepSeek / 通义千问（文字）、GPT Image（出图和参考图编辑）、fal 的 Kling 2.6 Pro / MiniMax H3 Max（图生视频）。远端费用由服务商结算，配音仍使用本地流程。
+
+`LOCAL_LLM_BASE_URL` 和 `LOCAL_LLM_MODEL` 可更改默认 LM Studio 端点和模型；Docker 内访问 Mac 时用 `http://host.docker.internal:1234/v1`。模型管理需要新版 Server 和引擎同时运行：引擎默认通过 `http://127.0.0.1:3000` 回调 Server，跨容器或自定义端口时在引擎进程设置 `STUDIO_MODEL_SERVER_URL`。反向代理只需对外暴露 Web/API，不暴露 `/internal/model-media/`。持久化 Server 的 `data/models`（含 `.key`），否则已保存的 API Key 无法解密。
+
+网页新任务统一按「模型管理」选定模型。拆分镜和看图质检都跟随「文字」模型；看图质检要求该模型支持图片输入。选本地时不会自动请求云端；直接运行引擎命令行时仍可显式指定 `--llm-mode`。
 
 项目与 `character_diary.json` 默认保存在 `RUN_DATA_DIR` 下的 `vlog/`，也可指定 `VLOG_DATA_DIR`。Docker 重建时应保留对应的数据卷。详见[首版方案](docs/superpowers/specs/2026-11-30-character-vlog-design.md)。
 
@@ -61,14 +65,14 @@ npm run build      # 类型检查 + 构建，产物暂时输出到 engine/studio
 
 ```bash
 cd server
-cp .env.example .env      # 不填 LLM_API_KEY 时使用模拟数据
+cp .env.example .env      # 默认使用本地 LM Studio；要演示可设置 LLM_DEMO_MODE=1
 pnpm install
 pnpm run start:dev        # http://localhost:3000/health
 ```
 
 ### 跑一遍短剧 Agent
 
-启动 engine 和 server，打开 `http://127.0.0.1:8780/#/agent`。输入故事，点击「生成分镜」，在审阅页保存必要修改后点「确认分镜并生成预览」。网页会显示排队、生成和结果；分镜先保存，不会自动提交视频任务。给至少一个镜头保留台词，预览才有配音。生成需要本机 ComfyUI、配音模型和 FFmpeg；未配置 `LLM_API_KEY` 时，拆分镜返回固定的演示分镜。
+启动 engine 和 server，打开 `http://127.0.0.1:8780/#/agent`。输入故事，点击「生成分镜」，在审阅页保存必要修改后点「确认分镜并生成预览」。网页会显示排队、生成和结果；分镜先保存，不会自动提交视频任务。给至少一个镜头保留台词，预览才有配音。默认生成需要本机 ComfyUI、配音模型和 FFmpeg。
 
 刷新页面、关闭标签页不会取消任务。用运行地址 `#/agent/<id>` 或「回到最近一次运行」重新打开。重复确认会返回同一个任务；预览失败或取消后可点「重试预览」，重试复用已写完的素材，请勿在重试中途通过旧控制台修改分镜。
 

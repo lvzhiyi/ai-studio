@@ -1,3 +1,5 @@
+import { Input, Modal } from "antd";
+import { useConfirmAction } from "../components/WorkspaceTheme";
 import { useEffect, useState, type ReactNode } from "react";
 import { api, VOICES, type CharacterProfile, type Shot, type Storyboard } from "../api";
 import { href, useAsync, useToast } from "../hooks";
@@ -7,12 +9,14 @@ import { ErrorBox, Field, Loading } from "../components/ui";
 export function StoryboardEditor({ file, onSaved, reviewAction }: {
   file: string; onSaved: () => void; reviewAction?: ReactNode;
 }) {
+  const confirmAction = useConfirmAction();
   const [sb, setSb] = useState<Storyboard | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [raw, setRaw] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const toast = useToast();
+  const [newId, setNewId] = useState<string | null>(null);
   const library = useAsync(api.characters, [file]);
   const scenes = useAsync(api.scenes, [file]);
   const voices = useAsync(api.voices, [file]);
@@ -110,12 +114,14 @@ export function StoryboardEditor({ file, onSaved, reviewAction }: {
           <section className="card">
             <div className="card-head">
               <h2>角色</h2>
-              <button className="btn small" onClick={() => {
-                const id = prompt("角色 id（小写英文，镜头描述里写 {id} 引用）", "");
-                if (!id) return;
-                if (!/^[A-Za-z_][\w-]*$/.test(id)) { toast("id 只能用英文字母、数字、下划线", "fail"); return; }
-                update({ ...sb, characters: { ...chars, [id]: { name: id, look: "" } } });
-              }}>+ 角色</button>
+              <button className="btn small" onClick={() => setNewId('')}>+ 角色</button>
+              <Modal title="新增角色" open={newId !== null} centered onCancel={() => setNewId(null)} okText="添加" cancelText="取消"
+                okButtonProps={{ disabled: !newId || !/^[A-Za-z_][\w-]*$/.test(newId) || Object.prototype.hasOwnProperty.call(chars, newId) }}
+                onOk={() => { if (newId) { update({ ...sb, characters: { ...chars, [newId]: { name: newId, look: '' } } }); setNewId(null); } }}>
+                <label>角色 ID<Input value={newId ?? ''} onChange={e => setNewId(e.target.value)} placeholder="例如 linxia" /></label>
+                <p className="muted">以字母或下划线开头，可用数字和连字符。在镜头描述中用 {'{id}'} 引用。</p>
+                {newId && Object.prototype.hasOwnProperty.call(chars, newId) && <p role="alert">这个 ID 已被使用</p>}
+              </Modal>
             </div>
             {Object.keys(chars).length ? Object.entries(chars).map(([cid, c]) => c.library_id ? (
               <div key={cid} className="row wrap small"><b>{c.name}</b><span className="muted">来自<a href={href('assets', 'characters')}>资产库 · 角色</a></span></div>
@@ -126,8 +132,8 @@ export function StoryboardEditor({ file, onSaved, reviewAction }: {
                 <Field label="外貌（英文）" hint="年龄、脸型、发型、服装">
                   <textarea rows={2} value={c.look} onChange={(e) => update({ ...sb, characters: { ...chars, [cid]: { ...c, look: e.target.value } } })} />
                 </Field>
-                <button className="btn small ghost danger" title="删除角色" onClick={() => {
-                  if (!confirm(`删除角色 ${cid}？镜头里用到 {${cid}} 的地方要一起改掉，否则保存不了。`)) return;
+                <button className="btn small ghost danger" title="删除角色" onClick={async () => {
+                  if (!await confirmAction(`删除角色 ${cid}？镜头里用到 {${cid}} 的地方要一起改掉，否则保存不了。`)) return;
                   const next = { ...chars };
                   delete next[cid];
                   update({ ...sb, characters: next });
@@ -143,7 +149,7 @@ export function StoryboardEditor({ file, onSaved, reviewAction }: {
                 <div className="row">
                   <button className="btn small ghost" disabled={i === 0} onClick={() => move(i, -1)} title="上移">↑</button>
                   <button className="btn small ghost" disabled={i === sb.shots.length - 1} onClick={() => move(i, 1)} title="下移">↓</button>
-                  <button className="btn small ghost danger" onClick={() => confirm(`删除镜头 ${s.id}？`) && update({ ...sb, shots: sb.shots.filter((_, k) => k !== i) })}>删除</button>
+                  <button className="btn small ghost danger" onClick={async () => await confirmAction(`删除镜头 ${s.id}？`) && update({ ...sb, shots: sb.shots.filter((_, k) => k !== i) })}>删除</button>
                 </div>
               </div>
               <Field label="画面描述（英文，给出图模型）">

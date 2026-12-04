@@ -108,7 +108,7 @@ class ModelLogTests(unittest.TestCase):
 
     def test_image_stage_reports_engine_and_profile_before_generation(self):
         output = io.StringIO()
-        with contextlib.redirect_stdout(output), patch.object(pipeline, "ComfyClient") as client, patch(
+        with contextlib.redirect_stdout(output), patch.object(pipeline, "make_image") as client, patch(
                 "studio.comfy.make_editor", return_value=None), patch("studio.qa.produce_images"):
             client.return_value.url = "http://127.0.0.1:8188"
             client.return_value.profile = "t2i_klein"

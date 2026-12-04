@@ -52,14 +52,20 @@ export interface SceneReference { id: string; name: string; description: string 
 
 export interface StoryCandidate { title: string; story: string; scene?: SceneReference }
 export interface StoryBatch { id: string; stories: StoryCandidate[] }
+export interface ManualStory { id: string; title: string; story: string }
+
+const DEFAULT_FILMING_STYLE = '像本人用手机随手记录生活。保留现场光线和自然肤质；手持时允许轻微晃动，说话时可以停顿、移开视线。不额外添加字幕或配乐。';
 
 export interface Episode {
+  filmingStyle?: string;
   id: string;
   topic: string;
   story?: string;
   createdAt: string;
   revision: number;
   beats: Beat[];
+  assetNumbers?: number[];
+  lastAssetNumber?: number;
   event: string;
   source: 'model' | 'demo';
   snapshot: { character: Character; diary: Diary; scene?: SceneReference };
@@ -76,6 +82,7 @@ export interface VlogProject {
   characterName: string;
   episodes: Episode[];
   storyBatch?: StoryBatch;
+  manualStory?: ManualStory;
 }
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -91,8 +98,9 @@ export class VlogStore {
   }
 
   list(scope: string) {
-    return this.projects(scope).map(({ episodes, storyBatch: _, ...project }) => {
-      return { ...project, episodeCount: episodes.length };
+    return this.projects(scope).map(({ episodes, storyBatch: _, manualStory: __, ...project }) => {
+      return { ...project, episodeCount: episodes.length, episodeIds: episodes.map(e => e.id),
+        shotCount: episodes.reduce((sum, e) => sum + e.beats.length, 0) };
     });
   }
 
@@ -100,6 +108,12 @@ export class VlogStore {
     return entries(join(this.root, scope, 'projects'))
       .filter((name) => name.endsWith('.json') && UUID.test(name.slice(0, -5)))
       .map((name) => this.project(scope, name.slice(0, -5)));
+  }
+
+  removeEmptyProject(scope: string, id: string) {
+    if (this.project(scope, id).episodes.length) throw new ConflictException('故事列表已变更，请刷新后重试');
+    rmSync(this.projectPath(scope, id));
+    return { deleted: true };
   }
 
   pendingMemory(scope?: string, characterId?: string) {
@@ -124,7 +138,10 @@ export class VlogStore {
   project(scope: string, id: string): VlogProject {
     const project = read<VlogProject>(this.projectPath(scope, id));
     if (!project) throw new NotFoundException('找不到 Vlog 项目');
-    for (const episode of project.episodes) episode.snapshot.diary = normalizeDiary(episode.snapshot.diary);
+    for (const episode of project.episodes) {
+      episode.snapshot.diary = normalizeDiary(episode.snapshot.diary);
+      episode.filmingStyle ??= DEFAULT_FILMING_STYLE;
+    }
     return project;
   }
 
@@ -148,13 +165,38 @@ export class VlogStore {
     return project.storyBatch ?? null;
   }
 
-  addEpisode(scope: string, id: string, draft: Omit<Episode, 'id' | 'createdAt' | 'revision'>, storyBatchId?: string) {
+  saveManualStory(scope: string, id: string, previousId: string | undefined, fields: Pick<ManualStory, 'title' | 'story'>) {
+    const project = this.project(scope, id);
+    this.checkManualStory(project, previousId);
+    project.manualStory = { ...fields, id: randomUUID() };
+    this.save(scope, project);
+    return project.manualStory;
+  }
+
+  deleteManualStory(scope: string, id: string, draftId: string) {
+    const project = this.project(scope, id);
+    this.checkManualStory(project, draftId);
+    delete project.manualStory;
+    this.save(scope, project);
+    return { deleted: true };
+  }
+
+  checkManualStory(project: VlogProject, draftId: string | undefined) {
+    if (project.manualStory?.id !== draftId) throw new ConflictException('手写故事已更新或已使用，请刷新后再试');
+  }
+
+  addEpisode(scope: string, id: string, draft: Omit<Episode, 'id' | 'createdAt' | 'revision'>,
+    storyBatchId?: string, manualStoryId?: string) {
     const project = this.project(scope, id);
     if (storyBatchId !== undefined) {
       if (project.storyBatch?.id !== storyBatchId) throw new ConflictException('候选故事已更新或已使用，请刷新后再试');
       delete project.storyBatch;
     }
-    const episode: Episode = { ...draft, id: randomUUID(), createdAt: new Date().toISOString(), revision: 0 };
+    if (manualStoryId !== undefined) {
+      this.checkManualStory(project, manualStoryId);
+      delete project.manualStory;
+    }
+    const episode: Episode = { filmingStyle: DEFAULT_FILMING_STYLE, ...draft, id: randomUUID(), createdAt: new Date().toISOString(), revision: 0 };
     project.episodes.unshift(episode);
     this.save(scope, project);
     return episode;
@@ -185,6 +227,24 @@ export class VlogStore {
   }
 
   renderEpisode(scope: string, id: string, episodeId: string) { return this.episode(this.project(scope, id), episodeId); }
+
+  saveRetake(scope: string, id: string, episodeId: string, number: number, beat: Beat) {
+    const project = this.project(scope, id);
+    const episode = this.episode(project, episodeId);
+    episode.beats[number - 1] = beat;
+    episode.revision++;
+    delete episode.render!.shots[number];
+    delete episode.render!.export;
+    this.save(scope, project);
+    return episode;
+  }
+
+  saveStructure(scope: string, id: string, next: Episode) {
+    const project = this.project(scope, id);
+    Object.assign(this.episode(project, next.id), next);
+    this.save(scope, project);
+    return next;
+  }
 
   updateRender(scope: string, id: string, episodeId: string, render: NonNullable<Episode['render']>) {
     const project = this.project(scope, id);

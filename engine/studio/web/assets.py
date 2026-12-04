@@ -4,7 +4,7 @@ import re
 from uuid import uuid4
 
 from ..artifacts import artifact_path
-from ..comfy import ComfyClient
+from ..comfy import make_image
 from ..config import ROOT
 from . import characters
 from .projects import NotFound, file_url
@@ -81,7 +81,7 @@ def generate_scene_image(cfg, scope, ident):
     target = folder(scope, 'scenes', ident) / 'image.png'
     prompt = f"Environment reference, an empty scene without people.\n{scene['description']}"
     with artifact_path(target) as temp:
-        ComfyClient(cfg['comfy']).generate(prompt, temp)
+        make_image(cfg['comfy']).generate(prompt, temp)
 
 
 def prepare_sample(scope, ident, text):

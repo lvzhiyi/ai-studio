@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { Response } from 'express';
+import { ModelSettings } from '../llm/model-settings';
 import { EngineError } from '../agent/engine-port';
 import { StudioEngineAdapter } from '../agent/studio-engine.adapter';
 import { SessionGuard, type StudioRequest } from '../auth/session';
@@ -21,7 +22,7 @@ export class VlogController implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(VlogController.name);
   private timer?: ReturnType<typeof setInterval>;
   private sweeping = false;
-  constructor(private readonly store: VlogStore, private readonly engine: StudioEngineAdapter, private readonly llm: LlmService) {}
+  constructor(private readonly store: VlogStore, private readonly engine: StudioEngineAdapter, private readonly llm: LlmService, private readonly models: ModelSettings) {}
 
   onModuleInit() {
     this.timer = setInterval(() => void this.sweepMemory(), 15_000).unref();
@@ -56,6 +57,28 @@ export class VlogController implements OnModuleInit, OnModuleDestroy {
 
   @Get('characters')
   characters(@Req() req: StudioRequest) { return this.engine.characters(scope(req)); }
+
+  @Delete('characters/:roleId')
+  async removeRole(@Req() req: StudioRequest, @Param('roleId') roleId: string) {
+    const owner = scope(req);
+    if (!ROLE_ID.test(roleId)) throw new NotFoundException();
+    if (this.store.list(owner).some(p => p.characterId === roleId)) throw new ConflictException('此角色仍被 Vlog 项目使用，请先处理关联项目');
+    await this.engine.removeRole(owner, roleId);
+    return { deleted: true };
+  }
+
+  @Delete(':id')
+  async removeProject(@Req() req: StudioRequest, @Param('id') id: string) {
+    const owner = scope(req), project = this.store.project(owner, id);
+    for (const e of project.episodes) {
+      if (this.submitting.has(e.id) || this.deleting.has(e.id)) throw new ConflictException('项目正在处理');
+      const tasks = [...Object.values(e.render?.shots ?? {}), e.render?.export];
+      const statuses = await Promise.all(tasks.map(task => this.taskStatus(task)));
+      if (statuses.some(t => t && ['running','queued','submitting'].includes(t.status))) throw new ConflictException('请先等待项目任务结束');
+    }
+    for (const e of project.episodes) await this.deleteEpisode(req, id, e.id, e.revision);
+    return this.store.removeEmptyProject(owner, id);
+  }
 
   @Post()
   async create(@Req() req: StudioRequest, @Body() body: unknown) {
@@ -106,7 +129,7 @@ export class VlogController implements OnModuleInit, OnModuleDestroy {
       `${VLOG_RULES}
 根据角色资料、记忆、灵感和可用场景，写三个不同的日常小故事。每个故事给出简短标题，以及主角用“我”讲的起因、经过和收尾，拍成约 30–40 秒的竖屏 Vlog。此步只写故事，不拆节拍。灵感为空时从角色自己的生活出发。
 若指定场景，三个故事都在该场景发生，并填写它的 ID。否则可从可用场景中各选一个，找不到合适资产就填 null。只输出 JSON 对象 {"stories":[{"title":"标题（最多80字）","story":"第一人称故事（最多600字）","sceneId":"场景ID或null"}]}，stories 必须正好有三项。`,
-      { inspiration, ...vlogContext(character, diary), scene, scenes },
+      { inspiration, ...vlogContext(character, diary), scene, scenes }, owner,
     );
     if (!stream) throw new BadGatewayException('请先配置 Vlog 文本模型');
     const stories = await readModel(stream, '模型未返回三个可用的故事，请重试', (draft) =>
@@ -120,6 +143,20 @@ export class VlogController implements OnModuleInit, OnModuleDestroy {
     return { batch: this.store.deleteStory(scope(req), id, batchId, storyIndex) };
   }
 
+  @Put(':id/manual-story')
+  saveManualStory(@Req() req: StudioRequest, @Param('id') id: string, @Body() body: unknown) {
+    const fields = record(body);
+    const previousId = fields.id === undefined ? undefined : text(fields.id, 36, true);
+    return this.store.saveManualStory(scope(req), id, previousId, {
+      title: text(fields.title, 80), story: text(fields.story, 600),
+    });
+  }
+
+  @Delete(':id/manual-story/:draftId')
+  deleteManualStory(@Req() req: StudioRequest, @Param('id') id: string, @Param('draftId') draftId: string) {
+    return this.store.deleteManualStory(scope(req), id, draftId);
+  }
+
   @Post(':id/episodes')
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
   async generate(@Req() req: StudioRequest, @Param('id') id: string, @Body() body: unknown) {
@@ -129,13 +166,21 @@ export class VlogController implements OnModuleInit, OnModuleDestroy {
     this.checkReferences(fields, project.characterId);
     let selected: StoryCandidate | undefined;
     let batchId: string | undefined;
+    const manualStoryId = fields.manualStoryId === undefined ? undefined : text(fields.manualStoryId, 36, true);
     if (fields.storyBatchId !== undefined || fields.storyIndex !== undefined) {
+      if (manualStoryId) throw new BadRequestException('每次只能选择一个故事');
       batchId = text(fields.storyBatchId, 36, true);
       if (project.storyBatch?.id !== batchId) throw new ConflictException('候选故事已更新或已使用，请刷新后再试');
       selected = project.storyBatch.stories[index(fields.storyIndex)];
       if (!selected) throw new BadRequestException('请选择一个候选故事');
     }
-    const requested = selected?.title ?? text(fields.topic ?? '', 300);
+    const manualStory = manualStoryId ? project.manualStory : undefined;
+    if (manualStoryId) {
+      this.store.checkManualStory(project, manualStoryId);
+      if (!manualStory?.story) throw new BadRequestException('请先填写故事正文');
+    }
+    const story = selected?.story ?? manualStory?.story;
+    const requested = selected?.title ?? manualStory?.title ?? text(fields.topic ?? '', 300);
     const scene = selected ? selected.scene : fields.sceneId === undefined
       ? undefined : findScene((await this.engine.scenes(owner)).map(sceneReference), fields.sceneId);
     const character = await this.role(owner, project.characterId);
@@ -143,18 +188,18 @@ export class VlogController implements OnModuleInit, OnModuleDestroy {
     const diary = this.store.diary(owner, character.id);
     const stream = this.vlogStream(
       `${VLOG_RULES}
-把选中的故事改编成极简节拍，保留故事主线和结尾。如果只给了话题，就围绕话题写节拍；如果话题为空，请结合角色记忆提议一个日常话题。
+把提供的故事改编成极简节拍，保留已有的主线和结尾。正文只有一句话时也照常拆节拍，可以补充符合角色和情境的小动作，不改变核心事件。没提供故事时，围绕话题写节拍；两者都没有才结合角色记忆提议一个日常话题。
 写 6–8 段，每段 4–5 秒，总时长至少 30 秒。若写 6 段，每段都写 5 秒；写完后核算总时长。根据故事自由决定每段的镜头类型、顺序和比例。selfie 表示主角对镜自拍；pov 表示主角视角的道具、手部或环境，脸不入镜。两种镜头都可安排第一人称旁白。
 每段一个主要动作，写自然光、轻微手持、说话停顿。每段包含 type（selfie 或 pov）、seconds（整数）、scene（地点和光线）、detail（服装和道具）、action（可含微表情和视线）、line（简短台词或旁白）、sound（环境音）、continuity（实际引用的记忆）。可选文字字段没有内容填空字符串。若指定了场景，按其描述保留布景，在同一场景选不同角度或局部。
 event 在成片成功后会自动记入角色记忆，只写这期节拍中发生且值得延续的一件新小事；没有就留空。只输出 JSON 对象 {"topic":"标题","event":"本期新事件或空字符串","beats":[...]}。`,
-      { topic: requested, story: selected?.story, ...vlogContext(character, diary), scene },
+      { topic: requested, story, ...vlogContext(character, diary), scene }, owner,
     );
-    if (!stream && selected) throw new BadGatewayException('请先配置 Vlog 文本模型');
-    const draft = stream ? await modelDraft(stream, requested, !!selected) : demoDraft(requested, diary);
+    if (!stream && story) throw new BadGatewayException('请先配置 Vlog 文本模型');
+    const draft = stream ? await modelDraft(stream, requested, !!story) : demoDraft(requested, diary);
     if (!stream && scene) {
       draft.beats = draft.beats.map((beat) => ({ ...beat, scene: `${scene.name} · ${scene.description}`.slice(0, 240) }));
     }
-    return this.store.addEpisode(owner, id, { ...draft, story: selected?.story, snapshot: { character, diary, scene } }, batchId);
+    return this.store.addEpisode(owner, id, { ...draft, story, snapshot: { character, diary, scene } }, batchId, manualStoryId);
   }
 
   private checkReferences(fields: Record<string, unknown>, characterId: string) {
@@ -166,14 +211,14 @@ event 在成片成功后会自动记入角色记忆，只写这期节拍中发�
     }
   }
 
-  private vlogStream(rules: string, context: object) {
+  private vlogStream(rules: string, context: object, owner: string) {
     try {
       return this.llm.streamVlog([
         { role: 'system', content: rules },
         { role: 'user', content: JSON.stringify(context) },
-      ], AbortSignal.timeout(90_000));
+      ], AbortSignal.timeout(90_000), owner);
     } catch (error) {
-      if (error instanceof UpstreamError && error.status === 503) throw new BadGatewayException('Vlog 文本模型未配置模型名称');
+      if (error instanceof UpstreamError && error.status === 503) throw new BadGatewayException('Vlog 文本模型不可用');
       throw error;
     }
   }
@@ -181,12 +226,93 @@ event 在成片成功后会自动记入角色记忆，只写这期节拍中发�
   @Put(':id/episodes/:episodeId')
   edit(@Req() req: StudioRequest, @Param('id') id: string, @Param('episodeId') episodeId: string, @Body() body: unknown) {
     const owner = scope(req);
+    if (this.submitting.has(episodeId)) throw new ConflictException('本期正在提交任务');
     if (this.deleting.has(episodeId)) {
       this.store.renderEpisode(owner, id, episodeId);
       throw new ConflictException('本期正在删除');
     }
     const data = record(body);
+    if (Array.isArray(data.beats) && data.beats.length !== this.store.renderEpisode(owner, id, episodeId).beats.length) {
+      throw new BadRequestException('请使用片段卡片上的新增或删除操作');
+    }
     return this.store.editEpisode(owner, id, episodeId, index(data.revision), beats(data.beats), text(data.event, 400));
+  }
+
+  @Put(':id/episodes/:episodeId/filming-style')
+  async filmingStyle(@Req() req: StudioRequest, @Param('id') id: string, @Param('episodeId') eid: string, @Body() body: unknown) {
+    const owner = scope(req), episode = this.store.renderEpisode(owner, id, eid), data = record(body);
+    if (this.submitting.has(eid) || this.deleting.has(eid) || index(data.revision) !== episode.revision) throw new ConflictException('本期已变更或正在处理，请刷新');
+    const next = { ...episode, filmingStyle: text(data.filmingStyle, 600), revision: episode.revision + 1 };
+    this.submitting.add(eid);
+    try {
+      if (episode.render && Object.keys(episode.render.shots).length) {
+        await this.engine.updateVlogOrder(`agent-run-${eid}.json`, renderStoryboard(next, owner));
+      }
+      return this.store.saveStructure(owner, id, next);
+    } finally { this.submitting.delete(eid); }
+  }
+
+  @Put(':id/episodes/:episodeId/shots/:number')
+  async editShot(@Req() req: StudioRequest, @Param('id') id: string, @Param('episodeId') episodeId: string,
+    @Param('number', ParseIntPipe) number: number, @Body() body: unknown) {
+    const owner = scope(req);
+    const episode = this.store.renderEpisode(owner, id, episodeId);
+    const data = record(body);
+    if (index(data.revision) !== episode.revision) throw new ConflictException('节拍已更新，请刷新');
+    const render = episode.render;
+    if (!render || number < 1 || number > episode.beats.length) throw new BadRequestException('找不到待重拍片段');
+    if (this.submitting.has(episodeId) || this.deleting.has(episodeId)) throw new ConflictException('本期正在处理');
+    const next = beats(episode.beats.map((beat, i) => i === number - 1 ? data.beat : beat));
+    this.submitting.add(episodeId);
+    try {
+      const previous = await this.taskStatus(render.shots[number]);
+      if (previous && !['succeeded', 'failed', 'cancelled'].includes(previous.status)) throw new ConflictException('当前片段还不能编辑');
+      const exported = await this.taskStatus(render.export);
+      if (exported && ['queued', 'running', 'submitting'].includes(exported.status)) throw new ConflictException('本期正在合成');
+      this.settleMemory(owner, id, episodeId, render.export, exported?.status);
+      const shot = renderStoryboard({ ...episode, beats: next }, owner).shots[number - 1];
+      await this.engine.replaceVlogShot(`agent-run-${episode.id}.json`, shot, AbortSignal.timeout(30_000));
+      return this.store.saveRetake(owner, id, episodeId, number, next[number - 1]);
+    } catch (error) {
+      if (error instanceof EngineError) throw new BadGatewayException('未能更新引擎分镜，请重试');
+      throw error;
+    } finally { this.submitting.delete(episodeId); }
+  }
+
+  @Post(':id/episodes/:episodeId/structure')
+  async structure(@Req() req: StudioRequest, @Param('id') id: string, @Param('episodeId') eid: string, @Body() body: unknown) {
+    const owner = scope(req), episode = this.store.renderEpisode(owner, id, eid), data = record(body);
+    if (this.submitting.has(eid) || this.deleting.has(eid) || index(data.revision) !== episode.revision) throw new ConflictException('本期已变更或正在处理，请刷新');
+    const numbers = episode.assetNumbers ?? episode.beats.map((_, i) => i + 1);
+    const next = structuredClone(episode);
+    next.assetNumbers = [...numbers];
+    next.lastAssetNumber = episode.lastAssetNumber ?? Math.max(...numbers);
+    const at = index(data.number) - 1;
+    if (at < 0 || at >= numbers.length) throw new BadRequestException('片段不存在');
+    if (data.action === 'insert' && numbers.length < 8) {
+      next.assetNumbers.splice(at + 1, 0, ++next.lastAssetNumber);
+      next.beats.splice(at + 1, 0, { type: 'pov', seconds: 4, scene: '延续上一段场景', action: '镜头缓缓向前移动', detail: '', line: '', sound: '', continuity: '' });
+    } else if (data.action === 'remove' && numbers.length > 1) {
+      next.assetNumbers.splice(at, 1);
+      next.beats.splice(at, 1);
+    } else throw new BadRequestException('每个故事可保留 1–8 段');
+    this.submitting.add(eid);
+    try {
+      if (episode.render && next.render) {
+        const statuses = await Promise.all([...Object.values(episode.render.shots), episode.render.export].map(task => this.taskStatus(task)));
+        if (statuses.some(task => task && ['submitting', 'queued', 'running'].includes(task.status))) throw new ConflictException('请等待本期任务结束');
+        this.settleMemory(owner, id, eid, episode.render.export, statuses.at(-1)?.status);
+        next.render.shots = {};
+        next.assetNumbers.forEach((n, i) => {
+          const task = episode.render!.shots[numbers.indexOf(n) + 1];
+          if (task) next.render!.shots[i + 1] = task;
+        });
+        delete next.render.export;
+        if (Object.keys(episode.render.shots).length) await this.engine.updateVlogOrder(`agent-run-${eid}.json`, renderStoryboard(next, owner));
+      }
+      next.revision++;
+      return this.store.saveStructure(owner, id, next);
+    } finally { this.submitting.delete(eid); }
   }
 
   @Delete(':id/episodes/:episodeId')
@@ -204,6 +330,10 @@ event 在成片成功后会自动记入角色记忆，只写这期节拍中发�
           this.settleMemory(owner, id, episodeId, task, (await this.taskStatus(task))?.status);
         }
         await this.engine.deleteProject(`agent-run-${episode.id}.json`, AbortSignal.timeout(30_000));
+      } else {
+        const file = `agent-run-${episode.id}.json`;
+        const opening = await this.engine.opening(file, 'GET', owner) as { prompt?: string; version?: string; status?: string };
+        if (opening.prompt || opening.version || opening.status) await this.engine.deleteProject(file, AbortSignal.timeout(30_000));
       }
       return this.store.deleteEpisode(owner, id, episodeId, revision);
     } finally { this.deleting.delete(episodeId); }
@@ -229,8 +359,7 @@ event 在成片成功后会自动记入角色记忆，只写这期节拍中发�
     const shot = fields.shot === null ? null : index(fields.shot);
     if (index(fields.revision) !== episode.revision) throw new ConflictException('节拍已更新，请刷新后再生成');
     if (shot !== null && (shot < 1 || shot > episode.beats.length)) throw new BadRequestException('找不到该节拍');
-    if (shot !== null && episode.beats[shot - 1].seconds > 5) throw new BadRequestException('当前模型每段最多生成 5 秒，请先调整节拍时长');
-    if (!episode.render && episode.beats.some((beat) => beat.seconds > 5)) throw new BadRequestException('开始生成前，请把所有节拍调整为 4–5 秒');
+    if (shot !== null && episode.beats[shot - 1].seconds > 5 && this.models.view(owner).active.video) throw new BadRequestException('当前远端视频接口最多支持 5 秒；请缩短此段或切换本地视频模型');
     if (this.submitting.has(episodeId)) throw new ConflictException('正在提交，请稍后重试');
     this.submitting.add(episodeId);
     try {
@@ -266,7 +395,7 @@ event 在成片成功后会自动记入角色记忆，只写这期节拍中发�
       }
       this.store.updateRender(owner, id, episodeId, render);
       try {
-        const job = await this.engine.submitVlog(file, task.requestId, shot, !!task.redo, signal);
+        const job = await this.engine.submitVlog(file, task.requestId, shot, !!task.redo, signal, owner);
         task.jobId = job.id;
         this.store.updateRender(owner, id, episodeId, render);
         if (shot === null) this.settleMemory(owner, id, episodeId, task, job.status);
@@ -284,6 +413,63 @@ event 在成片成功后会自动记入角色记忆，只写这期节拍中发�
     } finally { this.submitting.delete(episodeId); }
   }
 
+  @Get(':id/episodes/:episodeId/opening')
+  openingState(@Req() req: StudioRequest, @Param('id') id: string, @Param('episodeId') eid: string) {
+    const episode = this.store.renderEpisode(scope(req), id, eid);
+    return this.engine.opening(`agent-run-${episode.id}.json`, 'GET', scope(req));
+  }
+
+  @Post(':id/episodes/:episodeId/opening')
+  configureOpening(@Req() req: StudioRequest, @Param('id') id: string, @Param('episodeId') eid: string, @Body() body: unknown) {
+    const owner = scope(req), episode = this.store.renderEpisode(owner, id, eid), data = record(body);
+    return this.engine.opening(`agent-run-${episode.id}.json`, 'POST', owner, {
+      prompt: text(data.prompt, 4000), generate: data.generate === true, scope: owner,
+      filmingStyle: episode.filmingStyle,
+      role: episode.beats[0]?.type === 'selfie' ? episode.snapshot.character.id : null,
+    });
+  }
+
+  @Delete(':id/episodes/:episodeId/opening')
+  clearOpening(@Req() req: StudioRequest, @Param('id') id: string, @Param('episodeId') eid: string) {
+    const episode = this.store.renderEpisode(scope(req), id, eid);
+    return this.engine.opening(`agent-run-${episode.id}.json`, 'DELETE', scope(req));
+  }
+
+  @Put(':id/episodes/:episodeId/opening')
+  uploadOpening(@Req() req: StudioRequest, @Param('id') id: string, @Param('episodeId') eid: string, @Body() body: unknown) {
+    const episode = this.store.renderEpisode(scope(req), id, eid);
+    if (!Buffer.isBuffer(body)) throw new BadRequestException('请上传 PNG、JPEG 或 WebP 图片');
+    return this.engine.opening(`agent-run-${episode.id}.json`, 'PUT', scope(req), body, req.headers['content-type']);
+  }
+
+  @Get(':id/episodes/:episodeId/opening/image')
+  async openingImage(@Req() req: StudioRequest, @Res() res: Response, @Param('id') id: string, @Param('episodeId') eid: string) {
+    const episode = this.store.renderEpisode(scope(req), id, eid);
+    const upstream = await this.engine.vlogMedia(`agent-run-${episode.id}.json`, 'opening/selected.png', AbortSignal.timeout(15000));
+    res.type('image/png').set('Cache-Control', 'private, no-store');
+    if (upstream.body) await pipeline(Readable.fromWeb(upstream.body), res);
+    else res.end();
+  }
+
+  @Get(':id/cover')
+  async cover(@Req() req: StudioRequest, @Res() res: Response, @Param('id') id: string) {
+    const project = this.store.project(scope(req), id);
+    for (const episode of project.episodes) {
+      const number = episode.assetNumbers?.[0] ?? 1;
+      for (const asset of ['opening/selected.png', `images/${String(number).padStart(2, '0')}.png`]) {
+        try {
+          const response = await this.engine.vlogMedia(`agent-run-${episode.id}.json`, asset, AbortSignal.timeout(5000));
+          if (response.body) {
+            res.type('image/png').set('Cache-Control', 'private, no-cache');
+            await pipeline(Readable.fromWeb(response.body), res);
+            return;
+          }
+        } catch (error) { if (!(error instanceof NotFoundException)) throw error; }
+      }
+    }
+    throw new NotFoundException('尚无首帧');
+  }
+
   @Get(':id/episodes/:episodeId/video/:part')
   async video(@Req() req: StudioRequest, @Res() res: Response, @Param('id') id: string, @Param('episodeId') episodeId: string,
     @Param('part') part: string) {
@@ -295,7 +481,8 @@ event 在成片成功后会自动记入角色记忆，只写这期节拍中发�
     const abort = new AbortController();
     res.once('close', () => abort.abort());
     const timer = setTimeout(() => abort.abort(), 10_000);
-    const asset = final ? 'preview.mp4' : `clips/${part.padStart(2, '0')}.mp4`;
+    const assetNumber = episode.assetNumbers?.[Number(part) - 1] ?? Number(part);
+    const asset = final ? 'preview.mp4' : `clips/${String(assetNumber).padStart(2, '0')}.mp4`;
     const upstream = await this.engine.vlogMedia(`agent-run-${episode.id}.json`, asset, abort.signal, req.headers.range)
       .finally(() => clearTimeout(timer));
     res.status(upstream.status).type('video/mp4');
@@ -334,12 +521,13 @@ function renderStoryboard(episode: Episode, owner: string) {
   const ref = portrait?.startsWith(prefix) && /^portrait\.png(?:\?v=\d+)?$/.test(portrait.slice(prefix.length))
     ? `output/_characters/${owner}/${character.id}/portrait.png` : undefined;
   const clean = (value: string) => value.replace(/[{}]/g, '');
+  const style = episode.filmingStyle ? `本期拍摄要求（以本段具体要求为准）：${clean(episode.filmingStyle)}\n` : '';
   return {
     title: '角色 Vlog', defaults: { voice: character.voice }, characters: { host: { ...role, ref } },
     shots: episode.beats.map((beat, i) => ({
-      id: i + 1, duration: beat.seconds, characters: beat.type === 'selfie' ? ['host'] : [],
+      id: i + 1, ...(episode.assetNumbers && { asset_number: episode.assetNumbers[i] }), duration: beat.seconds, characters: beat.type === 'selfie' ? ['host'] : [],
       image: `${beat.type === 'selfie' ? 'Vertical smartphone front-camera selfie of {host}, natural expression' : 'Vertical smartphone first-person POV, no visible faces'}. ${clean(beat.scene)}. ${clean(beat.detail)}. ${clean(beat.action)}${scene ? `\nSetting reference — ${clean(scene.name)}: ${clean(scene.description)}` : ''}`,
-      motion: `Subtle handheld smartphone movement. ${clean(beat.action)}. Ambient sound: ${clean(beat.sound)}`,
+      motion: `${style || 'Subtle handheld smartphone movement. '}${clean(beat.action)}. Ambient sound: ${clean(beat.sound)}${beat.continuity ? `. Continuity: ${clean(beat.continuity)}` : ''}`,
       line: beat.line, emotion: character.emotion,
     })),
   };
@@ -401,16 +589,17 @@ function storyCandidates(input: unknown, scenes: SceneReference[], pinned?: Scen
   return stories;
 }
 
-function beats(input: unknown, fitForVideo = false): Beat[] {
-  const minCount = fitForVideo ? 6 : 5;
-  const maxSeconds = fitForVideo ? 5 : 8;
+function beats(input: unknown, fitForVideo = false, model = false): Beat[] {
+  const minCount = fitForVideo ? 6 : model ? 5 : 1;
+  const minSeconds = model ? 4 : 1;
+  const maxSeconds = model ? (fitForVideo ? 5 : 8) : 60;
   if (!Array.isArray(input) || input.length < minCount || input.length > 8) throw new BadRequestException(`每期应有 ${minCount}–8 段`);
   const result = input.map((item): Beat => {
     const row = record(item);
     const { type } = row;
-    const seconds = index(row.seconds);
-    if ((type !== 'selfie' && type !== 'pov') || seconds < 4 || seconds > maxSeconds) {
-      throw new BadRequestException(`每段需选择类型，时长为 4–${maxSeconds} 秒`);
+    const seconds = row.seconds;
+    if ((type !== 'selfie' && type !== 'pov') || typeof seconds !== 'number' || !Number.isSafeInteger(seconds) || seconds < minSeconds || seconds > maxSeconds) {
+      throw new BadRequestException(`每段需选择类型，时长为 ${minSeconds}–${maxSeconds} 秒的整数`);
     }
     return {
       type, seconds, scene: text(row.scene, 240, true), action: text(row.action, 240, true), detail: text(row.detail ?? '', 240),
@@ -427,13 +616,13 @@ function beats(input: unknown, fitForVideo = false): Beat[] {
       }
     }
   }
-  if (duration < 30 || duration > 60) throw new BadRequestException('整期时长需在 30–60 秒之间');
+  if (model && (duration < 30 || duration > 60)) throw new BadRequestException('整期时长需在 30–60 秒之间');
   return result;
 }
 
 function modelDraft(stream: AsyncGenerator<string>, requested: string, renderable: boolean) {
   return readModel(stream, '模型未返回可用的节拍表，请重试', (draft) => {
-    const shots = beats(draft.beats, renderable);
+    const shots = beats(draft.beats, renderable, true);
     return { topic: requested || text(draft.topic, 300, true), event: text(draft.event ?? '', 400), beats: shots, source: 'model' as const };
   });
 }
@@ -446,7 +635,16 @@ async function readModel<T>(stream: AsyncGenerator<string>, message: string, par
       if (output.length > 24_000) throw new Error();
     }
     return parse(record(JSON.parse(output.trim().replace(/^```(?:json)?\s*|\s*```$/gi, ''))));
-  } catch {
+  } catch (error) {
+    if (error instanceof UpstreamError) {
+      if (error.status === 401) throw new BadGatewayException('当前文字模型认证失败（401）。请到「模型管理」检查 API Key，或切换到本地 LM Studio 后重试。');
+      if (error.status === 403) throw new BadGatewayException('服务商拒绝了当前文字模型的请求（403）。请检查模型权限，或在「模型管理」切换文字模型。');
+      if (error.status === 429) throw new BadGatewayException('当前文字模型请求受限（429）。请检查服务商额度，或稍后重试。');
+      throw new BadGatewayException(`当前文字模型暂不可用（${error.status}）。请检查「模型管理」中的文字模型配置。`);
+    }
+    if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+      throw new BadGatewayException('当前文字模型响应超时，请重试或在「模型管理」切换文字模型。');
+    }
     throw new BadGatewayException(message);
   }
 }
