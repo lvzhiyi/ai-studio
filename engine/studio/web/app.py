@@ -42,6 +42,7 @@ from starlette.staticfiles import StaticFiles
 
 from .. import checks as checks_mod
 from ..config import ROOT, load_config
+from ..tts import BUILTIN_VOICES
 from . import projects as P
 from . import characters as C
 from . import assets as A
@@ -107,6 +108,7 @@ async def get_config(request: Request):
     key_env = cloud.get("api_key_env", "")
     if not isinstance(key_env, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_env):
         cloud["api_key_env"] = "（无效环境变量名，已隐藏）"
+    cfg["builtin_voices"] = list(BUILTIN_VOICES)
     return ok(cfg)
 
 
@@ -134,6 +136,10 @@ async def storyboard(request: Request):
             raise ProjectBusy("请等待项目任务结束，再保存分镜")
         if 'replacement_shot' in body:
             return ok(P.replace_vlog_shot(file, body['replacement_shot']))
+        if 'vlog_packaging' in body:
+            return ok(P.update_vlog_packaging(file, body['vlog_packaging']))
+        if 'vlog_variant' in body:
+            return ok(P.save_vlog_variant(file, body['vlog_variant']))
         if 'vlog_order' in body:
             if not P.AGENT_FILE.fullmatch(file):
                 raise ValueError('无效的 Vlog 分镜')
@@ -191,6 +197,18 @@ async def uploaded_image(request: Request):
             return None, content_type
         image.extend(chunk)
     return image, content_type
+
+
+async def uploaded_audio(request: Request):
+    content_type = request.headers.get('content-type', '').split(';', 1)[0].strip().lower()
+    if content_type not in A.VOICE_REF_TYPES:
+        raise ValueError('仅支持 WAV、MP3、M4A、FLAC 或 OGG 音频')
+    audio = bytearray()
+    async for chunk in request.stream():
+        if len(audio) + len(chunk) > A.MAX_VOICE_REF_BYTES:
+            return None, content_type
+        audio.extend(chunk)
+    return bytes(audio), content_type
 
 
 @handle
@@ -350,12 +368,14 @@ async def asset_library(request: Request):
 @handle
 async def save_asset(request: Request):
     scope, kind, ident = (request.path_params[k] for k in ('scope', 'kind', 'ident'))
-    data = await request.json()
     if kind == 'voices' and manager().busy(A.voice_job_project(scope, ident)):
         raise ProjectBusy('请先等待试听任务结束')
     if kind == 'scenes' and manager().busy(A.scene_job_project(scope, ident)):
         raise ProjectBusy('请先等待场景图生成结束')
-    return ok(A.save(scope, kind, data, ident))
+    if request.method == 'DELETE':
+        A.remove(scope, kind, ident)
+        return ok({'deleted': True})
+    return ok(A.save(scope, kind, await request.json(), ident))
 
 
 @handle
@@ -374,6 +394,34 @@ async def voice_sample(request: Request):
 async def voice_sample_status(request: Request):
     scope, ident, job_id = (request.path_params[k] for k in ('scope', 'ident', 'job_id'))
     return asset_job_status(job_id, A.voice_job_project(scope, ident))
+
+
+@handle
+async def voice_reference(request: Request):
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    audio, content_type = await uploaded_audio(request)
+    if audio is None:
+        return ok({'error': '参考音频不能超过 10 MB'}, 413)
+    A.profile(scope, 'voices', ident)
+    if (A.folder(scope, 'voices', ident) / '.removed').exists():
+        raise P.NotFound('该资产已从资产库移除')
+    if manager().busy(A.voice_job_project(scope, ident)):
+        raise ProjectBusy('请先等待音色任务结束')
+    A.save_voice_reference(A.folder(scope, 'voices', ident) / 'ref.wav', audio, content_type)
+    return ok(A.profile(scope, 'voices', ident))
+
+
+@handle
+async def voice_design(request: Request):
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    data = await request.json()
+    owner = A.voice_job_project(scope, ident)
+    if manager().busy(owner):
+        raise ProjectBusy('请先等待音色任务结束')
+    voice = A.profile(scope, 'voices', ident)
+    A.prepare_design(scope, ident, data if isinstance(data, dict) else {})
+    job = manager().submit('voice-design', ['voice-design', scope, ident], f"{voice['name']} · 生成参考音色", owner)
+    return ok({'id': job.id, 'status': job.status}, 201)
 
 
 @handle
@@ -489,11 +537,16 @@ def build_job(body: dict) -> tuple[str, list[str], str, str | None]:
             argv += ["--seed", str(int(o["seed"]))]
         shots = f"（镜头 {','.join(map(str, o['shots']))}）" if o.get("shots") else ""
         return kind, argv, f"{title} · 图生视频{shots}", file
-    if kind in ('vlog-shot', 'vlog-export'):
+    if kind in ('vlog-shot', 'vlog-export', 'vlog-variant'):
         if not file or not P.AGENT_FILE.fullmatch(file):
             raise ValueError('Vlog 必须使用独立分镜文件')
         if kind == 'vlog-export':
             return kind, ['run', sb, '--vlog-export'], f'{title} · 合成成片', file
+        if kind == 'vlog-variant':
+            lang = o.get('language')
+            if lang not in ('zh', 'en'):
+                raise ValueError('无效的派生语言')
+            return kind, ['run', sb, '--vlog-variant', lang], f'{title} · 派生 {lang.upper()} 版本', file
         shot = o.get('shot')
         if type(shot) is not int or not 1 <= shot <= 8:
             raise ValueError('无效的 Vlog 节拍')
@@ -621,11 +674,13 @@ def create_app() -> Starlette:
         Route('/characters/{scope}/{ident}/portrait-upload', portrait_upload, methods=['PUT']),
         Route('/characters/{scope}/{ident}/{action}', character_job, methods=['POST']),
         Route('/assets/{scope}/{kind}', asset_library, methods=['GET', 'POST']),
-        Route('/assets/{scope}/{kind}/{ident}', save_asset, methods=['PUT']),
+        Route('/assets/{scope}/{kind}/{ident}', save_asset, methods=['PUT', 'DELETE']),
         Route('/assets/{scope}/scenes/{ident}/image', scene_image, methods=['PUT']),
         Route('/assets/{scope}/scenes/{ident}/image/generate', scene_image_generate, methods=['POST']),
         Route('/assets/{scope}/scenes/{ident}/jobs/{job_id}', scene_image_status),
         Route('/assets/{scope}/voices/{ident}/sample', voice_sample, methods=['POST']),
+        Route('/assets/{scope}/voices/{ident}/reference', voice_reference, methods=['PUT']),
+        Route('/assets/{scope}/voices/{ident}/design', voice_design, methods=['POST']),
         Route('/assets/{scope}/voices/{ident}/jobs/{job_id}', voice_sample_status),
         Route("/calibrations", calibrations),
         Route("/jobs", jobs_root, methods=["GET", "POST"]),

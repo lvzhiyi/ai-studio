@@ -27,19 +27,67 @@ function normalizeDiary(data: Diary | LegacyDiary = { version: 0, entries: [] })
   return { version: data.version, entries };
 }
 
+export type SubjectType = 'human' | 'animal' | 'object';
+export type TargetPlatform = 'douyin' | 'tiktok' | 'instagram';
+export type ChannelLanguage = 'zh' | 'en';
+export type ChannelStatus = 'incubating' | 'active' | 'paused';
+export type SafeZonePreset = 'universal' | 'douyin' | 'tiktok' | 'instagram';
+export type SubtitleStylePreset = 'pill' | 'clean' | 'bold_outline';
+export type BgmPreset = 'none' | 'warm_lofi' | 'light_acoustic' | 'upbeat_pop' | 'ambient_piano';
+export type SegmentMode = 'auto' | 'single' | 'standard';
+export type BeatTransition = 'cut' | 'continue' | 'pov_switch' | 'time_jump';
+
+export interface PackagingConfig {
+  hardSubtitles: boolean;
+  safeZone: SafeZonePreset;
+  subtitleStyle: SubtitleStylePreset;
+  bgmPreset: BgmPreset;
+  bgmVolume: number;
+  bgmDucking: boolean;
+  generateCover: boolean;
+  coverTitle?: string;
+  coverSubtitle?: string;
+}
+
+export interface ChannelProfile {
+  niche: string;
+  trendSummary?: string;
+  hookFormula?: string;
+  platforms: TargetPlatform[];
+  language: ChannelLanguage;
+  cadenceDays: number;
+  status: ChannelStatus;
+  packaging?: PackagingConfig;
+}
+
+export interface PublishMeta {
+  caption: string;
+  hashtags: string[];
+  coverPrompt?: string;
+}
+
 export interface Character {
   id: string;
   name: string;
   look: string;
+  background?: string;
   voice: string;
   emotion: string;
+  voice_id?: string;
+  voice_name?: string;
+  voice_mode?: 'builtin' | 'clone';
+  voice_ref?: string | null;
+  voice_ref_text?: string;
+  subject_type?: SubjectType;
   portrait: string | null;
   portraits?: Record<string, string | null>;
+  sample?: string | null;
 }
 
 export interface Beat {
-  type: 'selfie' | 'pov';
+  type: 'selfie' | 'pov' | 'third_person' | 'closeup';
   seconds: number;
+  transition?: BeatTransition;
   scene: string;
   detail: string;
   action: string;
@@ -54,13 +102,47 @@ export interface StoryCandidate { title: string; story: string; scene?: SceneRef
 export interface StoryBatch { id: string; stories: StoryCandidate[] }
 export interface ManualStory { id: string; title: string; story: string }
 
-const DEFAULT_FILMING_STYLE = '像本人用手机随手记录生活。保留现场光线和自然肤质；手持时允许轻微晃动，说话时可以停顿、移开视线。不额外添加字幕或配乐。';
+const DEFAULT_FILMING_STYLE = '像本人用手机随手记录生活。保留现场光线和自然肤质；手持时允许轻微晃动，说话时可以自然停顿、移开视线。';
+
+export function defaultFilmingStyle(subjectType: SubjectType = 'human', language: ChannelLanguage = 'zh'): string {
+  if (language === 'en') {
+    if (subjectType === 'animal') {
+      return 'Candid smartphone vertical video capturing natural pet moments in soft ambient light, eye-level or low-angle framing, rich fur texture, and subtle handheld drift.';
+    }
+    if (subjectType === 'object') {
+      return 'Natural lifestyle macro smartphone footage with crisp surface textures, warm ambient lighting, and gentle handheld motion.';
+    }
+    return 'Candid handheld smartphone vlog style with natural ambient lighting, authentic skin texture, slight camera drift, and natural pauses while speaking.';
+  }
+  if (subjectType === 'animal') {
+    return '手机近景跟拍真实宠物日常。保留自然光线和毛发质感，多用低机位或平视视角捕捉小动作与眼神，允许轻微手持晃动。';
+  }
+  if (subjectType === 'object') {
+    return '真实生活场景下的微距与桌面视角拍摄。突出材质光泽与拟人神态，采用自然窗光和轻微手持晃动。';
+  }
+  return DEFAULT_FILMING_STYLE;
+}
+
+export interface EpisodeVariant {
+  language: ChannelLanguage;
+  topic: string;
+  lines: string[];
+  voice?: string;
+  publishMeta?: PublishMeta;
+  packaging: PackagingConfig;
+  export?: RenderTask;
+  updatedAt: string;
+}
 
 export interface Episode {
   filmingStyle?: string;
+  segmentMode?: SegmentMode;
   id: string;
   topic: string;
   story?: string;
+  publishMeta?: PublishMeta;
+  packaging?: PackagingConfig;
+  variants?: Partial<Record<ChannelLanguage, EpisodeVariant>>;
   createdAt: string;
   revision: number;
   beats: Beat[];
@@ -80,6 +162,7 @@ export interface VlogProject {
   title: string;
   characterId: string;
   characterName: string;
+  channel?: ChannelProfile;
   episodes: Episode[];
   storyBatch?: StoryBatch;
   manualStory?: ManualStory;
@@ -127,10 +210,18 @@ export class VlogStore {
     }));
   }
 
-  create(scope: string, title: string, role: Character) {
+  create(scope: string, title: string, role: Character, channel?: ChannelProfile) {
     const project: VlogProject = {
-      id: randomUUID(), type: 'vlog', title, characterId: role.id, characterName: role.name, episodes: [],
+      id: randomUUID(), type: 'vlog', title, characterId: role.id, characterName: role.name,
+      ...(channel && { channel }), episodes: [],
     };
+    this.save(scope, project);
+    return project;
+  }
+
+  updateChannel(scope: string, id: string, channel: ChannelProfile) {
+    const project = this.project(scope, id);
+    project.channel = channel;
     this.save(scope, project);
     return project;
   }
@@ -196,7 +287,10 @@ export class VlogStore {
       this.checkManualStory(project, manualStoryId);
       delete project.manualStory;
     }
-    const episode: Episode = { filmingStyle: DEFAULT_FILMING_STYLE, ...draft, id: randomUUID(), createdAt: new Date().toISOString(), revision: 0 };
+    const episode: Episode = {
+      filmingStyle: defaultFilmingStyle(draft.snapshot.character.subject_type, project.channel?.language),
+      ...draft, id: randomUUID(), createdAt: new Date().toISOString(), revision: 0,
+    };
     project.episodes.unshift(episode);
     this.save(scope, project);
     return episode;
@@ -254,6 +348,43 @@ export class VlogStore {
     return episode;
   }
 
+  updateEpisodePackaging(scope: string, id: string, episodeId: string, packaging: PackagingConfig) {
+    const project = this.project(scope, id);
+    const episode = this.episode(project, episodeId);
+    episode.packaging = packaging;
+    this.save(scope, project);
+    return episode;
+  }
+
+  saveVariant(scope: string, id: string, episodeId: string, variant: EpisodeVariant) {
+    const project = this.project(scope, id);
+    const episode = this.episode(project, episodeId);
+    episode.variants = { ...episode.variants, [variant.language]: variant };
+    this.save(scope, project);
+    return variant;
+  }
+
+  updateVariantExport(scope: string, id: string, episodeId: string, language: ChannelLanguage, task: RenderTask) {
+    const project = this.project(scope, id);
+    const episode = this.episode(project, episodeId);
+    const existing = episode.variants?.[language];
+    if (!existing) throw new NotFoundException('找不到该语言派生版本');
+    existing.export = task;
+    existing.updatedAt = new Date().toISOString();
+    this.save(scope, project);
+    return existing;
+  }
+
+  syncCharacterPortrait(scope: string, id: string, episodeId: string, character: Character) {
+    const project = this.project(scope, id);
+    const episode = project.episodes.find((item) => item.id === episodeId);
+    if (!episode || episode.render) return episode;
+    episode.snapshot.character.portrait = character.portrait;
+    if (character.portraits !== undefined) episode.snapshot.character.portraits = character.portraits;
+    this.save(scope, project);
+    return episode;
+  }
+
   diary(scope: string, characterId: string): Diary {
     return normalizeDiary(read<Diary | LegacyDiary>(this.diaryPath(scope, characterId)));
   }
@@ -265,6 +396,18 @@ export class VlogStore {
     if (corrections.some(({ id }) => !diary.entries.some((entry) => entry.id === id))) throw new NotFoundException('找不到这条角色记忆');
     const entries = diary.entries.map((entry) => ({ ...entry, text: changes.get(entry.id) ?? entry.text }));
     return this.saveDiary(scope, characterId, { version: version + 1, entries });
+  }
+
+  seedDiarySettings(scope: string, characterId: string, settings: string[]) {
+    const clean = [...new Set(settings.map((item) => item.trim()).filter(Boolean))];
+    const diary = this.diary(scope, characterId);
+    if (!clean.length) return diary;
+    const existing = new Set(diary.entries.map((entry) => entry.text));
+    const added: MemoryEntry[] = clean
+      .filter((item) => !existing.has(item))
+      .map((item) => ({ id: randomUUID(), kind: 'setting' as const, text: item }));
+    if (!added.length) return diary;
+    return this.saveDiary(scope, characterId, { version: diary.version + 1, entries: [...diary.entries, ...added] });
   }
 
   settleMemory(scope: string, id: string, episodeId: string, requestId: string, succeeded: boolean) {

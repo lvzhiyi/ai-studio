@@ -61,18 +61,25 @@ class Metrics:
         self.stamp = time.strftime("%Y%m%d-%H%M%S")
         comfy = cfg.get("comfy", {})
         edit = comfy.get("edit")
+        from . import remote_media
+        t2i = (remote_media.describe("image") or "GPT Image") if remote_media.enabled("image") else comfy.get("t2i_profile", "t2i")
+        i2v_model = (
+            (remote_media.describe("video") or "已选远端视频模型")
+            if remote_media.enabled("video")
+            else cfg.get("i2v", {}).get("model")
+        )
         self.meta = {
             "project": project,
             "command": command,
             "started": time.strftime("%Y-%m-%d %H:%M:%S"),
             "git": _git(),
             "machine": _machine(),
-            "t2i": comfy.get("t2i_profile", "t2i"),
+            "t2i": t2i,
             "edit": bool(edit and edit.get("enabled", True)),
             "qa": cfg.get("qa", {}).get("enabled", True),
             "face_threshold": cfg.get("qa", {}).get("face_threshold"),
             "tts_model": cfg.get("tts", {}).get("model"),
-            "i2v_model": cfg.get("i2v", {}).get("model"),
+            "i2v_model": i2v_model,
         }
         self.stages: list[dict] = []
         self.events: list[dict] = []

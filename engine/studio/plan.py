@@ -6,6 +6,7 @@ LM Studio 的接口和 OpenAI 一样：POST {url}/chat/completions
 from __future__ import annotations
 
 from . import llm
+from .tts import BUILTIN_VOICE_IDS
 
 SYSTEM_PROMPT = """你是短剧分镜师。把用户给的剧本拆成竖屏短剧的分镜表。
 
@@ -63,7 +64,7 @@ SCHEMA = {
     "required": ["title", "characters", "shots"],
 }
 
-VOICES = ["Vivian", "Serena", "Uncle_Fu", "Eric", "Dylan"]
+VOICES = list(BUILTIN_VOICE_IDS)
 
 
 def plan(script: str, cfg: dict, max_shots: int = 12) -> dict:

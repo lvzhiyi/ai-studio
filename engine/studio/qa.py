@@ -20,6 +20,20 @@ PORTRAIT = (
     "Cinematic portrait photograph, head and shoulders, front view, looking straight at the camera, "
     "neutral expression, soft even studio lighting, plain grey background, sharp focus on the face. {look}"
 )
+SUBJECT_PORTRAIT = {
+    "animal": (
+        "Studio photograph of a single animal, front-facing head and chest portrait, looking toward the camera, "
+        "soft even studio lighting, plain grey background, sharp focus on eyes, fur pattern and markings. {look}"
+    ),
+    "object": (
+        "Studio product-style photograph of a single subject, centered front view, soft even studio lighting, "
+        "plain grey background, sharp focus on shape, surface texture and signature details. {look}"
+    ),
+}
+
+
+def is_human(char: dict) -> bool:
+    return char.get("subject_type", "human") == "human"
 
 
 def _log(msg: str) -> None:
@@ -47,12 +61,14 @@ def ensure_cast(sb: dict, out: Path, comfy, faces, force: bool = False, metrics=
             continue
         if comfy is None:
             raise RuntimeError(f"角色 {cid} 还没有定妆照，先运行：uv run studio cast <分镜表>")
+        human = is_human(c)
+        portrait_tpl = PORTRAIT if human else SUBJECT_PORTRAIT.get(c.get("subject_type", "object"), SUBJECT_PORTRAIT["object"])
         for attempt in range(1, 4):
             t0 = time.time()
-            comfy.generate(PORTRAIT.format(look=c["look"]), p)
+            comfy.generate(portrait_tpl.format(look=c["look"]), p)
             if metrics:
                 metrics.event("cast", character=cid, sec=round(time.time() - t0, 2))
-            if faces is None or faces.features(p):
+            if not human or faces is None or faces.features(p):
                 _log(f"  定妆照 {cid}（{c.get('name', '')}）完成，用时 {time.time() - t0:.0f}s → {p.relative_to(ROOT)}")
                 break
             _log(f"  定妆照 {cid} 没检测到人脸，重画（{attempt}/3）")
@@ -68,6 +84,16 @@ ANGLES = {
 }
 ANGLE_PROMPT = ("The same person from the reference image, {angle}, eyes looking toward the camera, neutral expression, "
                 "same hairstyle and clothing, plain grey studio background, soft even lighting, head and shoulders portrait.")
+SUBJECT_ANGLE_PROMPT = {
+    "animal": (
+        "The exact same animal from the reference image, {angle}, keeping exact species, fur markings and accessories, "
+        "plain grey studio background, soft even lighting, upper body portrait."
+    ),
+    "object": (
+        "The exact same subject from the reference image, {angle}, keeping exact shape, colors and material texture, "
+        "plain grey studio background, soft even lighting."
+    ),
+}
 
 
 def cast_angles(sb: dict, out: Path, front: dict[str, Path], editor, force: bool = False, metrics=None,
@@ -78,20 +104,23 @@ def cast_angles(sb: dict, out: Path, front: dict[str, Path], editor, force: bool
     if editor is None:
         return refs
     for cid, p in front.items():
-        front_feat = faces.reference(p) if faces else None
+        char = sb["characters"].get(cid, {})
+        human = is_human(char)
+        angle_tpl = ANGLE_PROMPT if human else SUBJECT_ANGLE_PROMPT.get(char.get("subject_type", "object"), SUBJECT_ANGLE_PROMPT["object"])
+        front_feat = faces.reference(p) if (faces and human) else None
         for key, desc in ANGLES.items():
             ap = out / "cast" / f"{cid}_{key}.png"
             if force or not ap.exists():
                 for attempt in range(1, 4):
                     t0 = time.time()
-                    editor.generate(ANGLE_PROMPT.format(angle=desc), ap, ref_image=p)
+                    editor.generate(angle_tpl.format(angle=desc), ap, ref_image=p)
                     if metrics:
                         metrics.event("cast_angle", character=f"{cid}-{key}", sec=round(time.time() - t0, 2))
-                    found = faces.features(ap) if faces else [None]
-                    sim = faces.best_match(front_feat, found) if faces else None
+                    found = faces.features(ap) if (faces and human) else [None]
+                    sim = faces.best_match(front_feat, found) if (faces and human) else None
                     note = f"，和正脸相似度 {sim:.2f}" if sim is not None else ""
                     _log(f"  定妆照 {cid} {key} 侧脸完成，用时 {time.time() - t0:.0f}s{note}")
-                    if faces is None or (sim is not None and sim >= threshold):
+                    if not human or faces is None or (sim is not None and sim >= threshold):
                         break
                     _log(f"    侧脸不像正脸，重画（{attempt}/3）")
                 else:
@@ -122,8 +151,14 @@ class Inspector:
                 _log("  ⚪ 看图模型不可用，本次只做人脸比对。请检查所选文字模型是否支持图片输入")
         # cid -> [(来源标签, 特征)]
         self.refs: dict[str, list] = {}
-        if faces:
-            for cid, items in refs.items():
+        self.non_human_refs: dict[str, Path] = {}
+        for cid, items in refs.items():
+            char = sb["characters"].get(cid, {})
+            if not is_human(char):
+                if items:
+                    self.non_human_refs[cid] = items[0][1]
+                continue
+            if faces:
                 for label, p in items:
                     f = faces.features(p)
                     if f:
@@ -146,11 +181,12 @@ class Inspector:
         res: dict = {"image": str(image.relative_to(ROOT)), "face": {}, "face_ref": {}, "pose": {}, "notes": []}
         ok = True
 
-        if self.faces and shot["characters"]:
+        human_chars = [cid for cid in shot["characters"] if is_human(self.sb["characters"].get(cid, {}))]
+        if self.faces and human_chars:
             found = self.faces.features(image)
             res["faces_found"] = len(found)
             matched = {}
-            for cid in shot["characters"]:
+            for cid in human_chars:
                 sim, label, face = self._best(cid, found)
                 res["face"][cid] = None if sim is None else round(sim, 3)
                 if sim is None:
@@ -167,15 +203,21 @@ class Inspector:
         if self.use_vision:
             from .vision import review
             try:
+                non_human_refs = [
+                    (self.sb["characters"][cid].get("name") or cid, self.non_human_refs[cid])
+                    for cid in shot["characters"]
+                    if cid in self.non_human_refs and self.non_human_refs[cid].is_file()
+                ]
                 v = review(image, sbmod.render_prompt(shot, self.sb["characters"]),
-                           self.llm_cfg, model=self.q.get("vision_model"))
+                           self.llm_cfg, model=self.q.get("vision_model"),
+                           ref_images=non_human_refs or None)
                 res["vision"] = v
                 if v["match_score"] < int(self.q.get("vision_min_score", 3)):
                     ok = False
                     res["notes"].append(f"画面不符合描述（{v['match_score']}/5）")
                 if v["defects"]:
                     res["notes"].append("瑕疵：" + "；".join(v["defects"]))
-                if v.get("extreme_expression") and shot["characters"]:
+                if v.get("extreme_expression") and human_chars:
                     # 校准发现：大笑闭眼、张嘴怒吼这类镜头，人眼和 SFace 的判断最容易不一致
                     res["review"] = True
                     res["notes"].append("👀 表情夸张，人脸分数不太可靠，建议人工复核")
@@ -223,7 +265,8 @@ def produce_images(sb: dict, out: Path, cfg: dict, comfy, force: bool = False, e
         return {}
 
     faces = None
-    if sb["characters"] and q.get("enabled", True) and q.get("face", True):
+    has_human = any(is_human(c) for c in sb["characters"].values())
+    if has_human and q.get("enabled", True) and q.get("face", True):
         from .face import FaceMatcher
         faces = FaceMatcher()
     # 定妆照：质检要用它比对，编辑模式要用它当参考图
@@ -323,7 +366,8 @@ def produce_images(sb: dict, out: Path, cfg: dict, comfy, force: bool = False, e
 def inspect_existing(sb: dict, out: Path, cfg: dict, comfy=None) -> dict:
     q = cfg.get("qa", {})
     faces = None
-    if sb["characters"] and q.get("face", True):
+    has_human = any(is_human(c) for c in sb["characters"].values())
+    if has_human and q.get("face", True):
         from .face import FaceMatcher
         faces = FaceMatcher()
     refs = ensure_cast(sb, out, comfy, faces) if sb["characters"] else {}
@@ -359,7 +403,9 @@ def inspect_existing(sb: dict, out: Path, cfg: dict, comfy=None) -> dict:
 def cross_consistency(sb: dict, out: Path, faces) -> dict[str, float]:
     """同一角色在所有镜头之间两两比对，取最低分：衡量"整集里最不像的两个镜头有多不像"。"""
     result = {}
-    for cid in sb["characters"]:
+    for cid, char in sb["characters"].items():
+        if not is_human(char):
+            continue
         feats = []
         for s in sb["shots"]:
             img = out / "images" / f"{sbmod.shot_name(s)}.png"

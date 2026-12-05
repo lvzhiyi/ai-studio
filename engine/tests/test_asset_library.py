@@ -1,5 +1,8 @@
+import shutil
+import subprocess
 import tempfile
 import unittest
+import wave
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
@@ -93,3 +96,97 @@ class AssetLibraryTest(unittest.TestCase):
             path = assets.folder('local', 'voices', voice['id'])
             self.assertEqual((path / 'sample.wav').read_bytes(), b'sample')
             self.assertFalse((path / 'sample-input.json').exists())
+
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'requires FFmpeg')
+    def test_clone_voice_upload_design_sample_and_character_binding(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            wav_src = root / 'source.wav'
+            subprocess.run([
+                'ffmpeg', '-v', 'error', '-y',
+                '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1.5',
+                '-ac', '2', '-ar', '44100', '-c:a', 'pcm_s16le', str(wav_src),
+            ], check=True)
+            wav_bytes = wav_src.read_bytes()
+
+            with (patch.object(app, 'ROOT', root), patch.object(assets, 'ROOT', root),
+                  patch.object(characters, 'ROOT', root), patch.object(projects, 'OUTPUT', root / 'output'),
+                  patch.object(app, 'manager') as manager):
+                manager.return_value.busy.return_value = False
+                manager.return_value.submit.return_value = type('Job', (), {'id': 'job-1', 'status': 'queued'})()
+                client = TestClient(app.create_app())
+
+                created = client.post('/api/assets/local/voices', json={
+                    'name': '冷面总裁', 'mode': 'clone', 'design_prompt': '低沉男声', 'ref_text': '参考样句',
+                })
+                self.assertEqual(created.status_code, 201, created.text)
+                voice_id = created.json()['id']
+
+                upload_path = f'/api/assets/local/voices/{voice_id}/reference'
+                uploaded = client.put(upload_path, content=wav_bytes, headers={'Content-Type': 'audio/wav'})
+                self.assertEqual(uploaded.status_code, 200, uploaded.text)
+                ref_url = uploaded.json()['ref_audio']
+                self.assertTrue(ref_url)
+                with wave.open(BytesIO(client.get(ref_url).content), 'rb') as w:
+                    self.assertEqual((w.getnchannels(), w.getframerate()), (1, 24000))
+
+                # 非法音频与跨 scope 不破坏已有 ref.wav
+                before = (assets.folder('local', 'voices', voice_id) / 'ref.wav').read_bytes()
+                self.assertEqual(client.put(upload_path, content=b'bad-audio', headers={'Content-Type': 'audio/wav'}).status_code, 400)
+                self.assertEqual((assets.folder('local', 'voices', voice_id) / 'ref.wav').read_bytes(), before)
+                self.assertEqual(client.put(upload_path.replace('/local/', '/' + 'a' * 64 + '/'),
+                                            content=wav_bytes, headers={'Content-Type': 'audio/wav'}).status_code, 404)
+
+                # VoiceDesign 准备与执行
+                design_res = client.post(f'/api/assets/local/voices/{voice_id}/design', json={
+                    'design_prompt': '沉稳叙事男声', 'ref_text': '新参考样句', 'lang_code': 'chinese',
+                })
+                self.assertEqual(design_res.status_code, 201)
+                with patch('studio.tts.Voice') as synth:
+                    synth.return_value.design.side_effect = lambda text, out, **kw: out.write_bytes(wav_bytes)
+                    assets.generate_design({'tts': {}}, 'local', voice_id)
+                updated_voice = assets.profile('local', 'voices', voice_id)
+                self.assertEqual(updated_voice['ref_text'], '新参考样句')
+                self.assertEqual(updated_voice['design_prompt'], '沉稳叙事男声')
+
+                # 克隆音色试听
+                assets.prepare_sample('local', voice_id, '试听新台词')
+                with patch('studio.tts.Voice') as synth:
+                    synth.return_value.say.side_effect = lambda text, out, **kw: out.write_bytes(b'clone-sample')
+                    assets.generate_sample({'tts': {}}, 'local', voice_id)
+                    args, kwargs = synth.return_value.say.call_args
+                    self.assertEqual(args[0], '试听新台词')
+                    self.assertEqual(kwargs['ref_text'], '新参考样句')
+                    self.assertTrue(Path(kwargs['ref_audio']).is_file())
+
+                # 分镜引用 voice_id 与移除后的清理
+                shot = {'image': 'Still', 'voice_id': voice_id, 'emotion': '旧语气'}
+                board = {'shots': [shot]}
+                assets.resolve_bindings('local', board)
+                self.assertEqual(shot['voice'], '冷面总裁')
+                self.assertEqual(shot['voice_ref_text'], '新参考样句')
+                self.assertTrue(shot['voice_ref'].startswith(f'output/_assets/local/voices/{voice_id}/ref-'))
+                self.assertNotIn('emotion', shot)
+                del shot['voice_id']
+                assets.resolve_bindings('local', board)
+                self.assertNotIn('voice_ref', shot)
+                self.assertNotIn('voice_ref_text', shot)
+
+                # 角色绑定克隆音色
+                role = client.post('/api/characters/local', json={
+                    'name': '男主', 'look': 'Dark suit', 'voice_id': voice_id,
+                }).json()
+                self.assertEqual(role['voice_mode'], 'clone')
+                self.assertEqual(role['voice_ref_text'], '新参考样句')
+                characters.prepare_sample('local', role['id'], '角色试听')
+                with patch('studio.tts.Voice') as synth:
+                    synth.return_value.say.side_effect = lambda text, out, **kw: out.write_bytes(b'role-sample')
+                    characters.generate_sample({'tts': {}}, characters.folder('local', role['id']))
+                    self.assertEqual(synth.return_value.say.call_args.kwargs['ref_text'], '新参考样句')
+                role_key = f"role_{role['id']}"
+                role_shot = {'image': 'Still', 'speaker': role_key}
+                role_board = {'characters': {role_key: {'library_id': role['id'], 'look': 'Dark suit'}}, 'shots': [role_shot]}
+                characters.resolve_bindings('local', role_board)
+                assets.resolve_bindings('local', role_board)
+                self.assertEqual(role_shot['voice'], '冷面总裁')
+                self.assertTrue(role_shot['voice_ref'].startswith(f'output/_assets/local/voices/{voice_id}/ref-'))

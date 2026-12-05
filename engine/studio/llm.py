@@ -19,7 +19,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from jsonschema.validators import validator_for
-from .remote_media import _NoRedirect
+from .remote_media import _NoRedirect, describe
 
 
 class LLMError(RuntimeError):
@@ -154,7 +154,7 @@ def chat(cfg: dict, messages: list[dict], schema: dict | None = None, *,
         return request_endpoint(cloud, cloud["vision_model" if vision else "model"], cloud=True)
 
     if os.environ.get("STUDIO_TEXT_GRANT"):
-        return request_endpoint(cfg, "已选远端文字模型", cloud=False)
+        return request_endpoint(cfg, describe("text") or "已选远端文字模型", cloud=False)
     if mode == "cloud":
         return request_cloud()
     try:

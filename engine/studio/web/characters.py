@@ -10,6 +10,8 @@ from ..artifacts import artifact_path
 from ..config import ROOT
 from .projects import NotFound, file_url
 
+SUBJECT_TYPES = ('human', 'animal', 'object')
+
 STANDARD_PORTRAIT_VIEWS = {
     'half': ('正面半身', 'portrait.png', 'Front-facing half-body portrait, framed from head to waist, both shoulders visible'),
     'slight-left': ('向左微转', 'portrait-slight-left.png', 'Match the front half-body portrait framing, shoulders square to the camera, face and gaze turned only 15–20 degrees toward the left edge of the image, both eyes visible, lips relaxed and closed'),
@@ -26,6 +28,36 @@ STANDARD_PORTRAIT_VIEWS = {
 PORTRAIT_VIEWS = {
     **STANDARD_PORTRAIT_VIEWS,
     'close': ('面部特写', 'portrait-close.png', 'Tight frontal facial close-up, face fills the frame from hairline to chin, eyes and facial details in sharp focus'),
+}
+
+SUBJECT_PORTRAIT_FRAMING = {
+    'human': {view: framing for view, (_, _, framing) in PORTRAIT_VIEWS.items()},
+    'animal': {
+        'half': 'Front-facing portrait of the animal, head and chest visible, looking directly at the camera, ears and facial markings sharp and clear',
+        'slight-left': 'Front portrait of the animal with head turned 15–20 degrees toward the left edge of the image, both eyes visible',
+        'three-quarter-left': 'Three-quarter view of the animal facing 35–45 degrees toward the left edge of the image, head and upper body visible',
+        'three-quarter-right': 'Three-quarter view of the animal facing 35–45 degrees toward the right edge of the image, head and upper body visible',
+        'side': 'True 90-degree left side profile of the animal, head and body facing toward the left edge of the image',
+        'profile-right': 'True 90-degree right side profile of the animal, head and body facing toward the right edge of the image',
+        'full': 'Front-facing full-body shot of the animal from head to paws, standing or sitting naturally, entire body and tail uncropped',
+        'full-side-left': 'Full-body 90-degree left side view of the animal from head to tail, all paws visible and uncropped',
+        'full-side-right': 'Full-body 90-degree right side view of the animal from head to tail, all paws visible and uncropped',
+        'full-back': 'Full-body back view of the animal facing away from the camera, back fur pattern and tail clearly visible, uncropped',
+        'close': 'Tight frontal close-up of the animal face, eyes, nose and distinctive markings in sharp focus',
+    },
+    'object': {
+        'half': 'Front-facing hero view of the subject centered in frame, primary surface and distinctive details crisp and clear',
+        'slight-left': 'Front view of the subject angled 15–20 degrees toward the left edge of the image, main silhouette clear',
+        'three-quarter-left': 'Three-quarter view of the subject angled 35–45 degrees toward the left edge of the image, showing depth and contours',
+        'three-quarter-right': 'Three-quarter view of the subject angled 35–45 degrees toward the right edge of the image, showing depth and contours',
+        'side': 'True 90-degree left side profile of the subject facing toward the left edge of the image',
+        'profile-right': 'True 90-degree right side profile of the subject facing toward the right edge of the image',
+        'full': 'Front-facing full view of the entire subject, complete silhouette uncropped with breathing room around all edges',
+        'full-side-left': 'Full 90-degree left side view of the entire subject, complete silhouette uncropped',
+        'full-side-right': 'Full 90-degree right side view of the entire subject, complete silhouette uncropped',
+        'full-back': 'Full back view of the entire subject showing rear details, complete silhouette uncropped',
+        'close': 'Macro close-up focusing on the key surface texture, emblem, or expressive detail of the subject',
+    },
 }
 
 
@@ -47,7 +79,31 @@ def profile(scope: str, ident: str) -> dict:
     except FileNotFoundError:
         raise NotFound("找不到该角色") from None
     portraits = {view: file_url(path / filename) for view, (_, filename, _) in PORTRAIT_VIEWS.items()}
-    return {**data, 'id': ident, 'portrait': portraits['half'], 'portraits': portraits, 'sample': file_url(path / 'sample.wav')}
+    subject_type = data.get('subject_type') if data.get('subject_type') in SUBJECT_TYPES else 'human'
+    item = {
+        **data,
+        'id': ident,
+        'voice_id': data.get('voice_id', ''),
+        'subject_type': subject_type,
+        'portrait': portraits['half'],
+        'portraits': portraits,
+        'sample': file_url(path / 'sample.wav'),
+    }
+    voice_id = item['voice_id']
+    if isinstance(voice_id, str) and re.fullmatch(r'[a-f0-9]{32}', voice_id):
+        from . import assets
+
+        try:
+            voice_asset = assets.profile(scope, 'voices', voice_id)
+            item['voice_name'] = voice_asset['name']
+            item['voice_mode'] = voice_asset['mode']
+            item['voice_ref'] = voice_asset.get('ref_audio')
+            item['voice_ref_text'] = voice_asset.get('ref_text', '')
+            if voice_asset['mode'] == 'builtin' and not item.get('voice'):
+                item['voice'] = voice_asset['voice']
+        except NotFound:
+            pass
+    return item
 
 
 def list_profiles(scope: str) -> list[dict]:
@@ -57,7 +113,7 @@ def list_profiles(scope: str) -> list[dict]:
 def save(scope: str, data: dict, ident: str | None = None) -> dict:
     if not isinstance(data, dict):
         raise ValueError('角色资料格式不正确')
-    fields = {"name": 80, "look": 2000, "background": 1000, "voice": 80, "emotion": 300}
+    fields = {"name": 80, "look": 2000, "background": 1000, "voice": 80, "emotion": 300, "voice_id": 32}
     clean = {}
     for key, limit in fields.items():
         value = data.get(key, "")
@@ -66,12 +122,29 @@ def save(scope: str, data: dict, ident: str | None = None) -> dict:
         clean[key] = value.strip()
     if not clean["name"] or not clean["look"]:
         raise ValueError("请填写角色名称和外貌描述")
+    if clean["voice_id"]:
+        if not re.fullmatch(r"[a-f0-9]{32}", clean["voice_id"]):
+            raise ValueError("无效的音色资产")
+        from . import assets
+
+        assets.profile(scope, "voices", clean["voice_id"])
+        if (assets.folder(scope, "voices", clean["voice_id"]) / ".removed").exists():
+            raise NotFound("该音色资产已从资产库移除")
+    raw_type = data.get('subject_type')
+    if raw_type is not None:
+        if not isinstance(raw_type, str) or raw_type not in SUBJECT_TYPES:
+            raise ValueError('无效的主体类型')
+        clean['subject_type'] = raw_type
     if ident is not None:
         previous = profile(scope, ident)
         if 'background' not in data:
             clean['background'] = previous.get('background', '')
+        if 'voice_id' not in data:
+            clean['voice_id'] = previous.get('voice_id', '')
+        clean.setdefault('subject_type', previous.get('subject_type', 'human'))
     else:
         ident = uuid4().hex
+        clean.setdefault('subject_type', 'human')
     path = folder(scope, ident)
     path.mkdir(parents=True, exist_ok=True)
     with artifact_path(path / "profile.json") as temp:
@@ -80,14 +153,29 @@ def save(scope: str, data: dict, ident: str | None = None) -> dict:
 
 
 def prepare_sample(scope: str, ident: str, text: str) -> None:
-    write_sample_request(folder(scope, ident), profile(scope, ident), text)
+    role = profile(scope, ident)
+    data = dict(role)
+    if role.get('voice_id'):
+        from . import assets
+
+        snap = assets.voice_snapshot(scope, role['voice_id'])
+        data['voice'] = snap['voice']
+        data['emotion'] = role.get('emotion') or snap['emotion']
+        if snap['mode'] == 'clone':
+            data['ref_audio'] = str(snap['ref_path'])
+            data['ref_text'] = snap['ref_text']
+    write_sample_request(folder(scope, ident), data, text)
 
 
 def write_sample_request(path: Path, data: dict, text: str) -> None:
     if not isinstance(text, str) or not text.strip() or len(text) > 500:
         raise ValueError("请输入 1–500 字的旁白")
+    payload = {"line": text.strip(), "voice": data["voice"], "emotion": data["emotion"]}
+    if data.get("ref_audio"):
+        payload["ref_audio"] = str(data["ref_audio"])
+        payload["ref_text"] = data.get("ref_text", "")
     with artifact_path(path / "sample-input.json") as temp:
-        temp.write_text(json.dumps({"line": text.strip(), "voice": data["voice"], "emotion": data["emotion"]}, ensure_ascii=False), encoding="utf-8")
+        temp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
 
 def job_project(scope: str, ident: str) -> str:
@@ -142,7 +230,7 @@ def resolve_bindings(scope: str, data: dict) -> None:
         if not isinstance(ident, str) or cid != f'role_{ident}':
             raise ValueError('角色库绑定不正确')
         role = profile(scope, ident)
-        item.update(name=role['name'], look=role['look'])
+        item.update(name=role['name'], look=role['look'], subject_type=role.get('subject_type', 'human'))
         item.pop('ref', None)
         if role['portrait']:
             source = folder(scope, ident) / 'portrait.png'
@@ -167,11 +255,29 @@ def resolve_bindings(scope: str, data: dict) -> None:
                 raise ValueError('旁白角色必须来自该项目已引用的角色库')
             role = cache[speaker]
             speakers.add(speaker)
-            for key in ('voice', 'emotion'):
-                if role[key]:
-                    shot[key] = role[key]
+            shot.pop('voice_ref', None)
+            shot.pop('voice_ref_text', None)
+            if role.get('voice_id'):
+                from . import assets
+
+                snap = assets.voice_snapshot(scope, role['voice_id'])
+                shot['voice'] = snap['voice']
+                if snap['mode'] == 'clone':
+                    shot['voice_ref'] = snap['ref_rel']
+                    shot['voice_ref_text'] = snap['ref_text']
+                    shot.pop('emotion', None)
                 else:
-                    shot.pop(key, None)
+                    emotion = role.get('emotion') or snap['emotion']
+                    if emotion:
+                        shot['emotion'] = emotion
+                    else:
+                        shot.pop('emotion', None)
+            else:
+                for key in ('voice', 'emotion'):
+                    if role[key]:
+                        shot[key] = role[key]
+                    else:
+                        shot.pop(key, None)
     for cid in cache:
         if cid not in on_screen and cid not in speakers:
             del characters[cid]
@@ -187,20 +293,36 @@ def generate(cfg: dict, scope: str, ident: str, action: str, view: str = 'half')
             if upload is not None and not upload.is_file():
                 raise ValueError('参考图不存在，请重新上传')
             role = profile(scope, ident)
+            subject_type = role.get('subject_type', 'human')
+            framings = SUBJECT_PORTRAIT_FRAMING.get(subject_type, SUBJECT_PORTRAIT_FRAMING['human'])
             primary = path / PORTRAIT_VIEWS['half'][1]
             views = [key for key in STANDARD_PORTRAIT_VIEWS if not role['portraits'][key]] if view == 'missing' else [view]
             for key in views:
-                _, filename, framing = PORTRAIT_VIEWS[key]
+                _, filename, default_framing = PORTRAIT_VIEWS[key]
+                framing = framings.get(key, default_framing)
                 reference = upload or (primary if key != 'half' and primary.is_file() else None)
                 mode = 'edit' if reference else 'text'
                 if mode not in clients:
                     clients[mode] = make_editor(cfg['comfy']) if reference else make_image(cfg['comfy'])
                     if clients[mode] is None:
                         raise ValueError('出图服务未启用参考图工作流')
-                prompt = (f'{framing}. Single subject, plain gray studio background, soft even lighting. '
-                          f'Character appearance and wardrobe: {role["look"]}.')
-                if reference:
-                    prompt = f'Show the same person in the reference image. Keep their face, hairstyle and wardrobe. {prompt}'
+                if subject_type == 'animal':
+                    prompt = (f'{framing}. Single subject, plain gray studio background, soft even lighting. '
+                              f'Animal appearance and distinctive features: {role["look"]}.')
+                    if reference:
+                        prompt = (f'Show the exact same animal from the reference image. '
+                                  f'Keep its species, fur or feather pattern, markings, eye color, and accessories. {prompt}')
+                elif subject_type == 'object':
+                    prompt = (f'{framing}. Single subject, plain gray studio background, soft even lighting. '
+                              f'Subject appearance and distinctive details: {role["look"]}.')
+                    if reference:
+                        prompt = (f'Show the exact same subject from the reference image. '
+                                  f'Keep its shape, colors, material texture, and distinctive details. {prompt}')
+                else:
+                    prompt = (f'{framing}. Single subject, plain gray studio background, soft even lighting. '
+                              f'Character appearance and wardrobe: {role["look"]}.')
+                    if reference:
+                        prompt = f'Show the same person in the reference image. Keep their face, hairstyle and wardrobe. {prompt}'
                 with artifact_path(path / filename) as temp:
                     clients[mode].generate(prompt, temp, ref_image=reference)
         finally:
@@ -221,7 +343,10 @@ def generate_sample(cfg: dict, path: Path) -> None:
     try:
         data = json.loads(request.read_text(encoding="utf-8"))
         with artifact_path(path / "sample.wav") as temp:
-            Voice(cfg["tts"]).say(data["line"], temp, voice=data["voice"], instruct=data["emotion"])
+            if data.get("ref_audio"):
+                Voice(cfg["tts"]).say(data["line"], temp, ref_audio=data["ref_audio"], ref_text=data.get("ref_text", ""))
+            else:
+                Voice(cfg["tts"]).say(data["line"], temp, voice=data["voice"], instruct=data["emotion"])
     except Exception:
         raise RuntimeError("旁白合成失败，请检查配音模型与音色配置") from None
     finally:

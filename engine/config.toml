@@ -35,8 +35,10 @@ image_node = "76"          # 加载图像节点（LoadImage，参考图）
 
 [tts]
 model = "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16"
+clone_model = "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"
+design_model = "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16"
 lang_code = "chinese"
-default_voice = "Vivian"   # 可选：Vivian / Serena / Uncle_Fu / Eric / Dylan
+default_voice = "Vivian"   # 内置：Vivian / Serena / Uncle_Fu / Dylan / Eric / Ryan / Aiden / Ono_Anna / Sohee
 
 [subtitle]
 max_chars = 16             # 每条字幕最多字数（竖屏建议 12~16）
@@ -96,3 +98,12 @@ timeout_sec = 1800
 face_check = true          # 抽帧和定妆照比人脸，低于 [qa] face_threshold 标 👀
 sample_every = 6           # 每几帧抽一帧
 max_yaw = 0.35             # 只统计正脸/半侧脸的帧，转头、背影的帧跳过
+
+# 音色统一：音画一体直出后，将视频人声统一转换为角色绑定音色（保持原口型时间轴不变）
+[vc]
+enabled = true
+engine = "auto"            # auto（优先复用远端 fal，否则检测本地 seed-vc）/ remote / seed_vc
+high_quality = true        # 远端输出 48kHz 高保真
+engine_dir = "~/ai-engines/seed-vc"
+diffusion_steps = 25
+timeout_sec = 300

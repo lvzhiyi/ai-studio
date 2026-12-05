@@ -1,6 +1,127 @@
-import type { CharacterProfile } from './api';
+import type { CharacterProfile, SubjectType } from './api';
 import { AGENT_BASE } from './agent-api';
 import { sessionResponse } from './session';
+
+export type TargetPlatform = 'douyin' | 'tiktok' | 'instagram';
+export type ChannelLanguage = 'zh' | 'en';
+export type ChannelStatus = 'incubating' | 'active' | 'paused';
+
+export const PLATFORM_LABELS: Record<TargetPlatform, string> = {
+  douyin: '抖音',
+  tiktok: 'TikTok',
+  instagram: 'Instagram',
+};
+
+export const CHANNEL_STATUS_LABELS: Record<ChannelStatus, string> = {
+  incubating: '孵化测试中',
+  active: '稳定更新中',
+  paused: '已暂停',
+};
+
+export type SafeZonePreset = 'universal' | 'douyin' | 'tiktok' | 'instagram';
+export type SubtitleStylePreset = 'pill' | 'clean' | 'bold_outline';
+export type BgmPreset = 'none' | 'warm_lofi' | 'light_acoustic' | 'upbeat_pop' | 'ambient_piano';
+export type SegmentMode = 'auto' | 'single' | 'standard';
+export type BeatTransition = 'cut' | 'continue' | 'pov_switch' | 'time_jump';
+
+export const SEGMENT_MODE_LABELS: Record<SegmentMode, string> = {
+  auto: '自动精简（1–3 段，推荐）',
+  single: '单段一镜（1 段，零衔接）',
+  standard: '标准分段（3–5 段）',
+};
+
+export const BEAT_TRANSITION_LABELS: Record<BeatTransition, string> = {
+  continue: '尾帧接力延续（同场景）',
+  pov_switch: '视角切换（主角 / POV / 特写）',
+  time_jump: '时间或场景跳切',
+  cut: '标准硬切',
+};
+
+export interface PackagingConfig {
+  hardSubtitles: boolean;
+  safeZone: SafeZonePreset;
+  subtitleStyle: SubtitleStylePreset;
+  bgmPreset: BgmPreset;
+  bgmVolume: number;
+  bgmDucking: boolean;
+  generateCover: boolean;
+  coverTitle?: string;
+  coverSubtitle?: string;
+}
+
+export const SAFE_ZONE_LABELS: Record<SafeZonePreset, string> = {
+  universal: '三端通用安全区（抖音 / TikTok / IG）',
+  douyin: '抖音安全区',
+  tiktok: 'TikTok 安全区',
+  instagram: 'Instagram Reels 安全区',
+};
+
+export const SUBTITLE_STYLE_LABELS: Record<SubtitleStylePreset, string> = {
+  pill: '圆角半透胶囊底',
+  clean: '极简白字描边',
+  bold_outline: '醒目暖黄粗描边',
+};
+
+export const BGM_PRESET_LABELS: Record<BgmPreset, string> = {
+  none: '关闭背景音乐',
+  warm_lofi: '暖调 Lo-Fi（日常治愈）',
+  light_acoustic: '轻快木吉他（生活/萌宠）',
+  upbeat_pop: '活力轻快节奏（打卡/吐槽）',
+  ambient_piano: '舒缓空灵钢琴（独白/睡前）',
+};
+
+export const DEFAULT_PACKAGING: PackagingConfig = {
+  hardSubtitles: true,
+  safeZone: 'universal',
+  subtitleStyle: 'pill',
+  bgmPreset: 'warm_lofi',
+  bgmVolume: 0.18,
+  bgmDucking: true,
+  generateCover: true,
+};
+
+export interface ChannelProfile {
+  niche: string;
+  trendSummary?: string;
+  hookFormula?: string;
+  platforms: TargetPlatform[];
+  language: ChannelLanguage;
+  cadenceDays: number;
+  status: ChannelStatus;
+  packaging?: PackagingConfig;
+}
+
+export interface PublishMeta {
+  caption: string;
+  hashtags: string[];
+  coverPrompt?: string;
+}
+
+export interface ChannelProposal {
+  channelTitle: string;
+  niche: string;
+  trendSummary: string;
+  hookFormula: string;
+  platforms: TargetPlatform[];
+  language: ChannelLanguage;
+  cadenceDays: number;
+  subjectType: SubjectType;
+  character: {
+    name: string;
+    look: string;
+    background: string;
+    voice: string;
+    emotion: string;
+    initialSettings: string[];
+  };
+  scene: { name: string; description: string };
+  firstEpisode: {
+    title: string;
+    story: string;
+    caption: string;
+    hashtags: string[];
+  };
+}
 
 export interface Diary {
   version: number;
@@ -8,8 +129,9 @@ export interface Diary {
 }
 
 export interface Beat {
-  type: 'selfie' | 'pov';
+  type: 'selfie' | 'pov' | 'third_person' | 'closeup';
   seconds: number;
+  transition?: BeatTransition;
   scene: string;
   detail: string;
   action: string;
@@ -18,11 +140,26 @@ export interface Beat {
   continuity: string;
 }
 
+export interface EpisodeVariant {
+  language: ChannelLanguage;
+  topic: string;
+  lines: string[];
+  voice?: string;
+  publishMeta?: PublishMeta;
+  packaging: PackagingConfig;
+  export?: RenderTask | null;
+  updatedAt: string;
+}
+
 export interface Episode {
   filmingStyle?: string;
+  segmentMode?: SegmentMode;
   id: string;
   topic: string;
   story?: string;
+  publishMeta?: PublishMeta;
+  packaging?: PackagingConfig;
+  variants?: Partial<Record<ChannelLanguage, EpisodeVariant>>;
   revision: number;
   beats: Beat[];
   event: string;
@@ -40,25 +177,45 @@ export interface ManualStory { id?: string; title: string; story: string }
 
 export interface RenderTask { status: string; id?: string; stage?: string }
 export interface Opening { prompt: string | null; version: string | null; status: string | null; noImage: boolean }
-export interface RenderStatus { shots: Array<RenderTask | null>; export: RenderTask | null; locked: boolean; diary: Diary }
+export interface RenderStatus {
+  shots: Array<RenderTask | null>;
+  export: RenderTask | null;
+  locked: boolean;
+  diary: Diary;
+  variants?: Partial<Record<ChannelLanguage, EpisodeVariant>>;
+}
 const renderPath = (id: string, episode: string) => `/${encodeURIComponent(id)}/episodes/${encodeURIComponent(episode)}`;
 
-interface Vlog {
+export interface Vlog {
   id: string;
   title: string;
   characterName: string;
   characterId: string;
+  channel?: ChannelProfile;
+}
+
+export interface BootstrapResult {
+  project: Vlog;
+  character: CharacterProfile;
+  scene: { id: string; name: string; description: string } | null;
+  episode: Episode | null;
+  jobs: { portrait: { id: string; status: string } | null; scene: { id: string; status: string } | null };
+  warnings: string[];
 }
 
 async function request<T>(path = '', method = 'GET', body?: object): Promise<T> {
-  const response = await fetch(`${AGENT_BASE}/api/vlogs${path}`, {
+  return apiRequest<T>(`/api/vlogs${path}`, method, body, '角色 Vlog 服务暂不可用');
+}
+
+async function apiRequest<T>(path: string, method = 'GET', body?: object, fallback = '频道孵化服务暂不可用'): Promise<T> {
+  const response = await fetch(`${AGENT_BASE}${path}`, {
     cache: 'no-store', method,
     ...(body && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
   });
   sessionResponse(response.status);
   if (!response.ok) {
     const data = await response.json().catch(() => null);
-    throw new Error(typeof data?.message === 'string' ? data.message : `角色 Vlog 服务暂不可用（HTTP ${response.status}）`);
+    throw new Error(typeof data?.message === 'string' ? data.message : `${fallback}（HTTP ${response.status}）`);
   }
   return response.json();
 }
@@ -83,6 +240,22 @@ export const vlogApi = {
   status: (id: string, episode: string) => request<RenderStatus>(`${renderPath(id, episode)}/render`),
   render: (id: string, episode: Episode, shot: number | null, redo = false) =>
     request<RenderTask>(`${renderPath(id, episode.id)}/render`, 'POST', { shot, redo, revision: episode.revision }),
+  renderAll: (id: string, episode: Episode) =>
+    request<{ jobs: RenderTask[] }>(`${renderPath(id, episode.id)}/render-all`, 'POST', { revision: episode.revision }),
+  updateChannel: (id: string, channel: ChannelProfile) =>
+    request<Vlog>(`/${encodeURIComponent(id)}/channel`, 'PUT', channel),
+  savePackaging: (id: string, episodeId: string, packaging: PackagingConfig) =>
+    request<Episode>(`${renderPath(id, episodeId)}/packaging`, 'PUT', packaging),
+  episodeCover: (id: string, episodeId: string, version?: string) =>
+    `${AGENT_BASE}/api/vlogs${renderPath(id, episodeId)}/cover${version ? `?v=${encodeURIComponent(version)}` : ''}`,
+  episodeCoverDownload: (id: string, episodeId: string, version?: string) =>
+    `${AGENT_BASE}/api/vlogs${renderPath(id, episodeId)}/cover/download${version ? `?v=${encodeURIComponent(version)}` : ''}`,
+  createVariant: (id: string, episodeId: string, body: { language: ChannelLanguage; topic?: string; lines?: string[]; packaging?: Partial<PackagingConfig> }) =>
+    request<{ variant: EpisodeVariant; job: RenderTask }>(`${renderPath(id, episodeId)}/variants`, 'POST', body),
+  variantVideo: (id: string, episodeId: string, lang: ChannelLanguage, part: 'preview' | 'download', version?: string) =>
+    `${AGENT_BASE}/api/vlogs${renderPath(id, episodeId)}/variants/${lang}/video/${part}${version ? `?v=${encodeURIComponent(version)}` : ''}`,
+  variantCover: (id: string, episodeId: string, lang: ChannelLanguage, download = false, version?: string) =>
+    `${AGENT_BASE}/api/vlogs${renderPath(id, episodeId)}/variants/${lang}/cover${download ? '/download' : ''}${version ? `?v=${encodeURIComponent(version)}` : ''}`,
   video: (id: string, episode: string, part: string, version?: string) =>
     `${AGENT_BASE}/api/vlogs${renderPath(id, episode)}/video/${part}${version ? `?v=${encodeURIComponent(version)}` : ''}`,
   list: () => request<Array<Vlog & { episodeCount: number; shotCount: number; episodeIds: string[] }>>(),
@@ -98,17 +271,32 @@ export const vlogApi = {
     request<StoryBatch>(`/${encodeURIComponent(id)}/stories`, 'POST', { inspiration, ...references }),
   deleteStory: (id: string, batchId: string, storyIndex: number) =>
     request<{ batch: StoryBatch | null }>(`/${encodeURIComponent(id)}/stories/${encodeURIComponent(batchId)}/${storyIndex}`, 'DELETE'),
-  generate: (id: string, storyBatchId: string, storyIndex: number) =>
-    request<Episode>(`/${encodeURIComponent(id)}/episodes`, 'POST', { storyBatchId, storyIndex }),
+  generate: (id: string, storyBatchId: string, storyIndex: number, segmentMode?: SegmentMode) =>
+    request<Episode>(`/${encodeURIComponent(id)}/episodes`, 'POST', { storyBatchId, storyIndex, ...(segmentMode && { segmentMode }) }),
   saveManualStory: (id: string, draft: ManualStory) =>
     request<ManualStory & { id: string }>(`/${encodeURIComponent(id)}/manual-story`, 'PUT', draft),
   deleteManualStory: (id: string, draftId: string) =>
     request<{ deleted: boolean }>(`/${encodeURIComponent(id)}/manual-story/${encodeURIComponent(draftId)}`, 'DELETE'),
-  generateManual: (id: string, manualStoryId: string) =>
-    request<Episode>(`/${encodeURIComponent(id)}/episodes`, 'POST', { manualStoryId }),
+  generateManual: (id: string, manualStoryId: string, segmentMode?: SegmentMode) =>
+    request<Episode>(`/${encodeURIComponent(id)}/episodes`, 'POST', { manualStoryId, ...(segmentMode && { segmentMode }) }),
   deleteEpisode: (id: string, episode: Episode) =>
     request<{ deleted: boolean }>(`${renderPath(id, episode.id)}?revision=${episode.revision}`, 'DELETE'),
   saveEpisode: (id: string, episode: Episode) => request<Episode>(`/${encodeURIComponent(id)}/episodes/${episode.id}`, 'PUT', {
     revision: episode.revision, beats: episode.beats, event: episode.event,
   }),
+};
+
+export const channelApi = {
+  analyzeTrends: (input: {
+    trendInput: string;
+    platforms: TargetPlatform[];
+    language: ChannelLanguage;
+    preferredSubject: SubjectType | 'any';
+  }) => apiRequest<{ source: 'model' | 'demo'; proposals: ChannelProposal[] }>('/api/channels/analyze-trends', 'POST', input),
+  bootstrap: (input: {
+    proposal: ChannelProposal;
+    generatePortrait: boolean;
+    generateSceneImage: boolean;
+    generateFirstEpisode: boolean;
+  }) => apiRequest<BootstrapResult>('/api/channels/bootstrap', 'POST', input),
 };

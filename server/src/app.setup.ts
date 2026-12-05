@@ -15,11 +15,16 @@ export function configureApp(app: NestExpressApplication): void {
   app.use(/^\/api\/(?:characters\/local\/[a-f0-9]{32}\/portrait-(?:reference|upload)|assets\/local\/scenes\/[a-f0-9]{32}\/image|local-model-jobs\/characters\/[a-f0-9]{32}\/portrait-reference)\/?$/, raw({
     type: ['image/png', 'image/jpeg', 'image/webp'], limit: '5mb', inflate: false,
   }));
+  app.use(/^\/api\/assets\/local\/voices\/[a-f0-9]{32}\/reference\/?$/, raw({
+    type: ['audio/wav', 'audio/x-wav', 'audio/mpeg', 'audio/mp3', 'audio/mp4', 'audio/x-m4a', 'audio/m4a', 'audio/flac', 'audio/ogg', 'audio/webm'],
+    limit: '10mb',
+    inflate: false,
+  }));
 
   if (!managedMode()) app.enableCors({
     origin: (origin, callback) => callback(null, !!origin && localBrowserOrigin(origin)),
     methods: ['GET', 'POST', 'PUT', 'DELETE'],
-    allowedHeaders: ['content-type', 'x-device-id'],
+    allowedHeaders: ['content-type', 'x-device-id', 'authorization', 'idempotency-key'],
   });
   if (managedMode()) app.use((req: Request, res: Response, next: NextFunction) => {
     if (!req.path.startsWith('/static/assets/')) res.setHeader('Cache-Control', 'no-store');

@@ -8,14 +8,19 @@ import { StudioEngineAdapter } from './studio-engine.adapter';
 import { RunWorker } from './run-worker';
 import { WorkspaceController } from './workspace.controller';
 import { VlogController } from '../vlog/vlog.controller';
+import { ChannelBootstrapController } from '../vlog/channel-bootstrap.controller';
 import { VlogStore } from '../vlog/vlog.store';
+import { IdempotencyStore } from '../vlog/idempotency.store';
+import { AutopilotService } from '../vlog/autopilot.service';
 
 @Module({
   imports: [LlmModule],
-  controllers: [RunController, WorkspaceController, VlogController],
+  controllers: [RunController, WorkspaceController, VlogController, ChannelBootstrapController],
   providers: [
     RunStore,
     VlogStore,
+    IdempotencyStore,
+    AutopilotService,
     DramaRunService,
     RunWorker,
     StudioEngineAdapter,

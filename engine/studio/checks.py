@@ -77,7 +77,10 @@ def run(cfg: dict) -> list[dict]:
 
     try:
         import mlx_audio  # noqa: F401
-        items.append(_item("配音（mlx-audio）", "ok", "已安装"))
+        tcfg = cfg.get("tts", {})
+        models = [tcfg.get("model"), tcfg.get("clone_model"), tcfg.get("design_model")]
+        summary = " / ".join(str(m).split("/")[-1] for m in models if m)
+        items.append(_item("配音（mlx-audio）", "ok", f"已安装（{summary}）" if summary else "已安装"))
     except ImportError:
         items.append(_item("配音（mlx-audio）", "fail", "没装好：在项目目录运行 uv sync"))
     return items

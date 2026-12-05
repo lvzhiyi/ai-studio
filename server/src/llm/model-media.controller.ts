@@ -5,9 +5,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { ModelSettings } from './model-settings';
 
 const PNG = Buffer.from('89504e470d0a1a0a', 'hex');
+const RIFF = Buffer.from('RIFF', 'ascii');
+const WAVE = Buffer.from('WAVE', 'ascii');
 const MAX_IMAGE = 5 * 1024 * 1024;
 const MAX_IMAGE_RESPONSE = 25 * 1024 * 1024;
 const MAX_VIDEO = 96 * 1024 * 1024;
+const MAX_AUDIO = 2_500_000;
+const MAX_AUDIO_RESPONSE = 25 * 1024 * 1024;
 
 @Controller('internal/model-media')
 @SkipThrottle()
@@ -37,6 +41,36 @@ export class ModelMediaController {
       if (res.destroyed) return;
       if (error instanceof BadGatewayException) throw error;
       throw new BadGatewayException('远端文字模型请求失败或超时');
+    } finally {
+      res.off('close', abort);
+    }
+  }
+
+  @Post('voice-convert')
+  async voiceConvert(@Headers('x-studio-grant') grant: string | undefined,
+    @Body() body: { sourceAudio?: unknown; targetAudio?: unknown; highQuality?: unknown },
+    @Req() req: Request, @Res() res: Response) {
+    if (!grant || req.get('origin')) throw new NotFoundException();
+    const endpoint = this.models.resolveGrant(grant, 'video');
+    if (endpoint.url !== 'https://queue.fal.run') {
+      throw new BadRequestException('当前视频模型服务商不支持远端音色转换');
+    }
+    const sourceAudio = decodeWav(body?.sourceAudio, MAX_AUDIO);
+    const targetAudio = decodeWav(body?.targetAudio, MAX_AUDIO);
+    if (!sourceAudio || !targetAudio) {
+      throw new BadRequestException('音频必须为不超过 2.5 MB 的 WAV');
+    }
+    const disconnected = new AbortController();
+    const abort = () => disconnected.abort();
+    res.once('close', abort);
+    const signal = AbortSignal.any([disconnected.signal, AbortSignal.timeout(240_000)]);
+    try {
+      const result = await this.voiceConvertFal(endpoint, sourceAudio, targetAudio, body?.highQuality !== false, signal);
+      res.set('Cache-Control', 'no-store').type('audio/wav').send(result);
+    } catch (error) {
+      if (req.destroyed && res.destroyed) return;
+      if (error instanceof BadRequestException || error instanceof BadGatewayException) throw error;
+      throw new BadGatewayException('远端音色转换请求失败或超时');
     } finally {
       res.off('close', abort);
     }
@@ -95,11 +129,15 @@ export class ModelMediaController {
     body: { duration?: unknown; seed?: unknown }, signal: AbortSignal) {
     const headers = { Authorization: `Key ${endpoint.apiKey}`, 'Content-Type': 'application/json' };
     const source = `data:image/png;base64,${image.toString('base64')}`;
-    const duration = typeof body.duration === 'number' ? Math.min(5, Math.max(2, body.duration)) : 5;
+    const rawDuration = typeof body.duration === 'number' && Number.isFinite(body.duration) ? body.duration : 5;
+    const h3Duration = Math.min(5, Math.max(2, rawDuration));
+    const h3TurboDuration = Math.min(15, Math.max(2, rawDuration) + 0.05);
     const seed = typeof body.seed === 'number' && Number.isSafeInteger(body.seed) ? body.seed : undefined;
     const input = endpoint.provider === 'h3'
-      ? { prompt, image_url: source, duration: duration + 0.05, resolution: '768P', prompt_expansion_mode: 'disabled', seed }
-      : { prompt, start_image_url: source, duration: '5', generate_audio: false };
+      ? { prompt, image_url: source, duration: h3Duration + 0.05, resolution: '768P', prompt_expansion_mode: 'disabled', seed }
+      : endpoint.provider === 'h3Turbo'
+        ? { prompt, image_url: source, duration: h3TurboDuration, resolution: '768P', prompt_expansion_mode: 'disabled', seed }
+        : { prompt, start_image_url: source, duration: rawDuration > 5 ? '10' : '5', generate_audio: true };
     const submitted = await upstream(`${endpoint.url}/${endpoint.model}`, { method: 'POST', headers, body: JSON.stringify(input), signal });
     const { request_id: id } = JSON.parse((await bounded(submitted, 65536)).toString());
     if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(id)) throw new BadGatewayException('服务商未返回任务 ID');
@@ -120,6 +158,53 @@ export class ModelMediaController {
     if (data.subarray(4, 8).toString('ascii') !== 'ftyp') throw new BadGatewayException('服务商未返回 MP4 视频');
     return data;
   }
+
+  private async voiceConvertFal(
+    endpoint: { url: string; apiKey: string },
+    sourceAudio: Buffer,
+    targetAudio: Buffer,
+    highQuality: boolean,
+    signal: AbortSignal,
+  ) {
+    const headers = { Authorization: `Key ${endpoint.apiKey}`, 'Content-Type': 'application/json' };
+    const input = {
+      source_audio_url: `data:audio/wav;base64,${sourceAudio.toString('base64')}`,
+      target_voice_audio_url: `data:audio/wav;base64,${targetAudio.toString('base64')}`,
+      high_quality_audio: highQuality,
+    };
+    const submitted = await upstream(`${endpoint.url}/resemble-ai/chatterboxhd/speech-to-speech`, {
+      method: 'POST', headers, body: JSON.stringify(input), signal,
+    });
+    const { request_id: id } = JSON.parse((await bounded(submitted, 65536)).toString());
+    if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(id)) throw new BadGatewayException('服务商未返回任务 ID');
+    const path = `${endpoint.url}/resemble-ai/chatterboxhd/requests/${id}`;
+    for (;;) {
+      const status = await upstream(`${path}/status`, { headers, signal });
+      const { status: phase } = JSON.parse((await bounded(status, 65536)).toString());
+      if (phase === 'COMPLETED') break;
+      if (phase !== 'IN_QUEUE' && phase !== 'IN_PROGRESS') throw new BadGatewayException('远端音色转换未完成');
+      await delay(1500, undefined, { signal });
+    }
+    const result = JSON.parse((await bounded(await upstream(path, { headers, signal }), 262144)).toString());
+    const url = new URL(result.audio?.url);
+    if (url.protocol !== 'https:' || !url.hostname.endsWith('.fal.media') || url.username || url.password || url.port) {
+      throw new BadGatewayException('服务商返回了无效的音频地址');
+    }
+    const data = await bounded(await upstream(url.href, { signal }), MAX_AUDIO_RESPONSE);
+    if (!isWavBuffer(data)) throw new BadGatewayException('服务商未返回 WAV 音频');
+    return data;
+  }
+}
+
+function isWavBuffer(data: Buffer) {
+  return data.length >= 12 && data.subarray(0, 4).equals(RIFF) && data.subarray(8, 12).equals(WAVE);
+}
+
+function decodeWav(value: unknown, maxBytes: number): Buffer | undefined {
+  if (typeof value !== 'string' || value.length > Math.ceil(maxBytes / 3) * 4) return undefined;
+  const data = Buffer.from(value, 'base64');
+  if (!data.length || data.length > maxBytes || !isWavBuffer(data)) return undefined;
+  return data;
 }
 
 function decodePng(value: unknown) {

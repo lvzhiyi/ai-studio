@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { Modal } from 'antd';
 import { vlogApi, type Episode, type Opening } from '../vlog-api';
 
 export function VlogOpening({ project, episode, disabled }: { project: string; episode: Episode; disabled: boolean }) {
@@ -7,6 +8,7 @@ export function VlogOpening({ project, episode, disabled }: { project: string; e
   const [state, setState] = useState<Opening>();
   const [draft, setDraft] = useState<string>();
   const [pending, setPending] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
   const [error, setError] = useState('');
   const picker = useRef<HTMLInputElement>(null);
   const running = state?.status === 'running' || state?.status === 'queued';
@@ -21,6 +23,7 @@ export function VlogOpening({ project, episode, disabled }: { project: string; e
     return () => { alive = false; clearInterval(timer); };
   }, [project, episode.id, !!state, running]);
   const prompt = draft ?? state?.prompt ?? fallback;
+  const imageUrl = state?.version ? `${vlogApi.openingUrl(project, episode.id)}/image?v=${state.version}` : undefined;
   async function apply(action: () => Promise<Opening>) {
     setPending(true); setError('');
     try { setState(await action()); } catch (e) { setError((e as Error).message); }
@@ -40,7 +43,15 @@ export function VlogOpening({ project, episode, disabled }: { project: string; e
       {state && !state.noImage && <button type="button" className="btn" onClick={() => void apply(() => vlogApi.clearOpening(project, episode.id))}>{state.version ? '清除首帧' : '不使用首帧'}</button>}
       <input hidden ref={picker} type="file" accept="image/png,image/jpeg,image/webp" onChange={e => { const file = e.currentTarget.files?.[0]; e.currentTarget.value = ''; if (file) void apply(() => vlogApi.uploadOpening(project, episode.id, file)); }} /></div>
     <small className="muted">{state?.noImage ? '本故事不使用首帧图片，各段按文字生成。重新上传或生成首帧可恢复用图。' : '首帧供第 1 段下次生成或重拍使用。建议上传竖图，最大 5 MB。'}已有视频会保留。</small>
-    {state?.version && <img width={180} style={{ maxWidth: '100%', maxHeight: 300, objectFit: 'contain' }} alt="本故事已选首帧" src={`${vlogApi.openingUrl(project, episode.id)}/image?v=${state.version}`} />}
+    {imageUrl && <>
+      <a href={imageUrl} aria-label="放大查看故事首帧" title="点击放大查看" style={{ width: 'fit-content', maxWidth: '100%', cursor: 'zoom-in' }}
+        onClick={event => { event.preventDefault(); setPreviewOpen(true); }}>
+        <img width={180} style={{ display: 'block', maxWidth: '100%', maxHeight: 300, objectFit: 'contain' }} alt="本故事已选首帧" src={imageUrl} />
+      </a>
+      <Modal title="故事首帧" open={previewOpen} centered footer={null} onCancel={() => setPreviewOpen(false)} width="min(92vw, 920px)">
+        <img src={imageUrl} alt="故事首帧大图" style={{ display: 'block', width: '100%', height: '75vh', objectFit: 'contain' }} />
+      </Modal>
+    </>}
     {(error || state?.status === 'failed' || state?.status === 'cancelled') && <span role="alert">{error || '首帧生成未完成，可以重试或上传图片。'}</span>}
     </div></div>
   </fieldset>;

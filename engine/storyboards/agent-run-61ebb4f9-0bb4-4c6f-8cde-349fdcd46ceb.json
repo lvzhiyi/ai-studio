@@ -1,0 +1,54 @@
+{
+  "title": "钥匙一直在手里",
+  "defaults": {
+    "voice": "Serena",
+    "language": "zh"
+  },
+  "characters": {
+    "host": {
+      "name": "林霞",
+      "look": "长相与气质　林霞一头长发，身形偏瘦，腰细，胸部丰满，身材纤细。她的眼睛偏长，笑起来左脸有个浅窝。上班前，她喜欢把头发梳顺，拢到一边，露出一只小银圈耳环。卸了妆，眉尾淡下来，脸颊还带一点圆。她挺喜欢自己素颜的样子，尤其刚洗完头那会儿，睡衣都换上了，经过镜子还会倒回来多看两眼。",
+      "subject_type": "human",
+      "ref": "output/_characters/local/d12d152911684d029e992533caab44ff/portrait.png"
+    }
+  },
+  "shots": [
+    {
+      "id": 1,
+      "asset_number": 1,
+      "duration": 10,
+      "transition": "cut",
+      "characters": [
+        "host"
+      ],
+      "image": "Vertical smartphone front-camera selfie of {host}, natural expression. 公寓玄关，柔和的窗光，竖屏固定机位。. 沿用首帧的发型和上衣，手里的钥匙不遮脸。. 保持正脸，摸一下口袋，听到钥匙轻响，举起钥匙看一眼，抬眼对镜头轻笑。",
+      "motion": "像本人用手机随手记录生活。保留现场光线和自然肤质；手持时允许轻微晃动，说话时可以停顿、移开视线。不额外添加字幕或配乐。 保持正脸，摸一下口袋，听到钥匙轻响，举起钥匙看一眼，抬眼对镜头轻笑。. Ambient sound: 室内底噪，钥匙轻碰一声。",
+      "line": "找半天，原来一直在我手里。",
+      "emotion": ""
+    },
+    {
+      "id": 2,
+      "asset_number": 4,
+      "duration": 10,
+      "transition": "continue",
+      "characters": [
+        "host"
+      ],
+      "image": "Vertical smartphone front-camera selfie of {host}, natural expression. 公寓玄关，柔和的窗光，竖屏固定机位。. 沿用首帧的发型和上衣，手里的钥匙不遮脸。. 林霞笑意未收，把手里的钥匙轻轻攥进掌心。她侧头望一眼门，再看向镜头说话；说完才用空着的那只手压下门把手。",
+      "motion": "Continue seamlessly from the previous shot ending frame, preserving lighting and environment. 像本人用手机随手记录生活。保留现场光线和自然肤质；手持时允许轻微晃动，说话时可以停顿、移开视线。不额外添加字幕或配乐。 林霞笑意未收，把手里的钥匙轻轻攥进掌心。她侧头望一眼门，再看向镜头说话；说完才用空着的那只手压下门把手。. Ambient sound: 延续玄关底噪，最后一声门把手轻响。. Continuity: 从上一段最后一帧接起，沿用林霞的站位、持钥匙的手和视线。固定机位，不切镜，不重复举钥匙。",
+      "line": "这回拿稳了，可以出门了。",
+      "emotion": ""
+    }
+  ],
+  "packaging": {
+    "hard_subtitles": true,
+    "safe_zone": "universal",
+    "subtitle_style": "pill",
+    "bgm_preset": "warm_lofi",
+    "bgm_volume": 0.18,
+    "bgm_ducking": true,
+    "generate_cover": true,
+    "cover_title": "钥匙一直在手里",
+    "cover_subtitle": ""
+  }
+}

@@ -20,6 +20,7 @@ export function Projects() {
         <h1>项目</h1>
         <div className="row">
           {!MANAGED && <button className="btn" onClick={() => setCreating(!creating)}>新建空白分镜表</button>}
+          <a className="btn" href={href("incubate")}>热点分析 · 一键起号</a>
           <a className="btn" href={href("agent")}>新建短剧</a>
           <a className="btn primary" href={href("vlog", "new")}>新建角色 Vlog</a>
         </div>

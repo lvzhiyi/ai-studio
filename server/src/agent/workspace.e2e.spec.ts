@@ -28,6 +28,7 @@ describe('托管工作台', () => {
   const purged: string[] = [];
   const aliceScope = createHash('sha256').update('alice').digest('hex');
   const roleId = 'a'.repeat(32);
+  const voiceId = 'c'.repeat(32);
   const scene = { id: 'b'.repeat(32), name: '茶室', description: '木桌和朝东的窗户' };
   let deleteStatus = 200;
   const request = (path: string, cookie?: string, method = 'GET', data?: unknown, extra?: Record<string, string>) => fetch(base + path, {
@@ -50,6 +51,20 @@ describe('托管工作台', () => {
       if (path === `/api/assets/${aliceScope}/scenes`) {
         res.setHeader('Content-Type', 'application/json');
         res.end(JSON.stringify([scene]));
+        return;
+      }
+      if (path === `/api/assets/${aliceScope}/voices/${voiceId}/reference` && req.method === 'PUT') {
+        const chunks: Buffer[] = [];
+        req.on('data', (chunk: Buffer) => chunks.push(chunk));
+        req.on('end', () => {
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ id: voiceId, name: '自定义声线', mode: 'clone', type: req.headers['content-type'], size: Buffer.concat(chunks).length }));
+        });
+        return;
+      }
+      if (path === `/api/assets/${aliceScope}/voices/${voiceId}/design` && req.method === 'POST') {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ id: job, status: 'queued' }));
         return;
       }
       if (path === `/api/characters/${aliceScope}/${roleId}/portrait-reference`) {
@@ -81,6 +96,7 @@ describe('托管工作台', () => {
       }
       if (path?.startsWith('/files/')) {
         if (path.startsWith(`/files/_characters/${aliceScope}/${roleId}/`)) { res.end('media'); return; }
+        if (path === `/files/_assets/${aliceScope}/voices/${voiceId}/ref.wav`) { res.end('ref-wav'); return; }
         expect(path).toBe(`/files/agent/${a.file.slice(0, -5)}/preview.mp4`);
         res.writeHead(206, { 'Content-Range': 'bytes 0-3/8', 'Accept-Ranges': 'bytes', 'Content-Length': 4 });
         res.end('test');
@@ -282,6 +298,215 @@ describe('托管工作台', () => {
     }
   });
 
+  it('Kling 2.6 Pro 支持按请求时长发送 5s 或 10s，并按当前视频模型上限校验片段渲染', async () => {
+    const { ModelSettings } = await import('../llm/model-settings');
+    const models = app.get(ModelSettings);
+    const klingId = models.add(aliceScope, { provider: 'kling', apiKey: 'test-kling-key' }).profiles.at(-1)!.id;
+    const h3Id = models.add(aliceScope, { provider: 'h3', apiKey: 'test-h3-key' }).profiles.at(-1)!.id;
+    models.select(aliceScope, 'video', klingId);
+    const grant = models.grant(aliceScope, 'video')!;
+    const mp4 = Buffer.from('0000001866747970', 'hex');
+    const submittedDurations: string[] = [];
+    const submittedAudioFlags: boolean[] = [];
+    const http = global.fetch;
+    const provider = jest.spyOn(global, 'fetch').mockImplementation((url, init) => {
+      if (url === 'https://queue.fal.run/fal-ai/kling-video/v2.6/pro/image-to-video') {
+        const payload = JSON.parse(String(init?.body)) as { duration: string; generate_audio: boolean };
+        submittedDurations.push(payload.duration);
+        submittedAudioFlags.push(payload.generate_audio);
+        return Promise.resolve(Response.json({ request_id: 'kling-req-1' }));
+      }
+      if (url === 'https://queue.fal.run/fal-ai/kling-video/requests/kling-req-1/status') {
+        return Promise.resolve(Response.json({ status: 'COMPLETED' }));
+      }
+      if (url === 'https://queue.fal.run/fal-ai/kling-video/requests/kling-req-1') {
+        return Promise.resolve(Response.json({ video: { url: 'https://v3b.fal.media/kling.mp4' } }));
+      }
+      if (url === 'https://v3b.fal.media/kling.mp4') {
+        return Promise.resolve(new Response(new Uint8Array(mp4)));
+      }
+      if (String(url).startsWith('https://')) throw new Error(`unexpected upstream ${url}`);
+      return http(url, init);
+    });
+    const engineAdapter = app.get((await import('./studio-engine.adapter')).StudioEngineAdapter);
+    const handoffSpy = jest.spyOn(engineAdapter, 'handoff').mockResolvedValue({ file: '', shotCount: 1, job: null });
+    const submitVlogSpy = jest.spyOn(engineAdapter, 'submitVlog').mockResolvedValue({ id: 'k-job-1', status: 'queued', stage: null, progress: null });
+    try {
+      const png = Buffer.from('89504e470d0a1a0a', 'hex').toString('base64');
+      expect((await request('/internal/model-media/video', undefined, 'POST', { prompt: '挥手', image: png, duration: 8 }, { 'x-studio-grant': grant })).status).toBe(201);
+      expect((await request('/internal/model-media/video', undefined, 'POST', { prompt: '眨眼', image: png, duration: 4 }, { 'x-studio-grant': grant })).status).toBe(201);
+      expect(submittedDurations).toEqual(['10', '5']);
+      expect(submittedAudioFlags).toEqual([true, true]);
+
+      const project = await (await request('/api/vlogs', alice, 'POST', { title: '单段长镜', characterId: roleId })).json() as VlogProject;
+      const episode = await (await request(`/api/vlogs/${project.id}/episodes`, alice, 'POST', { segmentMode: 'single' })).json() as Episode;
+      expect(episode.beats).toHaveLength(1);
+      expect(episode.beats[0].seconds).toBe(8);
+
+      // Kling 上限 10s，8s 片段应放行
+      expect((await request(`/api/vlogs/${project.id}/episodes/${episode.id}/render`, alice, 'POST', { shot: 1, revision: 0 })).status).toBe(201);
+      // 切到 H3（上限 5s）后，8s 片段应被拒绝
+      models.select(aliceScope, 'video', h3Id);
+      const blocked = await request(`/api/vlogs/${project.id}/episodes/${episode.id}/render`, alice, 'POST', { shot: 1, revision: 0 });
+      expect(blocked.status).toBe(400);
+      expect(((await blocked.json()) as { message: string }).message).toContain('5 秒');
+    } finally {
+      provider.mockRestore();
+      handoffSpy.mockRestore();
+      submitVlogSpy.mockRestore();
+      models.select(aliceScope, 'video', 'local');
+      models.remove(aliceScope, klingId);
+      models.remove(aliceScope, h3Id);
+    }
+  });
+
+  it('MiniMax H3 Max Turbo 支持 15 秒上限并钳制请求时长不超过 15 秒', async () => {
+    const { ModelSettings } = await import('../llm/model-settings');
+    const models = app.get(ModelSettings);
+    const id = models.add(aliceScope, { provider: 'h3Turbo', apiKey: 'test-fal-key' }).profiles.at(-1)!.id;
+    models.select(aliceScope, 'video', id);
+    expect(models.videoMaxDuration(aliceScope)).toBe(15);
+    const grant = models.grant(aliceScope, 'video')!;
+    const [grantClaim, grantSig] = grant.split('.');
+    expect(grantClaim.length).toBeLessThanOrEqual(512);
+    expect(grantSig).toHaveLength(43);
+    const decodedGrant = JSON.parse(Buffer.from(grantClaim, 'base64url').toString('utf8')) as Record<string, unknown>;
+    expect(decodedGrant).toMatchObject({
+      label: 'fal · MiniMax H3 Max Turbo',
+      model: 'minimax/h3-max-turbo/image-to-video',
+    });
+    expect(JSON.stringify(decodedGrant)).not.toContain('test-fal-key');
+    expect(models.resolveGrant(grant, 'video').model).toBe('minimax/h3-max-turbo/image-to-video');
+
+    const longTextId = models.add(aliceScope, {
+      provider: 'deepseek',
+      name: '超长自定义名称'.repeat(8),
+      model: 'very-long-model-identifier-'.repeat(5),
+      apiKey: 'test-long-key',
+    }).profiles.at(-1)!.id;
+    models.select(aliceScope, 'text', longTextId);
+    const longGrant = models.grant(aliceScope, 'text')!;
+    expect(longGrant.split('.')[0].length).toBeLessThanOrEqual(512);
+    expect(models.resolveGrant(longGrant, 'text').apiKey).toBe('test-long-key');
+    models.select(aliceScope, 'text', 'local');
+    models.remove(aliceScope, longTextId);
+    const mp4 = Buffer.from('0000001866747970', 'hex');
+    const submittedPayloads: Array<Record<string, unknown>> = [];
+    const http = global.fetch;
+    const provider = jest.spyOn(global, 'fetch').mockImplementation((url, init) => {
+      if (url === 'https://queue.fal.run/minimax/h3-max-turbo/image-to-video') {
+        expect(new Headers(init?.headers).get('authorization')).toBe('Key test-fal-key');
+        const payload = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        submittedPayloads.push(payload);
+        return Promise.resolve(Response.json({ request_id: `turbo-req-${submittedPayloads.length}` }));
+      }
+      if (url === 'https://queue.fal.run/minimax/h3-max-turbo/requests/turbo-req-1/status'
+        || url === 'https://queue.fal.run/minimax/h3-max-turbo/requests/turbo-req-2/status') {
+        return Promise.resolve(Response.json({ status: 'COMPLETED' }));
+      }
+      if (url === 'https://queue.fal.run/minimax/h3-max-turbo/requests/turbo-req-1'
+        || url === 'https://queue.fal.run/minimax/h3-max-turbo/requests/turbo-req-2') {
+        return Promise.resolve(Response.json({ video: { url: 'https://v3b.fal.media/h3-turbo.mp4' } }));
+      }
+      if (url === 'https://v3b.fal.media/h3-turbo.mp4') {
+        expect(new Headers(init?.headers).has('authorization')).toBe(false);
+        return Promise.resolve(new Response(new Uint8Array(mp4)));
+      }
+      if (String(url).startsWith('https://')) throw new Error(`unexpected upstream ${url}`);
+      return http(url, init);
+    });
+    try {
+      const png = Buffer.from('89504e470d0a1a0a', 'hex').toString('base64');
+      const first = await request('/internal/model-media/video', undefined, 'POST',
+        { prompt: '推镜头微笑', image: png, duration: 12, seed: 7 }, { 'x-studio-grant': grant });
+      expect(first.status).toBe(201);
+      expect(Buffer.from(await first.arrayBuffer())).toEqual(mp4);
+
+      const second = await request('/internal/model-media/video', undefined, 'POST',
+        { prompt: '缓慢环顾四周', image: png, duration: 15 }, { 'x-studio-grant': grant });
+      expect(second.status).toBe(201);
+      expect(Buffer.from(await second.arrayBuffer())).toEqual(mp4);
+
+      expect(submittedPayloads[0]).toMatchObject({
+        prompt: '推镜头微笑',
+        image_url: expect.stringMatching(/^data:image\/png;base64,/),
+        duration: 12.05,
+        resolution: '768P',
+        prompt_expansion_mode: 'disabled',
+        seed: 7,
+      });
+      expect(submittedPayloads[1]).toMatchObject({
+        prompt: '缓慢环顾四周',
+        image_url: expect.stringMatching(/^data:image\/png;base64,/),
+        duration: 15,
+        resolution: '768P',
+        prompt_expansion_mode: 'disabled',
+      });
+    } finally {
+      provider.mockRestore();
+      models.select(aliceScope, 'video', 'local');
+      models.remove(aliceScope, id);
+    }
+  });
+
+  it('支持复用 fal 视频授权执行远端音色转换，并校验 WAV 输入与域名', async () => {
+    const { ModelSettings } = await import('../llm/model-settings');
+    const models = app.get(ModelSettings);
+    const id = models.add(aliceScope, { provider: 'h3Turbo', apiKey: 'test-fal-vc-key' }).profiles.at(-1)!.id;
+    models.select(aliceScope, 'video', id);
+    const grant = models.grant(aliceScope, 'video')!;
+    const wavHeader = Buffer.concat([
+      Buffer.from('RIFF', 'ascii'),
+      Buffer.alloc(4),
+      Buffer.from('WAVE', 'ascii'),
+      Buffer.from('fmt ', 'ascii'),
+    ]);
+    const mockConverted = Buffer.concat([wavHeader, Buffer.from([1, 2, 3, 4])]);
+    const submittedBodies: Array<Record<string, unknown>> = [];
+    const http = global.fetch;
+    const provider = jest.spyOn(global, 'fetch').mockImplementation((url, init) => {
+      if (url === 'https://queue.fal.run/resemble-ai/chatterboxhd/speech-to-speech') {
+        expect(new Headers(init?.headers).get('authorization')).toBe('Key test-fal-vc-key');
+        submittedBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return Promise.resolve(Response.json({ request_id: 'vc-req-1' }));
+      }
+      if (url === 'https://queue.fal.run/resemble-ai/chatterboxhd/requests/vc-req-1/status') {
+        return Promise.resolve(Response.json({ status: 'COMPLETED' }));
+      }
+      if (url === 'https://queue.fal.run/resemble-ai/chatterboxhd/requests/vc-req-1') {
+        return Promise.resolve(Response.json({ audio: { url: 'https://v3b.fal.media/converted.wav' } }));
+      }
+      if (url === 'https://v3b.fal.media/converted.wav') {
+        expect(new Headers(init?.headers).has('authorization')).toBe(false);
+        return Promise.resolve(new Response(new Uint8Array(mockConverted)));
+      }
+      if (String(url).startsWith('https://')) throw new Error(`unexpected upstream ${url}`);
+      return http(url, init);
+    });
+    try {
+      const wavB64 = wavHeader.toString('base64');
+      expect((await request('/internal/model-media/voice-convert', undefined, 'POST',
+        { sourceAudio: wavB64, targetAudio: wavB64 })).status).toBe(404);
+      expect((await request('/internal/model-media/voice-convert', undefined, 'POST',
+        { sourceAudio: 'bm90LWEtd2F2', targetAudio: wavB64 }, { 'x-studio-grant': grant })).status).toBe(400);
+
+      const ok = await request('/internal/model-media/voice-convert', undefined, 'POST',
+        { sourceAudio: wavB64, targetAudio: wavB64, highQuality: true }, { 'x-studio-grant': grant });
+      expect(ok.status).toBe(201);
+      expect(Buffer.from(await ok.arrayBuffer())).toEqual(mockConverted);
+      expect(submittedBodies).toHaveLength(1);
+      expect(submittedBodies[0]).toMatchObject({
+        source_audio_url: expect.stringMatching(/^data:audio\/wav;base64,/),
+        target_voice_audio_url: expect.stringMatching(/^data:audio\/wav;base64,/),
+        high_quality_audio: true,
+      });
+    } finally {
+      provider.mockRestore();
+      models.select(aliceScope, 'video', 'local');
+      models.remove(aliceScope, id);
+    }
+  });
+
   it('文字模型仅在账号主动选择后切到远端，切回本地不发送服务商密钥', async () => {
     const { ModelSettings } = await import('../llm/model-settings');
     const models = app.get(ModelSettings);
@@ -338,12 +563,12 @@ describe('托管工作台', () => {
     const first = await (await request(`${path}/episodes`, alice, 'POST', { topic: '下雨' })).json() as Episode;
     expect(first.source).toBe('demo');
     expect(first.beats.filter((item: { type: string }) => item.type === 'selfie')).toHaveLength(2);
-    expect(first.beats).toHaveLength(7);
+    expect(first.beats).toHaveLength(3);
     expect(first.snapshot.diary).toEqual({ version: 1, entries: existingEntries });
     const editPath = `${path}/episodes/${first.id}`;
     const edit = { revision: 0, beats: first.beats.map((beat, i) => i === 0 ? { ...beat, seconds: 9 } : beat), event: '昨天出门忘了带伞' };
     expect((await request(editPath, alice, 'PUT', { ...edit, beats: first.beats.map((beat: object) => ({ ...beat, seconds: 61 })) })).status).toBe(400);
-    expect((await request(editPath, alice, 'PUT', { ...edit, beats: first.beats.slice(0, 5) })).status).toBe(400);
+    expect((await request(editPath, alice, 'PUT', { ...edit, beats: first.beats.slice(0, 2) })).status).toBe(400);
     expect((await request(editPath, alice, 'PUT', edit)).status).toBe(200);
     expect((await request(editPath, alice, 'PUT', edit)).status).toBe(409);
     expect((await (await request(path, alice)).json() as { diary: Diary }).diary.entries).toEqual(existingEntries);
@@ -451,7 +676,9 @@ describe('托管工作台', () => {
       expect(episode).toMatchObject({ topic: choices[0].title, story: choices[0].story, snapshot: { scene } });
       expect(episode.beats).toHaveLength(6);
       expect(episode.beats.every((item) => item.type === 'pov')).toBe(true);
-      expect(episode.beats).toEqual(Array.from({ length: 6 }, () => expect.objectContaining(beat)));
+      expect(episode.beats.map((item) => item.seconds)).toEqual([5, 4, 5, 5, 4, 5]);
+      const { seconds: _ignoredSeconds, ...beatFields } = beat;
+      expect(episode.beats).toEqual(Array.from({ length: 6 }, () => expect.objectContaining(beatFields)));
       expect((await request(`${path}/episodes/${episode.id}`, alice, 'PUT', { revision: 0, event: '', beats: episode.beats })).status).toBe(200);
       expect((await request(`${path}/episodes`, alice, 'POST', selection)).status).toBe(409);
       const episodePath = `${path}/episodes/${episode.id}`;
@@ -509,7 +736,7 @@ describe('托管工作台', () => {
 
   it('逐段生成、重做与合成只操作当前期，下载也检查归属', async () => {
     const engine = app.get((await import('./studio-engine.adapter')).StudioEngineAdapter);
-    const handoff = jest.spyOn(engine, 'handoff').mockResolvedValue({ file: '', shotCount: 7, job: null });
+    const handoff = jest.spyOn(engine, 'handoff').mockResolvedValue({ file: '', shotCount: 3, job: null });
     const submitted = jest.spyOn(engine, 'submitVlog').mockImplementation(async (_file, requestId) => ({
       id: requestId, status: 'succeeded', stage: null, progress: null,
     }));
@@ -523,19 +750,19 @@ describe('托管工作台', () => {
       expect((await request(`${path}/render`, bob, 'POST', { shot: 1, revision: 0 })).status).toBe(404);
       expect((await request(`${path}/render`, alice, 'POST', { shot: 1, revision: 9 })).status).toBe(409);
       expect((await render(0)).status).toBe(400);
-      expect((await render(8)).status).toBe(400);
+      expect((await render(4)).status).toBe(400);
       expect((await request(`${path}/video/nope`, alice)).status).toBe(404);
       expect((await render(null)).status).toBe(409);
-      for (let i = 1; i <= 7; i++) expect((await render(i)).status).toBe(201);
+      for (let i = 1; i <= 3; i++) expect((await render(i)).status).toBe(201);
       deleteStatus = 409;
       expect((await request(`${path}?revision=0`, alice, 'DELETE')).status).toBe(409);
       deleteStatus = 200;
       expect(handoff).toHaveBeenCalledTimes(1);
       const storyboard = handoff.mock.calls[0][0].storyboard as { shots: Array<{ image: string }> };
       expect(storyboard.shots.every((shot) => shot.image.includes(scene.description))).toBe(true);
-      expect(submitted).toHaveBeenCalledTimes(7);
+      expect(submitted).toHaveBeenCalledTimes(3);
       expect((await render(1)).status).toBe(201);
-      expect(submitted).toHaveBeenCalledTimes(7);
+      expect(submitted).toHaveBeenCalledTimes(3);
       expect((await render(null)).status).toBe(201);
       const state = await (await request(`${path}/render`, alice)).json();
       expect(state).toMatchObject({ locked: true, export: { status: 'succeeded' } });
@@ -658,6 +885,91 @@ describe('托管工作台', () => {
     expect(purged).toEqual([`/api/projects/${a.file}`]);
     expect((await request(`/runs/${a.id}`, alice)).status).toBe(404);
     expect((await request(`/runs/${b.id}`, bob)).status).toBe(200);
+    // 音色参考音频上传、捏音色与参考干声读取在登出前验证
+    const refUrl = `/api/assets/local/voices/${voiceId}/reference`;
+    const wav = new Uint8Array([82, 73, 70, 70, 0, 0, 0, 0]);
+    const uploaded = await fetch(base + refUrl, {
+      method: 'PUT',
+      headers: { cookie: alice, 'content-type': 'audio/wav' },
+      body: wav,
+    });
+    expect(uploaded.status).toBe(200);
+    expect(await uploaded.json()).toMatchObject({ id: voiceId, mode: 'clone', type: 'audio/wav', size: wav.length });
+
+    const badMime = await fetch(base + refUrl, {
+      method: 'PUT',
+      headers: { cookie: alice, 'content-type': 'text/plain' },
+      body: wav,
+    });
+    expect(badMime.status).toBe(400);
+
+    const designRes = await request(`/api/assets/local/voices/${voiceId}/design`, alice, 'POST', {
+      design_prompt: '温柔女声',
+      ref_text: '样句',
+      lang_code: 'chinese',
+    });
+    expect(designRes.status).toBe(201);
+    expect(await designRes.json()).toEqual({ id: job, status: 'queued' });
+
+    expect(await (await request(`/files/_assets/${aliceScope}/voices/${voiceId}/ref.wav`, alice)).text()).toBe('ref-wav');
+    expect((await request(`/files/_assets/${aliceScope}/voices/${voiceId}/ref.wav`, bob)).status).toBe(404);
+
+    const { renderStoryboard } = await import('../vlog/vlog-prompt');
+    const baseEpisode: Episode = {
+      id: 'ep-1',
+      revision: 1,
+      topic: '克隆音色 Vlog',
+      event: '日常',
+      source: 'demo',
+      filmingStyle: '自然手持',
+      snapshot: {
+        character: {
+          id: roleId,
+          name: '女主',
+          look: 'young woman',
+          voice: '',
+          emotion: '',
+          voice_id: voiceId,
+          voice_name: '温柔自定义声线',
+          voice_mode: 'clone',
+          voice_ref: `/files/_assets/${aliceScope}/voices/${voiceId}/ref.wav?v=123`,
+          voice_ref_text: '参考样句文本',
+          portrait: null,
+        },
+        diary: { version: 1, entries: [] },
+      },
+      beats: [{
+        type: 'selfie',
+        seconds: 4,
+        scene: 'By window',
+        detail: 'Morning light',
+        action: 'Smiles at camera',
+        line: '早上好',
+        sound: 'Quiet room',
+        continuity: '',
+      }],
+      createdAt: '2026-01-01T00:00:00Z',
+    };
+    const sb = renderStoryboard(baseEpisode, aliceScope, 'zh');
+    expect(sb.defaults).toEqual({
+      voice: '温柔自定义声线',
+      voice_ref: `output/_assets/${aliceScope}/voices/${voiceId}/ref.wav`,
+      voice_ref_text: '参考样句文本',
+      language: 'zh',
+    });
+
+    const crossEpisode: Episode = {
+      ...baseEpisode,
+      snapshot: {
+        ...baseEpisode.snapshot,
+        character: {
+          ...baseEpisode.snapshot.character,
+          voice_ref: `/files/_assets/${'f'.repeat(64)}/voices/${voiceId}/ref.wav`,
+        },
+      },
+    };
+    expect(renderStoryboard(crossEpisode, aliceScope, 'zh').defaults).toEqual({ voice: '', language: 'zh' });
+
     expect((await request('/session/logout', alice, 'POST')).status).toBe(201);
     expect((await request(path, alice)).status).toBe(401);
   });

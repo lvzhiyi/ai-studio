@@ -25,7 +25,7 @@ Web 的「短剧 Agent」把故事交给 server 拆分镜，用户审阅并保�
 
 在「项目 → 新建角色 Vlog」选择已有角色。新建一期时，文本模型结合角色资料、记忆和资产库场景，以主角第一人称生成三个故事。可以补充灵感，也可以输入 `@` 指定场景。从三个故事中选一个，再让模型生成节拍；镜头类型、顺序和配比由模型根据故事决定。你可以编辑每段的画面、动作、台词和环境音。当前视频模型支持每段 4–5 秒。保存节拍后可逐段生成或重做，再合成、预览并下载竖屏 MP4。露脸片段使用旁白，暂不做口型同步。合成成功后，后台自动记录该期的新事件，关页也能记录。「角色记忆」可展开查看和纠错。
 
-在左侧「模型管理」里，可分别为文字、图片和视频选择模型。默认使用本地 LM Studio、ComfyUI 和 LTX；添加远端模型时选服务商、填自己的 API Key、保存并切换。当前提供 OpenAI / DeepSeek / 通义千问（文字）、GPT Image（出图和参考图编辑）、fal 的 Kling 2.6 Pro / MiniMax H3 Max（图生视频）。远端费用由服务商结算，配音仍使用本地流程。
+在左侧「模型管理」里，可分别为文字、图片和视频选择模型。默认使用本地 LM Studio、ComfyUI 和 LTX；添加远端模型时选服务商、填自己的 API Key、保存并切换。当前提供 OpenAI / DeepSeek / 通义千问（文字）、GPT Image（出图和参考图编辑）、fal 的 Kling 2.6 Pro / MiniMax H3 Max / MiniMax H3 Max Turbo（图生视频）。远端费用由服务商结算，配音仍使用本地流程。
 
 `LOCAL_LLM_BASE_URL` 和 `LOCAL_LLM_MODEL` 可更改默认 LM Studio 端点和模型；Docker 内访问 Mac 时用 `http://host.docker.internal:1234/v1`。模型管理需要新版 Server 和引擎同时运行：引擎默认通过 `http://127.0.0.1:3000` 回调 Server，跨容器或自定义端口时在引擎进程设置 `STUDIO_MODEL_SERVER_URL`。反向代理只需对外暴露 Web/API，不暴露 `/internal/model-media/`。持久化 Server 的 `data/models`（含 `.key`），否则已保存的 API Key 无法解密。
 

@@ -32,13 +32,28 @@ SCHEMA = {
 }
 
 
-def review(image: Path, description: str, cfg: dict, model: str | None = None) -> dict:
+def review(image: Path, description: str, cfg: dict, model: str | None = None,
+           ref_images: list[tuple[str, Path]] | None = None) -> dict:
+    content: list = []
+    if ref_images:
+        content.append({
+            "type": "text",
+            "text": (
+                "Reference sheet(s) for recurring non-human subject(s). Verify that the candidate shot matches "
+                "the reference subject's species, fur/color markings, shape, and signature accessories; "
+                "report any clear mismatch in defects and lower match_score:"
+            ),
+        })
+        for label, ref_path in ref_images:
+            content.append({"type": "text", "text": f"Reference [{label}]:"})
+            content.append(llm.image_part(ref_path))
+        content.append({"type": "text", "text": f"Candidate shot to evaluate:\n{description}"})
+    else:
+        content.append({"type": "text", "text": f"Shot description:\n{description}"})
+    content.append(llm.image_part(image))
     messages = [
         {"role": "system", "content": SYSTEM},
-        {"role": "user", "content": [
-            {"type": "text", "text": f"Shot description:\n{description}"},
-            llm.image_part(image),
-        ]},
+        {"role": "user", "content": content},
     ]
     result = llm.chat(cfg, messages, SCHEMA, model=model, temperature=0.0, timeout=300)
     result["match_score"] = int(result.get("match_score", 0))

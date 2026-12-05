@@ -1,7 +1,7 @@
 import { Input, Modal } from "antd";
 import { useConfirmAction } from "../components/WorkspaceTheme";
 import { useEffect, useState, type ReactNode } from "react";
-import { api, VOICES, type CharacterProfile, type Shot, type Storyboard } from "../api";
+import { api, VOICE_OPTIONS, VOICES, type CharacterProfile, type Shot, type Storyboard } from "../api";
 import { href, useAsync, useToast } from "../hooks";
 import { ErrorBox, Field, Loading } from "../components/ui";
 
@@ -105,7 +105,8 @@ export function StoryboardEditor({ file, onSaved, reviewAction }: {
               <Field label="默认音色">
                 <select value={sb.defaults?.voice ?? ""} onChange={(e) => update({ ...sb, defaults: { ...sb.defaults, voice: e.target.value } })}>
                   <option value="">（配置里的默认）</option>
-                  {VOICES.map((v) => <option key={v}>{v}</option>)}
+                  {sb.defaults?.voice && !VOICES.includes(sb.defaults.voice) && <option value={sb.defaults.voice}>{sb.defaults.voice}</option>}
+                  {VOICE_OPTIONS.map((v) => <option key={v.id} value={v.id}>{v.label}</option>)}
                 </select>
               </Field>
             </div>
@@ -201,14 +202,15 @@ export function StoryboardEditor({ file, onSaved, reviewAction }: {
                   })}>
                     <option value="">不使用音色预设</option>
                     {s.voice_id && !voices.data?.some((voice) => voice.id === s.voice_id) && <option value={s.voice_id}>当前绑定的音色</option>}
-                    {voices.data?.map((voice) => <option key={voice.id} value={voice.id}>{voice.name}</option>)}
+                    {voices.data?.map((voice) => <option key={voice.id} value={voice.id}>{voice.name}{voice.mode === 'clone' ? '（克隆）' : ''}</option>)}
                   </select>
                 </Field>
                 <a href={href('assets', 'voices')}>管理音色</a>
                 <Field label="音色">
                   <select value={s.voice ?? ""} disabled={!!s.speaker || !!s.voice_id} onChange={(e) => setShot(i, { voice: e.target.value || undefined })}>
                     <option value="">（默认）</option>
-                    {VOICES.map((v) => <option key={v}>{v}</option>)}
+                    {s.voice && !VOICES.includes(s.voice) && <option value={s.voice}>{s.voice}</option>}
+                    {VOICE_OPTIONS.map((v) => <option key={v.id} value={v.id}>{v.label}</option>)}
                   </select>
                 </Field>
                 <Field label="语气"><input value={s.emotion ?? ""} disabled={!!s.speaker || !!s.voice_id} onChange={(e) => setShot(i, { emotion: e.target.value })} placeholder="紧张，压低声音" /></Field>

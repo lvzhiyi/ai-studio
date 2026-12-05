@@ -55,6 +55,16 @@ describe('StudioEngineAdapter', () => {
     await expect(engine.vlogMedia(file, 'preview.mp4', signal)).rejects.toThrow('读取视频失败');
     fetchMock.mockRejectedValueOnce(new Error('offline'));
     await expect(engine.vlogMedia(file, 'preview.mp4', signal)).rejects.toThrow('执行引擎暂不可用');
+
+    const withGrant = new StudioEngineAdapter(
+      new ConfigService({ ENGINE_BASE_URL: 'http://engine.test' }),
+      { grant: (_owner: string, kind: string) => (kind === 'video' ? 'video-grant-123' : undefined) } as never,
+    );
+    fetchMock.mockResolvedValueOnce(json({ id: 'job-3', status: 'queued' }, 201));
+    await withGrant.submitVlog(file, 'request-3', null, false, signal, 'local');
+    expect(fetchMock.mock.calls.at(-1)?.[1]?.headers).toEqual(expect.objectContaining({
+      'x-studio-video-grant': 'video-grant-123',
+    }));
   });
 
   it('探活、创建、保存，并按白名单提交步骤；响应正文不进日志', async () => {

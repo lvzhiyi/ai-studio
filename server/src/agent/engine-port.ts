@@ -25,7 +25,7 @@ export interface EngineShot {
 
 export interface EngineStoryboard {
   title: string;
-  defaults: { voice: string };
+  defaults: { voice: string; voice_ref?: string; voice_ref_text?: string };
   characters: Record<string, EngineCharacter>;
   shots: EngineShot[];
 }

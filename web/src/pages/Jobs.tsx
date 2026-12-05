@@ -1,4 +1,5 @@
-import { api, fmtTime } from "../api";
+import { api, fmtTime, type Job } from "../api";
+import { vlogApi } from "../vlog-api";
 import { href, useAsync, useJobs } from "../hooks";
 import { Empty, ErrorBox, JobBadge, Loading, jobElapsed } from "../components/ui";
 import { JobPanel } from "./Project";
@@ -31,6 +32,18 @@ export function Jobs() {
   );
 }
 
+function OpenJobProject({ job }: { job: Job }) {
+  const episode = job.project?.match(/^agent-run-([\da-f-]+)\.json$/i)?.[1];
+  const { data: projects, error, reload } = useAsync(() => episode ? vlogApi.list() : Promise.resolve([]), [episode]);
+  if (!job.project) return null;
+  if (episode && error) return <button className="btn" onClick={reload}>重试定位项目</button>;
+  if (episode && !projects) return <button className="btn" disabled>正在定位项目…</button>;
+  const owner = episode && projects?.find(project => project.episodeIds.includes(episode));
+  if (job.kind.startsWith('vlog-') && !owner) return <span className="muted small">未找到关联故事</span>;
+  const target = owner && episode ? href("vlog", owner.id, "story", episode) : href("p", job.project);
+  return <a className="btn" href={target}>打开项目</a>;
+}
+
 export function JobDetail({ id }: { id: string }) {
   const { data, error } = useAsync(() => api.job(id), [id]);
   if (error) return <ErrorBox error={error} />;
@@ -47,7 +60,7 @@ export function JobDetail({ id }: { id: string }) {
           <div className="muted small">提交于 {fmtTime(data.created)} · 任务 {data.id}</div>
         </div>
         <div className="row">
-          {data.project ? <a className="btn" href={href("p", data.project)}>打开项目</a> : null}
+          <OpenJobProject key={data.id} job={data} />
           {planned ? <a className="btn primary" href={href("p", planned, "edit")}>打开拆好的分镜表</a> : null}
         </div>
       </div>

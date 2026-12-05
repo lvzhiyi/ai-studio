@@ -12,8 +12,8 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import storyboard as sbmod
-from . import subtitle, video
+from . import packaging, remote_media, storyboard as sbmod
+from . import subtitle, vc, video
 from .artifacts import artifact_path
 from .comfy import make_image
 from .config import ROOT
@@ -37,7 +37,8 @@ def project_dir(sb: dict, sb_path: Path) -> Path:
 
 
 def run(sb_path: Path, cfg: dict, only: str | None = None, force: bool = False, command: str = "",
-        shots: set[str] | None = None, vlog_shot: int | None = None, vlog_export: bool = False) -> Path:
+        shots: set[str] | None = None, vlog_shot: int | None = None, vlog_export: bool = False,
+        vlog_variant: str | None = None) -> Path:
     from .metrics import Metrics
 
     sb = sbmod.load(sb_path)
@@ -49,7 +50,9 @@ def run(sb_path: Path, cfg: dict, only: str | None = None, force: bool = False, 
     m = Metrics(sb["title"], out, cfg, command=command)
     status, error = "ok", None
     try:
-        if vlog_shot is not None or vlog_export:
+        if vlog_variant is not None:
+            _vlog_variant(sb, out, cfg, m, vlog_variant)
+        elif vlog_shot is not None or vlog_export:
             _vlog(sb, out, cfg, m, vlog_shot, force)
         else:
             _run(sb, out, cfg, only, force, m, shots)
@@ -64,15 +67,13 @@ def run(sb_path: Path, cfg: dict, only: str | None = None, force: bool = False, 
 
 
 def _vlog(sb: dict, out: Path, cfg: dict, m, shot_id: int | None, redo: bool) -> None:
-    """Render one beat, or assemble only verified motion clips in storyboard order."""
-    from .tts import duration
-
+    """Render one beat with native audio, or assemble verified motion clips in storyboard order."""
     vcfg = {**cfg['video'], 'width': 720, 'height': 1280}
     icfg = cfg.get('i2v', {})
     fps = int(icfg.get('fps', 24))
     if shot_id is not None:
-        shot = next((row for row in sb['shots'] if row['id'] == shot_id), None)
-        if shot is None:
+        shot_idx, shot = next(((idx, row) for idx, row in enumerate(sb['shots']) if row['id'] == shot_id), (None, None))
+        if shot is None or shot_idx is None:
             raise ValueError('找不到该节拍')
         seconds = shot['duration']
         if not 1 <= seconds <= 60:
@@ -91,18 +92,26 @@ def _vlog(sb: dict, out: Path, cfg: dict, m, shot_id: int | None, redo: bool) ->
                 raise ValueError('当前远端视频接口要求首帧。请选择本地 LTX 或为故事设置首帧。')
         else:
             with m.stage('images'):
-                if shot_id == sb['shots'][0]['id'] and opening.is_file():
-                    target = out / 'images' / f'{sbmod.shot_name(shot)}.png'
+                name = sbmod.shot_name(shot)
+                target = out / 'images' / f'{name}.png'
+                if shot_idx == 0 and opening.is_file():
                     target.parent.mkdir(parents=True, exist_ok=True)
                     with artifact_path(target) as temp:
                         shutil.copyfile(opening, temp)
+                elif shot_idx > 0 and shot.get('transition') == 'continue':
+                    prev_name = sbmod.shot_name(sb['shots'][shot_idx - 1])
+                    prev_clip = out / 'clips' / f'{prev_name}.mp4'
+                    if prev_clip.is_file():
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        with artifact_path(target) as temp:
+                            video.extract_last_frame(prev_clip, temp)
+                        _log(f'镜头 {name}：已提取第 {prev_name} 段尾帧作为首帧')
+                    else:
+                        _log(f'镜头 {name}：未找到第 {prev_name} 段视频，回退为常规出图')
+                        _images(single, out, cfg, False, m, free_after=True)
                 else:
                     _images(single, out, cfg, False, m, free_after=True)
-        with m.stage('audio'):
-            _audio(single, out, cfg, False, m)
         timeline = _timeline(single['shots'], out, vcfg)
-        if timeline[0]['speech'] > seconds + 0.05:
-            _log('配音超过片段时长，合成时将轻微加速以保留完整台词')
         with m.stage('i2v'):
             if redo:
                 from random import randint
@@ -116,23 +125,167 @@ def _vlog(sb: dict, out: Path, cfg: dict, m, shot_id: int | None, redo: bool) ->
         raise ValueError('所有节拍都生成后才能合成')
     import tempfile
     _log('预览视频：合成 Vlog')
+    i2v_meta_path = out / 'clips' / 'i2v.json'
+    i2v_meta = json.loads(i2v_meta_path.read_text(encoding='utf-8')) if i2v_meta_path.is_file() else {}
+    vc_ready = vc.make_engine(cfg) is not None
+    i2v_dirty = False
     with tempfile.TemporaryDirectory(dir=out) as folder:
         temp = Path(folder)
         tracks = []
-        for row, clip in zip(timeline, clips):
-            audio = out / 'audio' / f"{row['name']}.wav"
-            audio = audio if row['line'] and audio.is_file() else None
-            if row['line'] and audio is None:
-                raise ValueError('有台词的节拍缺少配音')
-            speech = duration(audio) if audio else 0
-            tracks.append(video.make_clip_from_video(clip, audio, row['duration'], temp / clip.name, vcfg,
-                                                     strict=True, speech=speech))
-            row['speech'] = min(speech, row['duration'])
-        _subtitle(timeline, temp, cfg)
-        final = temp / 'preview.mp4'
+        multi = len(timeline) > 1
+        for idx, (shot, row, clip) in enumerate(zip(sb['shots'], timeline, clips)):
+            if (row.get('line') or '').strip() and vc_ready:
+                cur_vc = i2v_meta.get(row['name'], {}).get('voice_convert')
+                if not (isinstance(cur_vc, dict) and cur_vc.get('status') == 'ok'):
+                    try:
+                        vc_info = vc.unify_clip_voice(clip, shot, sb, cfg)
+                    except Exception as e:
+                        vc_info = {'status': 'failed', 'error': f'{type(e).__name__}: {str(e)[:120]}'}
+                        _log(f"  ⚠ 镜头 {row['name']} 音色补转失败（已保留原声）：{vc_info['error']}")
+                    else:
+                        if vc_info.get('status') == 'ok':
+                            _log(f"镜头 {row['name']}：已补完音色统一（{vc_info['voice']} · {vc_info['engine']}，{vc_info['sec']:.1f}s）")
+                    i2v_meta.setdefault(row['name'], {})['voice_convert'] = vc_info
+                    i2v_dirty = True
+            tracks.append(video.make_clip_from_video(
+                clip, None, row['duration'], temp / clip.name, vcfg,
+                strict=True,
+                fade_in=0.08 if (multi and idx > 0) else 0.0,
+                fade_out=0.08 if (multi and idx < len(timeline) - 1) else 0.0,
+            ))
+            row['speech'] = row['duration'] if (row.get('line') or '').strip() else 0.0
+        if i2v_dirty:
+            with artifact_path(i2v_meta_path) as target_meta:
+                target_meta.write_text(json.dumps(i2v_meta, ensure_ascii=False, indent=2), encoding='utf-8')
+        _subtitle(timeline, temp, cfg, language=sb.get('defaults', {}).get('language', 'zh'))
+        lang = sb.get('defaults', {}).get('language', 'zh')
         srt = temp / 'subtitles.srt'
-        video.concat(tracks, srt if srt.stat().st_size else None, final)
+        if srt.exists():
+            with artifact_path(out / 'subtitles.srt') as target_srt:
+                shutil.copyfile(srt, target_srt)
+        base = temp / 'base.mp4'
+        video.concat(tracks, None, base, language=lang)
+        cues = subtitle.build_cues(
+            [(t["start"], t["start"] + t["speech"], t["line"]) for t in timeline if t["line"] and t["speech"]],
+            language=lang,
+        )
+        pack = packaging.normalize_packaging(sb.get('packaging'), fallback_title=sb.get('title', ''))
+        final = temp / 'preview.mp4'
+        total_duration = round(sum(row['duration'] for row in timeline), 3)
+        packaging.apply_video_packaging(
+            base,
+            cues,
+            final,
+            pack,
+            width=vcfg['width'],
+            height=vcfg['height'],
+            duration=total_duration,
+            language=lang,
+            srt=srt if srt.stat().st_size else None,
+        )
         final.replace(out / 'preview.mp4')
+        if pack['generate_cover']:
+            packaging.generate_cover(out, sb, out / 'cover.png', pack, language=lang)
+        else:
+            (out / 'cover.png').unlink(missing_ok=True)
+
+
+def _vlog_variant(sb: dict, out: Path, cfg: dict, m, variant_lang: str) -> None:
+    """复用主版本视频片段，派生另一语种配音、硬字幕、BGM 与封面。"""
+    from .tts import Voice, duration
+
+    if variant_lang not in ('zh', 'en'):
+        raise ValueError('仅支持派生 zh 或 en 版本')
+    vdir = out / 'variants' / variant_lang
+    vfile = vdir / 'variant.json'
+    if not vfile.is_file():
+        raise ValueError('缺少派生版本配置文件')
+    variant = json.loads(vfile.read_text(encoding='utf-8'))
+    lines = variant.get('lines')
+    if not isinstance(lines, list) or len(lines) != len(sb['shots']):
+        raise ValueError('派生版本台词数量与分镜不一致')
+
+    vcfg = {**cfg['video'], 'width': 720, 'height': 1280}
+    timeline = _timeline(sb['shots'], out, vcfg)
+    clips = [out / 'clips' / f"{row['name']}.mp4" for row in timeline]
+    if not all(clip.is_file() for clip in clips):
+        raise ValueError('所有主片段都生成后才能派生多语版本')
+
+    audio_dir = vdir / 'audio'
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    voice = Voice(cfg['tts'])
+    lang_code = 'english' if variant_lang == 'en' else 'chinese'
+    default_voice = sb.get('defaults', {}).get('voice')
+    variant_voice = variant.get('voice')
+    voice_name = variant_voice or default_voice
+    use_default_ref = not variant_voice or variant_voice == default_voice
+
+    with m.stage('audio'):
+        for shot, row, raw_line in zip(sb['shots'], timeline, lines):
+            line = str(raw_line or '').strip()
+            row['line'] = line
+            wav = audio_dir / f"{row['name']}.wav"
+            if line:
+                ref_path, ref_text = (None, '')
+                if shot.get('voice_ref') or use_default_ref:
+                    ref_path, ref_text = _resolve_voice_ref(shot, sb)
+                with artifact_path(wav) as temp_wav:
+                    if ref_path is not None:
+                        voice.say(line, temp_wav, ref_audio=ref_path, ref_text=ref_text, lang_code=lang_code)
+                    else:
+                        voice.say(line, temp_wav, voice=voice_name or shot.get('voice'),
+                                  instruct=shot.get('emotion'), lang_code=lang_code)
+            else:
+                wav.unlink(missing_ok=True)
+
+    import tempfile
+    _log(f'预览视频：派生 {variant_lang} 版本')
+    with tempfile.TemporaryDirectory(dir=vdir) as folder:
+        temp = Path(folder)
+        tracks = []
+        multi = len(timeline) > 1
+        for idx, (row, clip) in enumerate(zip(timeline, clips)):
+            wav = audio_dir / f"{row['name']}.wav"
+            aud = wav if row['line'] and wav.is_file() else None
+            speech = duration(aud) if aud else 0.0
+            tracks.append(video.make_clip_from_video(
+                clip, aud, row['duration'], temp / clip.name, vcfg,
+                strict=True, speech=speech,
+                fade_in=0.08 if (multi and idx > 0) else 0.0,
+                fade_out=0.08 if (multi and idx < len(timeline) - 1) else 0.0,
+            ))
+            row['speech'] = min(speech, row['duration'])
+        _subtitle(timeline, temp, cfg, language=variant_lang)
+        srt = temp / 'subtitles.srt'
+        if srt.exists():
+            with artifact_path(vdir / 'subtitles.srt') as target_srt:
+                shutil.copyfile(srt, target_srt)
+        base = temp / 'base.mp4'
+        video.concat(tracks, None, base, language=variant_lang)
+        cues = subtitle.build_cues(
+            [(t['start'], t['start'] + t['speech'], t['line']) for t in timeline if t['line'] and t['speech']],
+            language=variant_lang,
+        )
+        topic = str(variant.get('topic') or sb.get('title', ''))
+        pack = packaging.normalize_packaging(variant.get('packaging') or sb.get('packaging'), fallback_title=topic)
+        final = temp / 'preview.mp4'
+        total_duration = round(sum(row['duration'] for row in timeline), 3)
+        packaging.apply_video_packaging(
+            base,
+            cues,
+            final,
+            pack,
+            width=vcfg['width'],
+            height=vcfg['height'],
+            duration=total_duration,
+            language=variant_lang,
+            srt=srt if srt.stat().st_size else None,
+        )
+        final.replace(vdir / 'preview.mp4')
+        if pack['generate_cover']:
+            packaging.generate_cover(out, {**sb, 'title': topic}, vdir / 'cover.png', pack, language=variant_lang)
+        else:
+            (vdir / 'cover.png').unlink(missing_ok=True)
 
 
 def _run(sb: dict, out: Path, cfg: dict, only: str | None, force: bool, m, shots: set[str] | None = None) -> None:
@@ -169,7 +322,7 @@ def _images(sb: dict, out: Path, cfg: dict, force: bool, m, free_after: bool) ->
 
     comfy = make_image(cfg["comfy"])
     source = "本地" if urlsplit(comfy.url).hostname in {"localhost", "127.0.0.1", "::1"} else "远程"
-    engine_label = comfy.profile if comfy.profile == 'GPT Image' else f'ComfyUI｜文生图工作流 {comfy.profile}'
+    engine_label = comfy.profile if isinstance(comfy, remote_media.RemoteImage) else f'ComfyUI｜文生图工作流 {comfy.profile}'
     _log(f"出图引擎：{source} {engine_label}")
     comfy.ping()
     editor = make_editor(cfg["comfy"])
@@ -180,18 +333,38 @@ def _images(sb: dict, out: Path, cfg: dict, force: bool, m, free_after: bool) ->
         comfy.free()
 
 
+def _resolve_voice_ref(shot: dict, sb: dict) -> tuple[Path | None, str]:
+    rel = (shot.get("voice_ref") or sb.get("defaults", {}).get("voice_ref") or "").strip()
+    if not rel:
+        return None, ""
+    output_root = (ROOT / "output").resolve()
+    ref_path = (ROOT / rel).resolve()
+    if not ref_path.is_relative_to(output_root) or not ref_path.is_file():
+        raise ValueError(f"找不到音色参考音频：{rel}")
+    ref_text = (shot.get("voice_ref_text") or sb.get("defaults", {}).get("voice_ref_text") or "").strip()
+    return ref_path, ref_text
+
+
 def _audio(sb: dict, out: Path, cfg: dict, force: bool, m) -> None:
     from .tts import Voice
 
     voice = Voice(cfg["tts"])
+    lang = sb.get("defaults", {}).get("language")
+    lang_code = "english" if lang == "en" else ("chinese" if lang == "zh" else None)
     todo = [s for s in sb["shots"] if s.get("line") and
             (force or not (out / "audio" / f"{sbmod.shot_name(s)}.wav").exists())]
     _log(f"配音：{len(todo)} 句待生成")
     for i, s in enumerate(todo, 1):
         t0 = time.time()
         path = out / "audio" / f"{sbmod.shot_name(s)}.wav"
+        ref_path, ref_text = _resolve_voice_ref(s, sb)
         with artifact_path(path) as temp:
-            voice.say(s["line"], temp, voice=s.get("voice"), instruct=s.get("emotion"))
+            if ref_path is not None:
+                voice.say(s["line"], temp, ref_audio=ref_path, ref_text=ref_text, lang_code=lang_code)
+            elif lang_code:
+                voice.say(s["line"], temp, voice=s.get("voice"), instruct=s.get("emotion"), lang_code=lang_code)
+            else:
+                voice.say(s["line"], temp, voice=s.get("voice"), instruct=s.get("emotion"))
         sec = time.time() - t0
         m.event("tts", shot=sbmod.shot_name(s), voice=s.get("voice") or "默认", chars=len(s["line"]),
                 sec=round(sec, 2), audio_sec=round(_duration(path), 2))
@@ -216,6 +389,137 @@ def _release_memory(cfg: dict) -> None:
         mx.clear_cache()
     except Exception:
         pass
+
+
+_AMBIENT_SPLIT = re.compile(r"(?:^|[.\s])Ambient sound:\s*", re.IGNORECASE)
+_CONTINUITY_SPLIT = re.compile(r"\.\s*Continuity:\s*.*$", re.DOTALL)
+_NEG_CLAUSE = re.compile(r"(?:字幕|配乐|baked-in\s+text|baked-in\s+subtitles)", re.IGNORECASE)
+
+
+def _clean_vlog_motion(raw_motion: str) -> tuple[str, str]:
+    """拆分 motion 中的动作与环境音，并剥离元指令、记忆延续和易触发假字幕的否定句。"""
+    text = _CONTINUITY_SPLIT.sub("", raw_motion or "").strip()
+    ambient = ""
+    match = _AMBIENT_SPLIT.search(text)
+    if match:
+        ambient = text[match.end():].strip().strip(" .。").strip()
+        text = text[:match.start()].strip()
+
+    text = text.replace("本期拍摄要求（以本段具体要求为准）：", "")
+    kept_clauses: list[str] = []
+    for part in re.split(r"(?<=[。！？!?\.])\s*|\n+", text):
+        clause = part.strip()
+        if not clause or _NEG_CLAUSE.search(clause):
+            continue
+        kept_clauses.append(clause)
+    motion_text = re.sub(r"\s+", " ", " ".join(kept_clauses)).strip()
+    motion_text = re.sub(r"([。！？!?])\s*\.+", r"\1", motion_text)
+    motion_text = re.sub(r"\.{2,}", ".", motion_text).strip()
+    return motion_text, ambient
+
+
+def _estimate_speech_sec(line: str, lang: str) -> float:
+    if lang == "en":
+        return len(re.findall(r"[A-Za-z0-9']+", line)) / 2.4
+    return len(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", line)) / 3.8
+
+
+def _build_vlog_av_prompt(
+    shot: dict,
+    sb: dict,
+    *,
+    no_image: bool = False,
+    duration: float | None = None,
+) -> str:
+    """为 Vlog 音画一体生成构造干净的动作、口型同步与留白提示词。"""
+    from . import i2v
+
+    lang = sb.get("defaults", {}).get("language", "zh")
+    line = (shot.get("line") or "").strip()
+    emotion = (shot.get("emotion") or "").strip()
+    characters = sb.get("characters", {})
+    char_ids = shot.get("characters") or []
+    on_camera_human = any(
+        characters.get(cid, {}).get("subject_type", "human") == "human"
+        for cid in char_ids
+    )
+
+    motion_src = str(shot.get("motion") or "")
+    for cid, char in characters.items():
+        if isinstance(char, dict) and char.get("name"):
+            motion_src = motion_src.replace(f"{{{cid}}}", str(char["name"]))
+    motion_text, ambient = _clean_vlog_motion(motion_src)
+
+    if no_image:
+        base_scene = i2v.build_prompt({**shot, "motion": motion_text}, characters).strip()
+        visual_line = base_scene
+    elif lang == "en":
+        visual_line = f"Continue naturally from the opening frame. {motion_text or 'Subtle natural movement with gentle handheld camera drift.'}"
+    else:
+        visual_line = f"基于首帧画面自然延续。{motion_text or '人物自然微动，轻微手持晃动。'}"
+
+    speech_sec = _estimate_speech_sec(line, lang) if line else 0.0
+    has_long_pause = bool(line and duration is not None and duration >= 6.0 and duration >= speech_sec + 2.5)
+
+    if lang == "en":
+        if line:
+            tone = f" in a {emotion} tone" if emotion else ""
+            if on_camera_human:
+                if has_long_pause:
+                    speech_line = (
+                        f"The person in the frame performs the action quietly first, then looks toward the camera "
+                        f"and speaks clearly with natural, synced lip movement{tone}, saying only this line in "
+                        f'conversational English: "{line}". Before and after speaking, they keep their mouth closed '
+                        f"with a natural expression and quiet pause."
+                    )
+                else:
+                    speech_line = (
+                        f"The person in the frame speaks clearly with natural, synced lip movement{tone}, "
+                        f'saying only this line in conversational English: "{line}". '
+                        f"After finishing the line, they pause naturally with mouth closed."
+                    )
+            elif has_long_pause:
+                speech_line = (
+                    f"The subject moves naturally with mouth closed. A first-person voiceover speaks at the right "
+                    f'moment{tone} in conversational English, saying only: "{line}", leaving quiet ambient pauses '
+                    f"before and after."
+                )
+            else:
+                speech_line = (
+                    f"The subject moves naturally with mouth closed. A first-person voiceover speaks{tone} in "
+                    f'conversational English, saying only: "{line}".'
+                )
+            sound_line = f"Ambient sound: {ambient}." if ambient else "Clean natural voice and subtle room ambience."
+        else:
+            speech_line = "Quiet shot with no spoken words; keep mouth closed throughout."
+            sound_line = f"Ambient sound: {ambient}." if ambient else "Natural ambient sound only."
+        return "\n".join([visual_line, speech_line, sound_line])
+
+    if line:
+        tone = f"语气{emotion}，" if emotion else ""
+        if on_camera_human:
+            if has_long_pause:
+                speech_line = (
+                    f"画面中的人物先安静完成动作，在合适时机看向镜头，自然张嘴清晰说话，口型与发音精准同步，"
+                    f'{tone}用自然口语中文只说这一句：“{line}”，开口前后均保持闭嘴与自然表情留白，不再继续说话。'
+                )
+            else:
+                speech_line = (
+                    f"画面中的人物自然张嘴清晰说话，口型与发音精准同步，{tone}用自然口语中文只说这一句：“{line}”，"
+                    f"说完后保持自然表情停顿，不再继续说话。"
+                )
+        elif has_long_pause:
+            speech_line = (
+                f"画面主体自然完成动作，保持闭嘴。第一人称旁白在合适时机{tone}用自然口语中文只说这一句：“{line}”，"
+                f"其余时间保持安静留白。"
+            )
+        else:
+            speech_line = f"画面主体自然完成动作，保持闭嘴。第一人称旁白{tone}用自然口语中文只说这一句：“{line}”。"
+        sound_line = f"现场环境音：{ambient}。" if ambient else "声音为干净自然的人声与现场室内底噪。"
+    else:
+        speech_line = "全程保持安静，人物闭嘴，无任何说话声。"
+        sound_line = f"现场环境音：{ambient}。" if ambient else "仅保留自然现场环境音。"
+    return "\n".join([visual_line, speech_line, sound_line])
 
 
 def _i2v(sb: dict, out: Path, cfg: dict, timeline: list[dict], force: bool, m, shots: set[str] | None,
@@ -254,7 +558,10 @@ def _i2v(sb: dict, out: Path, cfg: dict, timeline: list[dict], force: bool, m, s
             except ValueError:
                 _log(f'  镜头 {name} 的已有片段不可用，重新生成')
         todo.append(s)
-    _log(f"图生视频：{len(todo)} 个镜头待生成（{icfg.get('model')}，{icfg.get('width', 448)}×{icfg.get('height', 768)}）")
+    if remote_media.enabled("video"):
+        _log(f"图生视频：{len(todo)} 个镜头待生成（远端 · {remote_media.describe('video') or '已选远端视频模型'}）")
+    else:
+        _log(f"图生视频：{len(todo)} 个镜头待生成（本地 · {icfg.get('model')}，{icfg.get('width', 448)}×{icfg.get('height', 768)}）")
     if not todo:
         return
     no_motion = [sbmod.shot_name(s) for s in todo if not s.get("motion")]
@@ -263,7 +570,11 @@ def _i2v(sb: dict, out: Path, cfg: dict, timeline: list[dict], force: bool, m, s
     _release_memory(cfg)
 
     faces = None
-    if not no_image and icfg.get("face_check", True) and any(s["characters"] for s in todo):
+    has_human = any(
+        sb["characters"].get(cid, {}).get("subject_type", "human") == "human"
+        for s in todo for cid in s["characters"]
+    )
+    if not no_image and icfg.get("face_check", True) and has_human:
         from .face import FaceMatcher
         faces = FaceMatcher()
     thr = float(cfg.get("qa", {}).get("face_threshold", 0.40))
@@ -273,15 +584,32 @@ def _i2v(sb: dict, out: Path, cfg: dict, timeline: list[dict], force: bool, m, s
         img, clip = out / "images" / f"{name}.png", clips / f"{name}.mp4"
         frames = i2v.frames_for(dur.get(name, 2.0), fps, max_frames)
         seed = int(icfg.get("seed") or s.get("seed") or 42)  # --seed 覆盖 > 镜头自己的 seed > 42
+        if strict:
+            prompt = _build_vlog_av_prompt(s, sb, no_image=no_image, duration=dur.get(name))
+        else:
+            prompt = i2v.build_prompt(s, sb['characters'])
         with artifact_path(clip) as temp:
-            r = engine.generate(None if no_image else img, i2v.build_prompt(s, sb["characters"]), frames, temp, seed=seed)
+            r = engine.generate(None if no_image else img, prompt, frames, temp, seed=seed)
             if strict:
                 video.require_video_duration(temp, dur[name])
         ev = {"shot": name, "sec": r["sec"], "frames": frames, "video_sec": round(frames / fps, 2), "seed": seed,
               "peak_gb": r["peak_gb"], "motion": bool(s.get("motion"))}
+        vc_msg = ""
+        if strict:
+            try:
+                vc_info = vc.unify_clip_voice(clip, s, sb, cfg)
+            except Exception as e:
+                vc_info = {"status": "failed", "error": f"{type(e).__name__}: {str(e)[:120]}"}
+                _log(f"  ⚠ 镜头 {name} 音色统一失败（已保留原声）：{vc_info['error']}")
+            if vc_info is not None:
+                ev["voice_convert"] = vc_info
+                if vc_info.get("status") == "ok":
+                    vc_msg = f"，音色已统一（{vc_info['voice']} · {vc_info['engine']}，{vc_info['sec']:.1f}s）"
         msg = ""
         if faces:
-            refs = [p for cid in s["characters"] for p in reference_images(sb, out, cid)]
+            human_cids = [cid for cid in s["characters"]
+                          if sb["characters"].get(cid, {}).get("subject_type", "human") == "human"]
+            refs = [p for cid in human_cids for p in reference_images(sb, out, cid)]
             try:
                 fc = i2v.face_check(clip, img, refs, faces, icfg)
             except Exception as e:  # 质检出错不影响片段本身
@@ -297,8 +625,8 @@ def _i2v(sb: dict, out: Path, cfg: dict, timeline: list[dict], force: bool, m, s
                     msg = (f"，人脸 {fc['identity_min']:.2f}~{fc['identity_median']:.2f}"
                            f"（比了 {fc['frames']} 帧，跳过 {fc['skipped']} 帧侧脸/背影）" + (" 👀" if ev["review"] else ""))
         m.event("i2v", **ev)
-        _save_i2v_result(clips, name, ev, i2v.build_prompt(s, sb["characters"]))
-        _log(f"  [{i}/{len(todo)}] 镜头 {name}：{frames} 帧，用时 {r['sec']:.0f}s{msg}")
+        _save_i2v_result(clips, name, ev, prompt)
+        _log(f"  [{i}/{len(todo)}] 镜头 {name}：{frames} 帧，用时 {r['sec']:.0f}s{vc_msg}{msg}")
 
 
 def _save_i2v_result(clips: Path, name: str, ev: dict, prompt: str) -> None:
@@ -310,9 +638,12 @@ def _save_i2v_result(clips: Path, name: str, ev: dict, prompt: str) -> None:
     p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _subtitle(timeline: list[dict], out: Path, cfg: dict) -> None:
+def _subtitle(timeline: list[dict], out: Path, cfg: dict, language: str = "zh") -> None:
     lines = [(t["start"], t["start"] + t["speech"], t["line"]) for t in timeline if t["line"] and t["speech"]]
-    srt = subtitle.build_srt(lines, cfg["subtitle"].get("max_chars", 16))
+    max_chars = cfg["subtitle"].get("max_chars", 16)
+    if language == "en" and max_chars == 16:
+        max_chars = 36
+    srt = subtitle.build_srt(lines, max_chars, language=language)
     with artifact_path(out / "subtitles.srt") as temp:
         temp.write_text(srt, encoding="utf-8")
     _log("字幕：subtitles.srt 已生成")

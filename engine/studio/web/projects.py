@@ -213,7 +213,7 @@ def replace_vlog_shot(file: str, shot: dict) -> dict:
         raise ValueError('片段素材编号不匹配')
     archive = out / '_history' / f'retake-{uuid4().hex}'
     parts = [Path(folder) / f'{name}.{ext}' for folder, ext in [('images', 'png'), ('audio', 'wav'), ('clips', 'mp4')]]
-    parts.append(Path('preview.mp4'))
+    parts.extend([Path('preview.mp4'), Path('cover.png')])
     if out.resolve() != OUTPUT.resolve() / 'agent' / Path(file).stem or any((out / p).resolve() != out.resolve() / p for p in [*parts, Path('_history')]):
         raise ValueError('无法确认片段素材目录')
     moved = []
@@ -237,6 +237,43 @@ def _uses_library(data) -> bool:
         return True
     shots = data.get('shots') if isinstance(data, dict) else None
     return isinstance(shots, list) and any(isinstance(s, dict) and (s.get('scene_id') or s.get('voice_id')) for s in shots)
+
+
+def update_vlog_packaging(file: str, pack: dict) -> dict:
+    from .. import packaging as packmod
+
+    if not AGENT_FILE.fullmatch(file):
+        raise ValueError('无效的 Vlog 分镜')
+    data = read_storyboard(file)['data']
+    data['packaging'] = packmod.normalize_packaging(pack, fallback_title=str(data.get('title', '')))
+    return write_storyboard(file, data)
+
+
+def save_vlog_variant(file: str, variant: dict) -> dict:
+    from .. import packaging as packmod
+
+    if not AGENT_FILE.fullmatch(file) or not isinstance(variant, dict):
+        raise ValueError('无效的 Vlog 派生版本配置')
+    lang = variant.get('language')
+    if lang not in ('zh', 'en'):
+        raise ValueError('派生版本语言仅支持 zh 或 en')
+    data = read_storyboard(file)['data']
+    lines = variant.get('lines')
+    if not isinstance(lines, list) or len(lines) != len(data.get('shots') or []):
+        raise ValueError('派生版本台词数量与分镜不一致')
+    topic = str(variant.get('topic') or data.get('title', '')).strip()[:120]
+    clean = {
+        'language': lang,
+        'topic': topic,
+        'lines': [str(item or '').strip()[:300] for item in lines],
+        'voice': str(variant.get('voice') or '').strip()[:80],
+        'packaging': packmod.normalize_packaging(variant.get('packaging'), fallback_title=topic),
+    }
+    target = OUTPUT / 'agent' / Path(file).stem / 'variants' / lang / 'variant.json'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with artifact_path(target) as temp:
+        temp.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding='utf-8')
+    return clean
 
 
 def _archive_generated(out: Path) -> None:

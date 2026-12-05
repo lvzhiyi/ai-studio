@@ -1,4 +1,4 @@
-import { BadGatewayException, BadRequestException, Body, ConflictException, Controller, Get, NotFoundException, Param, Post, Put, Query, Req, Res, UseGuards } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, Body, ConflictException, Controller, Delete, Get, NotFoundException, Param, Post, Put, Query, Req, Res, UseGuards } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { ConfigService } from '@nestjs/config';
 import { Throttle } from '@nestjs/throttler';
@@ -16,6 +16,10 @@ const REPORT_ID = /^[a-zA-Z0-9_-]{1,80}$/;
 const PORTRAIT_VIEWS = ['full', 'side', 'close', 'slight-left', 'three-quarter-left', 'three-quarter-right',
   'profile-right', 'full-side-left', 'full-side-right', 'full-back'];
 const CHARACTER_MEDIA = new Set(['portrait.png', 'sample.wav', ...PORTRAIT_VIEWS.map((view) => `portrait-${view}.png`)]);
+const VOICE_AUDIO_TYPES = new Set([
+  'audio/wav', 'audio/x-wav', 'audio/mpeg', 'audio/mp3', 'audio/mp4',
+  'audio/x-m4a', 'audio/m4a', 'audio/flac', 'audio/ogg', 'audio/webm',
+]);
 
 function portraitQuery(view: unknown) {
   if (view === undefined) return '';
@@ -201,9 +205,36 @@ export class WorkspaceController {
     return this.json(this.assetPath(req, kind, id), 'PUT', body);
   }
 
+  @Delete('api/assets/local/:kind/:id')
+  removeAsset(@Req() req: StudioRequest, @Param('kind') kind: string, @Param('id') id: string) {
+    return this.json(this.assetPath(req, kind, id), 'DELETE');
+  }
+
   @Post('api/assets/local/voices/:id/sample')
   voiceSample(@Req() req: StudioRequest, @Param('id') id: string, @Body() body: unknown) {
     return this.json(`${this.assetPath(req, 'voices', id)}/sample`, 'POST', body);
+  }
+
+  @Post('api/assets/local/voices/:id/design')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  voiceDesign(@Req() req: StudioRequest, @Param('id') id: string, @Body() body: unknown) {
+    return this.json(`${this.assetPath(req, 'voices', id)}/design`, 'POST', body);
+  }
+
+  @Put('api/assets/local/voices/:id/reference')
+  @Throttle({ default: { limit: 8, ttl: 60_000 } })
+  async uploadVoiceReference(@Req() req: StudioRequest, @Param('id') id: string) {
+    const body: unknown = req.body;
+    const type = (req.get('content-type') ?? '').split(';', 1)[0].trim().toLowerCase();
+    if (!Buffer.isBuffer(body) || !body.length || body.length > 10 * 1024 * 1024 || !VOICE_AUDIO_TYPES.has(type)) {
+      throw new BadRequestException('请上传不超过 10 MB 的 WAV、MP3、M4A、FLAC 或 OGG 音频');
+    }
+    const response = await this.engine(`${this.assetPath(req, 'voices', id)}/reference`, {
+      method: 'PUT',
+      headers: { 'Content-Type': type },
+      body: new Uint8Array(body),
+    }, 'audio');
+    return response.json();
   }
 
   @Post('api/assets/local/scenes/:id/image/generate')
@@ -227,6 +258,12 @@ export class WorkspaceController {
   voiceMedia(@Req() req: StudioRequest, @Res() res: Response, @Param('scope') scope: string, @Param('id') id: string) {
     if (scope !== this.scope(req) || !/^[a-f0-9]{32}$/.test(id)) throw new NotFoundException();
     return this.stream(req, res, `/files/_assets/${scope}/voices/${id}/sample.wav`, 'audio/wav');
+  }
+
+  @Get('files/_assets/:scope/voices/:id/ref.wav')
+  voiceRefMedia(@Req() req: StudioRequest, @Res() res: Response, @Param('scope') scope: string, @Param('id') id: string) {
+    if (scope !== this.scope(req) || !/^[a-f0-9]{32}$/.test(id)) throw new NotFoundException();
+    return this.stream(req, res, `/files/_assets/${scope}/voices/${id}/ref.wav`, 'audio/wav');
   }
 
   @Get('files/_assets/:scope/scenes/:id/image.png')
@@ -319,7 +356,7 @@ export class WorkspaceController {
     return response.json() as Promise<T>;
   }
 
-  private async engine(path: string, init?: RequestInit, referenceUpload = false): Promise<globalThis.Response> {
+  private async engine(path: string, init?: RequestInit, uploadKind: false | true | 'audio' = false): Promise<globalThis.Response> {
     const base = this.config.get('ENGINE_BASE_URL', 'http://127.0.0.1:8780').replace(/\/+$/, '');
     let response: globalThis.Response;
     try {
@@ -328,11 +365,19 @@ export class WorkspaceController {
       throw new BadGatewayException('执行引擎暂不可用');
     }
     if (response.ok) return response;
-    if (referenceUpload && response.status === 400) {
+    if (uploadKind === true && response.status === 400) {
       await response.body?.cancel();
       throw new BadRequestException('无法读取参考图，请上传最长边不超过 4096 像素的静态 PNG、JPEG 或 WebP 图片');
     }
-    if (referenceUpload && response.status === 422) {
+    if (uploadKind === 'audio' && response.status === 400) {
+      const payload = await response.json().catch(() => null) as { error?: unknown } | null;
+      throw new BadRequestException(typeof payload?.error === 'string' && payload.error ? payload.error : '无法读取该音频，请上传 1–30 秒的 WAV、MP3、M4A、FLAC 或 OGG 音频');
+    }
+    if (uploadKind === 'audio' && response.status === 413) {
+      await response.body?.cancel();
+      throw new BadRequestException('参考音频不能超过 10 MB');
+    }
+    if (uploadKind === true && response.status === 422) {
       await response.body?.cancel();
       throw new BadRequestException('出图服务未启用参考图工作流');
     }

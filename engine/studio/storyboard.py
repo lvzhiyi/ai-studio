@@ -67,14 +67,21 @@ def load(path: Path) -> dict:
 def render_prompt(shot: dict, characters: dict, ref_char: str | None = None) -> str:
     """把 {角色id} 替换成外貌描述，得到最终送给出图模型的提示词。
 
-    ref_char：编辑模式下作为参考图的角色。它的占位符换成"参考图里的人"，
-    让模型照着参考图画脸，外貌描述只作补充。
+    ref_char：编辑模式下作为参考图的角色。它的占位符换成"参考图里的主体"，
+    让模型照着参考图画，外貌描述只作补充。
     """
+    ref_noun = {
+        "human": "person",
+        "animal": "animal",
+        "object": "subject",
+    }
+
     def sub(m):
         cid = m.group(1)
         look = characters[cid]["look"]
         if cid == ref_char:
-            return f"the same person from the reference image ({look})"
+            noun = ref_noun.get(characters[cid].get("subject_type", "human"), "person")
+            return f"the same {noun} from the reference image ({look})"
         return look
     image = _PLACEHOLDER.sub(sub, shot["image"])
     scene = shot.get('scene_description')

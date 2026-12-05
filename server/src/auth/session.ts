@@ -1,7 +1,7 @@
 import { Body, CanActivate, Controller, ExecutionContext, Get, Injectable, Post, Req, Res, UnauthorizedException } from '@nestjs/common';
 import { IsString, MaxLength } from 'class-validator';
 import { Throttle } from '@nestjs/throttler';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Request, Response } from 'express';
 import { verifyAccount } from './accounts';
 
@@ -62,12 +62,55 @@ export function localBrowserOrigin(origin: string): boolean {
   }
 }
 
+function tokenDigest(value: string) {
+  return createHash('sha256').update(value).digest();
+}
+
+export function matchApiToken(header: string | undefined): { matched: true; user: string } | { matched: false; provided: boolean } {
+  if (!header) return { matched: false, provided: false };
+  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+  if (!match) return { matched: false, provided: false };
+  const presented = match[1].trim();
+  if (!presented) return { matched: false, provided: true };
+
+  const candidates: Array<{ user: string; secret: string }> = [];
+  const multi = process.env.STUDIO_API_TOKENS ?? '';
+  for (const item of multi.split(',')) {
+    const trimmed = item.trim();
+    const sep = trimmed.indexOf(':');
+    if (sep > 0 && sep < trimmed.length - 1) {
+      const user = trimmed.slice(0, sep).trim();
+      const secret = trimmed.slice(sep + 1).trim();
+      if (user && secret) candidates.push({ user, secret });
+    }
+  }
+  const single = process.env.STUDIO_API_TOKEN?.trim();
+  if (single) {
+    candidates.push({ user: process.env.STUDIO_API_USER?.trim() || 'api', secret: single });
+  }
+
+  const presentedDigest = tokenDigest(presented);
+  let matchedUser: string | null = null;
+  for (const entry of candidates) {
+    if (timingSafeEqual(presentedDigest, tokenDigest(entry.secret))) {
+      matchedUser = entry.user;
+    }
+  }
+  return matchedUser ? { matched: true, user: matchedUser } : { matched: false, provided: true };
+}
+
 @Injectable()
 export class SessionGuard implements CanActivate {
   constructor(private readonly sessions: Sessions) {}
 
   canActivate(context: ExecutionContext): boolean {
     const req = context.switchToHttp().getRequest<StudioRequest>();
+    const tokenAuth = matchApiToken(req.get('authorization'));
+    if (tokenAuth.matched) {
+      if (managedMode()) req.studioUser = tokenAuth.user;
+      return true;
+    }
+    if (tokenAuth.provided) throw new UnauthorizedException();
     if (!managedMode()) {
       const origin = req.get('origin');
       if (origin && !localBrowserOrigin(origin) && !['GET', 'HEAD'].includes(req.method)) throw new UnauthorizedException();

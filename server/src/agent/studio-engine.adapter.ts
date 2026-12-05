@@ -1,7 +1,7 @@
 import { BadGatewayException, BadRequestException, ConflictException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { ModelSettings } from '../llm/model-settings';
 import { ConfigService } from '@nestjs/config';
-import type { Character, SceneReference } from '../vlog/vlog.store';
+import type { ChannelLanguage, Character, PackagingConfig, SceneReference, SubjectType } from '../vlog/vlog.store';
 import {
   ENGINE_STEPS,
   EngineAdapter,
@@ -64,6 +64,46 @@ export class StudioEngineAdapter implements EngineAdapter {
     }
   }
 
+  async createCharacter(scope: string, body: {
+    name: string; look: string; background?: string; voice?: string; emotion?: string; subject_type?: SubjectType;
+  }): Promise<Character> {
+    const result = await this.send('POST', `/api/characters/${scope}`, AbortSignal.timeout(10_000), body);
+    if (!result.ok) this.fail('创建角色', result);
+    return this.parseJson<Character>(result.text, '创建角色返回格式不正确');
+  }
+
+  async generatePortrait(scope: string, roleId: string, view: string, owner: string): Promise<{ id: string; status: string }> {
+    const result = await this.send('POST', `/api/characters/${scope}/${roleId}/portrait?view=${encodeURIComponent(view)}`,
+      AbortSignal.timeout(10_000), {}, this.mediaHeaders(owner, 'image'));
+    if (!result.ok) this.fail('提交定妆照任务', result);
+    return this.parseJson<{ id: string; status: string }>(result.text, '定妆照任务返回格式不正确');
+  }
+
+  async characterJobStatus(scope: string, roleId: string, jobId: string): Promise<{ id: string; status: string } | null> {
+    const result = await this.send('GET', `/api/characters/${scope}/${roleId}/jobs/${encodeURIComponent(jobId)}`, AbortSignal.timeout(10_000));
+    if (result.status === 404) return null;
+    if (!result.ok) this.fail('查询角色任务', result);
+    return this.parseJson<{ id: string; status: string }>(result.text, '角色任务状态返回格式不正确');
+  }
+
+  async createScene(scope: string, body: { name: string; description: string }): Promise<SceneReference> {
+    const result = await this.send('POST', `/api/assets/${scope}/scenes`, AbortSignal.timeout(10_000), body);
+    if (!result.ok) this.fail('创建场景', result);
+    return this.parseJson<SceneReference>(result.text, '创建场景返回格式不正确');
+  }
+
+  async generateSceneImage(scope: string, sceneId: string, owner: string): Promise<{ id: string; status: string }> {
+    const result = await this.send('POST', `/api/assets/${scope}/scenes/${sceneId}/image/generate`,
+      AbortSignal.timeout(10_000), undefined, this.mediaHeaders(owner, 'image'));
+    if (!result.ok) this.fail('提交场景图任务', result);
+    return this.parseJson<{ id: string; status: string }>(result.text, '场景图任务返回格式不正确');
+  }
+
+  private parseJson<T>(raw: string, message: string): T {
+    try { return JSON.parse(raw) as T; }
+    catch { throw new BadGatewayException(message); }
+  }
+
   async handoff(input: EngineHandoff, signal: AbortSignal, owner = 'local'): Promise<EngineHandoffResult> {
     const file = storyboardFileName(input.file);
     if (!file || (input.step !== undefined && !ENGINE_STEPS.includes(input.step))) {
@@ -106,10 +146,34 @@ export class StudioEngineAdapter implements EngineAdapter {
     if (!result.ok) throw new BadGatewayException('未能更新片段顺序，请重试');
   }
 
+  async updateVlogPackaging(file: string, packaging: PackagingConfig, signal = AbortSignal.timeout(10_000)) {
+    const result = await this.send('PUT', `/api/storyboards/${encodeURIComponent(file)}`, signal, { vlog_packaging: packaging });
+    if (result.status === 409) throw new ConflictException('本期仍有任务，请稍后再更新成片包装');
+    if (!result.ok) this.fail('同步成片包装', result);
+  }
+
+  async saveVlogVariant(
+    file: string,
+    variant: { language: ChannelLanguage; topic: string; lines: string[]; voice?: string; packaging: PackagingConfig },
+    signal = AbortSignal.timeout(10_000),
+  ) {
+    const result = await this.send('PUT', `/api/storyboards/${encodeURIComponent(file)}`, signal, { vlog_variant: variant });
+    if (result.status === 409) throw new ConflictException('本期仍有任务，请稍后再生成多语版本');
+    if (!result.ok) this.fail('保存多语版本', result);
+  }
+
+  async submitVlogVariant(file: string, requestId: string, language: ChannelLanguage, signal: AbortSignal) {
+    const result = await this.send('POST', '/api/jobs', signal, {
+      kind: 'vlog-variant', file, request_id: requestId, options: { language },
+    });
+    if (!result.ok) this.fail('提交多语派生任务', result);
+    return this.previewJob(result);
+  }
+
   async submitVlog(file: string, requestId: string, shot: number | null, redo: boolean, signal: AbortSignal, owner = 'local') {
     const result = await this.send('POST', '/api/jobs', signal, {
       kind: shot === null ? 'vlog-export' : 'vlog-shot', file, request_id: requestId, options: { shot, redo },
-    }, shot === null ? {} : this.mediaHeaders(owner, 'image', 'video', 'text'));
+    }, shot === null ? this.mediaHeaders(owner, 'video') : this.mediaHeaders(owner, 'image', 'video', 'text'));
     if (!result.ok) this.fail('提交 Vlog', result);
     return this.previewJob(result);
   }

@@ -195,7 +195,8 @@ def cmd_run(cfg: dict, args) -> int:
     if args.i2v:
         cfg.setdefault("i2v", {})["enabled"] = True
     run(Path(args.storyboard), cfg, only=args.only, force=args.force,
-        command="studio " + " ".join(sys.argv[1:]), vlog_shot=args.vlog_shot, vlog_export=args.vlog_export)
+        command="studio " + " ".join(sys.argv[1:]), vlog_shot=args.vlog_shot, vlog_export=args.vlog_export,
+        vlog_variant=args.vlog_variant)
     return 0
 
 
@@ -230,6 +231,13 @@ def cmd_voice_sample(cfg: dict, args) -> int:
     from .web.assets import generate_sample
 
     generate_sample(cfg, args.scope, args.id)
+    return 0
+
+
+def cmd_voice_design(cfg: dict, args) -> int:
+    from .web.assets import generate_design
+
+    generate_design(cfg, args.scope, args.id)
     return 0
 
 
@@ -276,6 +284,7 @@ def main(argv: list[str] | None = None) -> int:
     vlog = s.add_mutually_exclusive_group()
     vlog.add_argument('--vlog-shot', type=int, help='只生成一个 Vlog 节拍')
     vlog.add_argument('--vlog-export', action='store_true', help='把已完成的 Vlog 片段合成竖屏视频')
+    vlog.add_argument('--vlog-variant', choices=['zh', 'en'], help='复用已有片段派生指定语种 Vlog 版本')
 
     s = sub.add_parser("i2v", help="图生视频：镜头图 → 动态镜头，并重拼预览视频")
     s.add_argument("storyboard")
@@ -297,6 +306,10 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument('--view', choices=[*PORTRAIT_VIEWS, 'missing'], default='half')
 
     s = sub.add_parser('voice-sample', help='生成资产库音色试听')
+    s.add_argument('scope')
+    s.add_argument('id')
+
+    s = sub.add_parser('voice-design', help='根据音色描述生成资产库参考干声')
     s.add_argument('scope')
     s.add_argument('id')
 
@@ -335,18 +348,23 @@ def main(argv: list[str] | None = None) -> int:
         cfg.setdefault("qa", {})["enabled"] = False
     if getattr(args, "no_edit", False):
         cfg["comfy"]["disable_edit"] = True
-    if args.cmd in {"plan", "import", "run", "qa", "calibrate"}:
+    if args.cmd in {"plan", "import", "run", "qa", "calibrate", "i2v"}:
         mode = cfg["lmstudio"].get("routing_mode", "auto")
         label = {"local": "仅本地", "cloud": "仅云端", "auto": "本地优先、云端兜底"}.get(mode, "未知模式")
-        from .remote_media import enabled
+        from .remote_media import describe, enabled
         if enabled('text'):
-            label = '模型管理 · 已选远端文字模型'
-        image_engine = 'GPT Image' if enabled('image') else 'ComfyUI'
-        print(f"[{time.strftime('%H:%M:%S')}] 模型路由：{label}（用于引擎拆分镜和看图质检；出图由 {image_engine} 执行）", flush=True)
+            label = f"模型管理 · {describe('text') or '已选远端文字模型'}"
+        image_engine = f"远端 · {describe('image') or 'GPT Image'}" if enabled('image') else 'ComfyUI'
+        video_engine = (
+            f"远端 · {describe('video') or '已选远端视频模型'}"
+            if enabled('video')
+            else f"本地 · {cfg.get('i2v', {}).get('model', 'LTX')}"
+        )
+        print(f"[{time.strftime('%H:%M:%S')}] 模型路由：{label}（用于引擎拆分镜和看图质检；出图由 {image_engine} 执行；图生视频由 {video_engine} 执行）", flush=True)
     handler = {"check": cmd_check, "image": cmd_image, "plan": cmd_plan, "import": cmd_import, "run": cmd_run,
                "cast": cmd_cast, "qa": cmd_qa, "calibrate": cmd_calibrate, "label": cmd_label, "runs": cmd_runs,
                "i2v": cmd_i2v, "web": cmd_web, 'character': cmd_character,
-               'voice-sample': cmd_voice_sample, 'scene-image': cmd_scene_image, 'vlog-opening': cmd_opening}[args.cmd]
+               'voice-sample': cmd_voice_sample, 'voice-design': cmd_voice_design, 'scene-image': cmd_scene_image, 'vlog-opening': cmd_opening}[args.cmd]
     try:
         return handler(cfg, args)
     except KeyboardInterrupt:

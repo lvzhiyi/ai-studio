@@ -13,8 +13,9 @@ export const providers = {
   deepseek: { kind: 'text', label: 'DeepSeek', url: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
   qwen: { kind: 'text', label: '通义千问', url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
   gptImage: { kind: 'image', label: 'OpenAI GPT Image', url: 'https://api.openai.com/v1', model: 'gpt-image-2.5-sunburst' },
-  kling: { kind: 'video', label: 'fal · Kling 2.6 Pro', url: 'https://queue.fal.run', model: 'fal-ai/kling-video/v2.6/pro/image-to-video' },
-  h3: { kind: 'video', label: 'fal · MiniMax H3 Max', url: 'https://queue.fal.run', model: 'minimax/h3-max/reference-to-video' },
+  kling: { kind: 'video', label: 'fal · Kling 2.6 Pro', url: 'https://queue.fal.run', model: 'fal-ai/kling-video/v2.6/pro/image-to-video', maxDurationSec: 10 },
+  h3: { kind: 'video', label: 'fal · MiniMax H3 Max', url: 'https://queue.fal.run', model: 'minimax/h3-max/reference-to-video', maxDurationSec: 5 },
+  h3Turbo: { kind: 'video', label: 'fal · MiniMax H3 Max Turbo', url: 'https://queue.fal.run', model: 'minimax/h3-max-turbo/image-to-video', maxDurationSec: 15 },
 } as const;
 type Provider = keyof typeof providers;
 type Profile = { id: string; name: string; provider: string; model: string; secret: string; baseUrl?: string };
@@ -79,8 +80,15 @@ export class ModelSettings {
     return {
       active: Object.fromEntries(kinds.flatMap(kind => available.some(profile => profile.id === active[kind] && providers[profile.provider].kind === kind)
         ? [[kind, active[kind]]] : [])) as State['active'],
-      providers: Object.entries(providers).map(([id, { kind, label, model, url }]) => ({ id, kind, label, model, fixed: kind === 'video',
-        ...(kind === 'text' && { baseUrl: url, customBaseUrl: id === 'openaiCompatible' }) })),
+      providers: Object.entries(providers).map(([id, item]) => ({
+        id,
+        kind: item.kind,
+        label: item.label,
+        model: item.model,
+        fixed: item.kind === 'video',
+        ...('maxDurationSec' in item && { maxDurationSec: item.maxDurationSec }),
+        ...(item.kind === 'text' && { baseUrl: item.url, customBaseUrl: id === 'openaiCompatible' }),
+      })),
       profiles: available.map(({ id, name, provider, model, baseUrl }) => ({ id, name, provider, model, kind: providers[provider].kind,
         ...(providers[provider].kind === 'text' && { baseUrl: baseUrl ?? providers[provider].url }) })),
     };
@@ -152,10 +160,28 @@ export class ModelSettings {
     return { ...preset, url, model: profile.model, apiKey, provider: profile.provider };
   }
 
+  videoMaxDuration(owner: string): number | null {
+    const endpoint = this.endpoint(owner, 'video');
+    if (!endpoint) return null;
+    return 'maxDurationSec' in endpoint ? endpoint.maxDurationSec : 5;
+  }
+
   grant(owner: string, kind: ModelKind): string | undefined {
-    const id = this.view(owner).active[kind];
+    const view = this.view(owner);
+    const id = view.active[kind];
     if (!id) return;
-    const claim = Buffer.from(JSON.stringify({ owner, kind, id, expires: Date.now() + 24 * 3600_000 })).toString('base64url');
+    const profile = view.profiles.find(item => item.id === id);
+    const base = { owner, kind, id, expires: Date.now() + 24 * 3600_000 };
+    const candidates = [
+      profile ? { ...base, label: profile.name.slice(0, 32), model: profile.model.slice(0, 96) } : base,
+      profile ? { ...base, model: profile.model.slice(0, 96) } : base,
+      base,
+    ];
+    let claim = '';
+    for (const payload of candidates) {
+      claim = Buffer.from(JSON.stringify(payload)).toString('base64url');
+      if (claim.length <= 512) break;
+    }
     return `${claim}.${this.sign(claim).toString('base64url')}`;
   }
 

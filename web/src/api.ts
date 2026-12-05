@@ -19,17 +19,49 @@ export interface StoryboardItem {
   cover: string | null;
 }
 
-export interface Character { name?: string; look: string; ref?: string; library_id?: string }
+export type SubjectType = 'human' | 'animal' | 'object';
+export const SUBJECT_TYPES: Array<{ value: SubjectType; label: string }> = [
+  { value: 'human', label: '人物' },
+  { value: 'animal', label: '动物 / 宠物' },
+  { value: 'object', label: '拟人 / 物件 IP' },
+];
+export const SUBJECT_LABELS: Record<SubjectType, string> = {
+  human: '人物',
+  animal: '动物',
+  object: 'IP / 物件',
+};
+
+export interface Character { name?: string; look: string; ref?: string; library_id?: string; subject_type?: SubjectType }
 export const PORTRAIT_VIEWS = [
   ['half', '正面半身'], ['slight-left', '向左微转'], ['three-quarter-left', '左四分之三侧脸'],
   ['three-quarter-right', '右四分之三侧脸'], ['side', '左 90° 侧脸'], ['profile-right', '右 90° 侧脸'],
   ['full', '正面全身'], ['full-side-left', '左侧全身'], ['full-side-right', '右侧全身'], ['full-back', '背面全身'],
 ] as const;
+const ANIMAL_PORTRAIT_LABELS: Record<string, string> = {
+  half: '正面肖像', 'slight-left': '向左微转', 'three-quarter-left': '左四分之三', 'three-quarter-right': '右四分之三',
+  side: '左 90° 侧面', 'profile-right': '右 90° 侧面', full: '正面全身', 'full-side-left': '左侧全身', 'full-side-right': '右侧全身', 'full-back': '背面全身',
+};
+const OBJECT_PORTRAIT_LABELS: Record<string, string> = {
+  half: '正面主视图', 'slight-left': '向左微转', 'three-quarter-left': '左四分之三', 'three-quarter-right': '右四分之三',
+  side: '左侧视图', 'profile-right': '右侧视图', full: '完整全貌', 'full-side-left': '左侧全貌', 'full-side-right': '右侧全貌', 'full-back': '背面全貌',
+};
+export function portraitViewsFor(subjectType: SubjectType = 'human'): Array<readonly [typeof PORTRAIT_VIEWS[number][0], string]> {
+  if (subjectType === 'animal') return PORTRAIT_VIEWS.map(([view, label]) => [view, ANIMAL_PORTRAIT_LABELS[view] ?? label]);
+  if (subjectType === 'object') return PORTRAIT_VIEWS.map(([view, label]) => [view, OBJECT_PORTRAIT_LABELS[view] ?? label]);
+  return [...PORTRAIT_VIEWS];
+}
 export type PortraitView = typeof PORTRAIT_VIEWS[number][0] | 'close';
-export interface CharacterProfile { id: string; name: string; look: string; background?: string; voice: string; emotion: string; portrait: string | null; portraits?: Partial<Record<PortraitView, string | null>>; sample: string | null }
-export type CharacterFields = Pick<CharacterProfile, 'name' | 'look' | 'background' | 'voice' | 'emotion'>;
+export interface CharacterProfile {
+  id: string; name: string; look: string; background?: string; voice: string; emotion: string;
+  voice_id?: string; voice_name?: string; voice_mode?: 'builtin' | 'clone'; voice_ref?: string | null; voice_ref_text?: string;
+  subject_type?: SubjectType; portrait: string | null; portraits?: Partial<Record<PortraitView, string | null>>; sample: string | null;
+}
+export type CharacterFields = Pick<CharacterProfile, 'name' | 'look' | 'background' | 'voice' | 'emotion' | 'voice_id' | 'subject_type'>;
 export interface SceneAsset { id: string; name: string; description: string; image?: string | null }
-export interface VoiceAsset { id: string; name: string; voice: string; emotion: string; sample: string | null }
+export interface VoiceAsset {
+  id: string; name: string; mode?: 'builtin' | 'clone'; voice: string; emotion: string;
+  design_prompt?: string; ref_text?: string; ref_audio?: string | null; sample: string | null;
+}
 export interface Shot {
   id: number | string; image: string; motion?: string; line?: string; voice?: string;
   emotion?: string; seed?: number; duration?: number; characters?: string[]; speaker?: string;
@@ -103,7 +135,49 @@ async function req<T>(method: string, url: string, body?: unknown, base = API_BA
 const enc = encodeURIComponent;
 const library = '/api/characters/local';
 const assets = '/api/assets/local';
-export const VOICES = ["Vivian", "Serena", "Uncle_Fu", "Eric", "Dylan"];
+export const VOICE_OPTIONS = [
+  { id: 'Vivian', label: 'Vivian · 明亮微锐女声（中文）', lang: 'zh' },
+  { id: 'Serena', label: 'Serena · 温柔女声（中文）', lang: 'zh' },
+  { id: 'Uncle_Fu', label: 'Uncle_Fu · 沉稳低沉男声 / 旁白（中文）', lang: 'zh' },
+  { id: 'Dylan', label: 'Dylan · 清爽北京男声（北京话）', lang: 'zh' },
+  { id: 'Eric', label: 'Eric · 活泼成都男声（四川话）', lang: 'zh' },
+  { id: 'Ryan', label: 'Ryan · 节奏感男声（英文）', lang: 'en' },
+  { id: 'Aiden', label: 'Aiden · 阳光美式男声（英文）', lang: 'en' },
+  { id: 'Ono_Anna', label: 'Ono_Anna · 轻快俏皮女声（日文）', lang: 'ja' },
+  { id: 'Sohee', label: 'Sohee · 温暖情感女声（韩文）', lang: 'ko' },
+] as const;
+export const VOICES: string[] = VOICE_OPTIONS.map((v) => v.id);
+
+const AUDIO_MIME_BY_EXT: Record<string, string> = {
+  '.wav': 'audio/wav',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.flac': 'audio/flac',
+  '.ogg': 'audio/ogg',
+  '.webm': 'audio/webm',
+};
+const ALLOWED_AUDIO_MIMES = new Set([
+  'audio/wav', 'audio/x-wav', 'audio/mpeg', 'audio/mp3', 'audio/mp4',
+  'audio/x-m4a', 'audio/m4a', 'audio/flac', 'audio/ogg', 'audio/webm',
+]);
+
+async function uploadAudio<T>(path: string, file: File): Promise<T> {
+  const rawType = (file.type || '').split(';', 1)[0].trim().toLowerCase();
+  const extMatch = /\.([a-z0-9]+)$/i.exec(file.name);
+  const extType = extMatch ? AUDIO_MIME_BY_EXT[`.${extMatch[1].toLowerCase()}`] : undefined;
+  const contentType = ALLOWED_AUDIO_MIMES.has(rawType) ? rawType : extType;
+  if (!contentType || !file.size || file.size > 10 * 1024 * 1024) {
+    throw new ApiError('请上传不超过 10 MB 的 WAV、MP3、M4A、FLAC 或 OGG 音频');
+  }
+  const response = await fetch(API_BASE + path, { method: 'PUT', headers: { 'Content-Type': contentType }, body: file });
+  sessionResponse(response.status);
+  if (!response.ok) {
+    if (response.status === 413) throw new ApiError('参考音频不能超过 10 MB');
+    const data = await response.json().catch(() => null);
+    throw new ApiError(data?.message || data?.error || '音频上传失败，请重试');
+  }
+  return response.json();
+}
 export const agentProjectId = (file: string) => /^agent-run-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.json$/.exec(file)?.[1];
 export const downloadUrl = (url: string) => `${url}${url.includes("?") ? "&" : "?"}download=1`;
 async function uploadImage<T>(path: string, file: File, method: 'PUT' | 'POST' = 'PUT', base = API_BASE): Promise<T> {
@@ -157,6 +231,7 @@ export const api = {
   characterJob: (id: string, job: string) => req<{ status: JobStatus }>('GET', `${library}/${enc(id)}/jobs/${enc(job)}`),
   scenes: () => req<SceneAsset[]>('GET', `${assets}/scenes`),
   voices: () => req<VoiceAsset[]>('GET', `${assets}/voices`),
+  removeAsset: (kind: 'scenes' | 'voices', id: string) => req('DELETE', `${assets}/${kind}/${enc(id)}`),
   saveScene: (data: Pick<SceneAsset, 'name' | 'description'>, id?: string) =>
     req<SceneAsset>(id ? 'PUT' : 'POST', `${assets}/scenes${id ? `/${enc(id)}` : ''}`, data),
   uploadScene: (id: string, file: File) => uploadImage<SceneAsset>(`${assets}/scenes/${enc(id)}/image`, file),
@@ -166,8 +241,11 @@ export const api = {
       undefined, remote ? AGENT_BASE : API_BASE);
   },
   sceneJob: (id: string, job: string) => req<{ status: JobStatus }>('GET', `${assets}/scenes/${enc(id)}/jobs/${enc(job)}`),
-  saveVoice: (data: Omit<VoiceAsset, 'id' | 'sample'>, id?: string) =>
+  saveVoice: (data: Pick<VoiceAsset, 'name' | 'mode' | 'voice' | 'emotion' | 'design_prompt' | 'ref_text'>, id?: string) =>
     req<VoiceAsset>(id ? 'PUT' : 'POST', `${assets}/voices${id ? `/${enc(id)}` : ''}`, data),
+  uploadVoiceReference: (id: string, file: File) => uploadAudio<VoiceAsset>(`${assets}/voices/${enc(id)}/reference`, file),
+  designVoiceReference: (id: string, body: { design_prompt: string; ref_text: string; lang_code?: 'chinese' | 'english' }) =>
+    req<{ id: string; status: JobStatus }>('POST', `${assets}/voices/${enc(id)}/design`, body),
   generateVoiceSample: (id: string, line: string) => req<{ id: string }>('POST', `${assets}/voices/${enc(id)}/sample`, { line }),
   voiceJob: (id: string, job: string) => req<{ status: JobStatus }>('GET', `${assets}/voices/${enc(id)}/jobs/${enc(job)}`),
   runReport: (file: string, run: string) => req<string>("GET", `/api/projects/${enc(file)}/runs/${enc(run)}`),

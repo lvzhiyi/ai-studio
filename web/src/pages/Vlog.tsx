@@ -1,12 +1,38 @@
 import { useConfirmAction } from "../components/WorkspaceTheme";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { api, API_BASE } from '../api';
+import { api, API_BASE, SUBJECT_LABELS } from '../api';
 import { VlogOpening } from './VlogOpening';
 import { CardDelete } from '../components/CardDelete';
 import { scriptPackage, shotPrompt } from '../vlog-export';
 import { Empty, ErrorBox, Field, Loading } from '../components/ui';
 import { go, href, useAsync, useToast } from '../hooks';
-import { vlogApi, type Beat, type Diary, type Episode, type ManualStory, type RenderStatus, type RenderTask } from '../vlog-api';
+import {
+  BEAT_TRANSITION_LABELS,
+  BGM_PRESET_LABELS,
+  CHANNEL_STATUS_LABELS,
+  DEFAULT_PACKAGING,
+  PLATFORM_LABELS,
+  SAFE_ZONE_LABELS,
+  SEGMENT_MODE_LABELS,
+  SUBTITLE_STYLE_LABELS,
+  vlogApi,
+  type Beat,
+  type BeatTransition,
+  type BgmPreset,
+  type ChannelLanguage,
+  type ChannelProfile,
+  type ChannelStatus,
+  type Diary,
+  type Episode,
+  type ManualStory,
+  type PackagingConfig,
+  type RenderStatus,
+  type RenderTask,
+  type SafeZonePreset,
+  type SegmentMode,
+  type SubtitleStylePreset,
+  type TargetPlatform,
+} from '../vlog-api';
 
 export function VlogCreate() {
   const { data: roles, error, reload } = useAsync(vlogApi.roles, []);
@@ -46,20 +72,23 @@ export function VlogProjects({ data, reload }: { data: Awaited<ReturnType<typeof
       {data.map((item) => <div key={item.id} className="deletable"><a className="project-card" href={href('vlog', item.id)}>
         <div className="cover vlog-cover"><span className="muted">暂无首帧</span>{!!item.episodeCount && <img loading="lazy" alt="" src={vlogApi.cover(item.id)} onError={e => { e.currentTarget.hidden = true; }} />}</div>
         <div className="project-body"><div className="project-title">{item.title}</div>
-          <div className="muted small">{item.characterName} · {item.episodeCount} 个故事 · {item.shotCount} 个片段</div></div>
+          <div className="muted small">{item.characterName} · {item.episodeCount} 个故事 · {item.shotCount} 个片段</div>
+          {item.channel && <div className="muted small">
+            {item.channel.platforms.map((p) => PLATFORM_LABELS[p]).join('/')} · 每 {item.channel.cadenceDays} 天 · {CHANNEL_STATUS_LABELS[item.channel.status]}
+          </div>}</div>
       </a><CardDelete name={item.title} detail={`将删除本项目、草稿、${item.episodeCount} 个故事及其生成素材。角色和角色记忆保留。`} remove={async () => { await vlogApi.remove(item.id); reload(); }} /></div>)}
     </div> : <p className="muted">还没有 Vlog 连载。</p>}
   </section>;
 }
 
-export function VlogDetail({ id }: { id: string }) {
+export function VlogDetail({ id, episodeId }: { id: string; episodeId?: string }) {
   const { data, error, reload } = useAsync(() => vlogApi.detail(id), [id]);
   if (error) return <ErrorBox error={error} onRetry={reload} />;
   if (!data || data.project.id !== id) return <Loading />;
-  return <VlogWorkspace key={id} id={id} initial={data} />;
+  return <VlogWorkspace key={id} id={id} initial={data} episodeId={episodeId} />;
 }
 
-function VlogWorkspace({ id, initial }: { id: string; initial: Awaited<ReturnType<typeof vlogApi.detail>> }) {
+function VlogWorkspace({ id, initial, episodeId }: { id: string; initial: Awaited<ReturnType<typeof vlogApi.detail>>; episodeId?: string }) {
   const confirmAction = useConfirmAction();
   const [diary, setDiary] = useState(initial.diary);
   const receiveDiary = useCallback((next: Diary) => setDiary((current) => next.version > current.version ? next : current), []);
@@ -67,6 +96,7 @@ function VlogWorkspace({ id, initial }: { id: string; initial: Awaited<ReturnTyp
   const [topic, setTopic] = useState('');
   const [batch, setBatch] = useState(initial.project.storyBatch);
   const [selected, setSelected] = useState<number>();
+  const [segmentMode, setSegmentMode] = useState<SegmentMode>('auto');
   const [busy, setBusy] = useState<'stories' | 'beats' | 'deleting' | 'manual-save' | 'manual-beats'>();
   const [savedManual, setSavedManual] = useState(initial.project.manualStory);
   const [manual, setManual] = useState(initial.project.manualStory);
@@ -79,6 +109,8 @@ function VlogWorkspace({ id, initial }: { id: string; initial: Awaited<ReturnTyp
   const [picked, setPicked] = useState<Record<string, string>>({});
   const toast = useToast();
   const { characterId, characterName } = initial.project;
+  const [channel, setChannel] = useState<ChannelProfile | undefined>(initial.project.channel);
+  const roleProfile = roles.data?.find((item) => item.id === characterId);
   const assets = [
     { kind: 'character' as const, id: characterId, name: characterName },
     ...(scenes ?? []).map(({ id, name }) => ({ kind: 'scene' as const, id, name })),
@@ -145,7 +177,7 @@ function VlogWorkspace({ id, initial }: { id: string; initial: Awaited<ReturnTyp
     if (!batch || selected === undefined || busy) return;
     setBusy('beats');
     try {
-      const episode = await vlogApi.generate(id, batch.id, selected);
+      const episode = await vlogApi.generate(id, batch.id, selected, segmentMode);
       setEpisodes((all) => [episode, ...all]);
       receiveDiary(episode.snapshot.diary);
       setBatch(undefined);
@@ -178,7 +210,7 @@ function VlogWorkspace({ id, initial }: { id: string; initial: Awaited<ReturnTyp
       setManual(saved);
       setSavedManual(saved);
       if (generate) {
-        const episode = await vlogApi.generateManual(id, saved.id);
+        const episode = await vlogApi.generateManual(id, saved.id, segmentMode);
         setEpisodes((all) => [episode, ...all]);
         receiveDiary(episode.snapshot.diary);
         setManual(undefined);
@@ -201,9 +233,27 @@ function VlogWorkspace({ id, initial }: { id: string; initial: Awaited<ReturnTyp
     finally { setBusy(undefined); }
   }
 
+  if (episodeId) {
+    const episode = episodes.find(item => item.id === episodeId);
+    return <div className="stack">
+      <div><a href={href('vlog', id)}>← 返回故事列表</a></div>
+      {roles.error && <ErrorBox error={roles.error} onRetry={roles.reload} />}
+      {episode ? <EpisodeEditor project={id} initial={episode} channel={channel} diary={diary} onDiary={receiveDiary}
+        scenes={scenes ?? []} roles={roles.data} onDelete={() => go('vlog', id)} /> : <p>这个故事不存在或已删除。</p>}
+    </div>;
+  }
   return <div className="stack">
     <div className="page-head"><div><a href={href('projects')}>← 项目</a><h1>{initial.project.title}</h1></div>
-      <span className="muted">角色 Vlog · {initial.project.characterName}</span></div>
+      <span className="muted">角色 Vlog · {initial.project.characterName}{roleProfile?.subject_type && roleProfile.subject_type !== 'human' ? `（${SUBJECT_LABELS[roleProfile.subject_type]}）` : ''}</span></div>
+    <section className="stack tight" aria-label="故事列表">
+      <h2>故事列表 <small className="muted">{episodes.length} 个故事</small></h2>
+      {episodes.length ? <div className="project-grid story-entry-grid">{episodes.map(episode =>
+        <a key={episode.id} className="project-card project-body story-entry" href={href('vlog', id, 'story', episode.id)}>
+          <strong className="project-title">{episode.topic || '未命名故事'}</strong>
+          <span className="row wrap small"><span className="muted">{episode.beats.length} 段 · {episode.beats.reduce((sum, beat) => sum + beat.seconds, 0)} 秒</span><span>进入故事 →</span></span>
+        </a>)}</div> : <span className="muted">还没有故事，可在下方新建一期。</span>}
+    </section>
+    <ChannelCard id={id} saved={channel} role={roleProfile} onSaved={setChannel} />
     <form className="card stack" onSubmit={proposeStories} onBlur={(e) => {
       if (!e.currentTarget.contains(e.relatedTarget)) setMenuOpen(false);
     }}>
@@ -244,7 +294,14 @@ function VlogWorkspace({ id, initial }: { id: string; initial: Awaited<ReturnTyp
         <textarea rows={5} maxLength={600} value={manual.story} disabled={!!busy}
           onChange={(e) => setManual({ ...manual, story: e.target.value })} />
       </Field>
-      <div className="row wrap">
+      <div className="row wrap" style={{ alignItems: 'flex-end' }}>
+        <Field label="片段模式">
+          <select value={segmentMode} disabled={!!busy} onChange={(e) => setSegmentMode(e.target.value as SegmentMode)}>
+            {(Object.keys(SEGMENT_MODE_LABELS) as SegmentMode[]).map((m) => (
+              <option key={m} value={m}>{SEGMENT_MODE_LABELS[m]}</option>
+            ))}
+          </select>
+        </Field>
         <button className="btn" disabled={!!busy || !manualDirty}>保存故事草稿</button>
         <button type="button" className="btn primary" disabled={!!busy || !manual.story.trim()}
           onClick={() => void saveManual(manual, true)}>{busy === 'manual-beats' ? '正在生成节拍…' : '用手写故事生成节拍'}</button>
@@ -264,12 +321,19 @@ function VlogWorkspace({ id, initial }: { id: string; initial: Awaited<ReturnTyp
           <div><button type="button" className="btn danger" aria-label={`删除故事：${story.title}`} onClick={() => void deleteStory(i)}>删除故事</button></div>
         </div>)}
       </fieldset>
-      <div><button className="btn primary" disabled={!!busy || selected === undefined}>{busy === 'beats' ? '正在生成节拍…' : '用选中的故事生成节拍'}</button></div>
+      <div className="row wrap" style={{ alignItems: 'flex-end' }}>
+        <Field label="片段模式">
+          <select value={segmentMode} disabled={!!busy} onChange={(e) => setSegmentMode(e.target.value as SegmentMode)}>
+            {(Object.keys(SEGMENT_MODE_LABELS) as SegmentMode[]).map((m) => (
+              <option key={m} value={m}>{SEGMENT_MODE_LABELS[m]}</option>
+            ))}
+          </select>
+        </Field>
+        <div><button className="btn primary" disabled={!!busy || selected === undefined}>{busy === 'beats' ? '正在生成节拍…' : '用选中的故事生成节拍'}</button></div>
+      </div>
     </form>}
     <DiaryEditor id={id} saved={diary} onSaved={receiveDiary} />
     {roles.error && <ErrorBox error={roles.error} onRetry={roles.reload} />}
-    {episodes.map((episode) => <EpisodeEditor key={episode.id} project={id} initial={episode} diary={diary} onDiary={receiveDiary} scenes={scenes ?? []} roles={roles.data}
-      onDelete={() => setEpisodes((all) => all.filter((item) => item.id !== episode.id))} />)}
   </div>;
 }
 
@@ -349,16 +413,48 @@ function ClipField({ label, value, assets, required, maxLength, change }: {
   </div>;
 }
 
-function EpisodeEditor({ project, initial, diary, onDiary, onDelete, scenes, roles }: {
+function EpisodeEditor({ project, initial, channel, diary, onDiary, onDelete, scenes, roles }: {
   roles: Awaited<ReturnType<typeof vlogApi.roles>> | null;
   scenes: Awaited<ReturnType<typeof api.scenes>>;
-  project: string; initial: Episode; diary: Diary; onDiary: (next: Diary) => void; onDelete: () => void;
+  project: string; initial: Episode; channel?: ChannelProfile; diary: Diary; onDiary: (next: Diary) => void; onDelete: () => void;
 }) {
   const confirmAction = useConfirmAction();
   const [saved, setSaved] = useState(initial);
   const [draft, setDraft] = useState(initial);
   const [originalBeats, setOriginalBeats] = useState<Array<Beat | null>>(initial.beats);
   const [styleInput, setStyleInput] = useState(initial.filmingStyle ?? '');
+  const defaultPack = {
+    ...DEFAULT_PACKAGING,
+    ...(channel?.platforms.length === 1 ? { safeZone: channel.platforms[0] } : {}),
+    ...channel?.packaging,
+    ...initial.packaging,
+  };
+  const [packDraft, setPackDraft] = useState<PackagingConfig>(defaultPack);
+  const [packBusy, setPackBusy] = useState(false);
+  const [variantBusy, setVariantBusy] = useState(false);
+
+  async function savePackaging() {
+    setPackBusy(true);
+    try {
+      const next = await vlogApi.savePackaging(project, saved.id, packDraft);
+      setSaved(next);
+      setDraft((cur) => ({ ...cur, packaging: next.packaging }));
+      if (next.packaging) setPackDraft(next.packaging);
+      toast('成片后期包装配置已保存（点击“合成/重新合成成片”生效）', 'ok');
+    } catch (error) { toast((error as Error).message, 'fail'); }
+    finally { setPackBusy(false); }
+  }
+
+  async function deriveVariant(targetLang: ChannelLanguage) {
+    setVariantBusy(true);
+    try {
+      await vlogApi.createVariant(project, saved.id, { language: targetLang });
+      toast(`已提交${targetLang === 'en' ? '英文' : '中文'}派生版本渲染任务`, 'ok');
+      setRefresh((v) => v + 1);
+    } catch (error) { toast((error as Error).message, 'fail'); }
+    finally { setVariantBusy(false); }
+  }
+
   async function saveStyle() {
     setBusy(true);
     try {
@@ -405,7 +501,8 @@ function EpisodeEditor({ project, initial, diary, onDiary, onDelete, scenes, rol
         setProgress(next);
         onDiary(next.diary);
         if (next.locked) setLocked(true);
-        if (activeTask(next.export) || next.shots.some(activeTask)) timer = setTimeout(poll, 6000);
+        const variantRunning = Object.values(next.variants ?? {}).some((item) => activeTask(item?.export));
+        if (activeTask(next.export) || next.shots.some(activeTask) || variantRunning) timer = setTimeout(poll, 6000);
       } catch (error) {
         if (!disposed) {
           toast((error as Error).message, 'fail');
@@ -418,8 +515,8 @@ function EpisodeEditor({ project, initial, diary, onDiary, onDelete, scenes, rol
   }, [project, initial.id, onDiary, refresh, toast]);
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
   const total = draft.beats.reduce((sum, item) => sum + item.seconds, 0);
-  const selfie = draft.beats.reduce((sum, item) => sum + (item.type === 'selfie' ? item.seconds : 0), 0);
-  const percentage = total ? Math.round(selfie / total * 100) : 0;
+  const onScreen = draft.beats.reduce((sum, item) => sum + (item.type !== 'pov' ? item.seconds : 0), 0);
+  const percentage = total ? Math.round(onScreen / total * 100) : 0;
 
   async function submit() {
     if (editing === null) return;
@@ -446,7 +543,9 @@ function EpisodeEditor({ project, initial, diary, onDiary, onDelete, scenes, rol
     try {
       const episode = dirty ? await vlogApi.saveEpisode(project, draft) : saved;
       if (dirty) { setSaved(episode); setDraft(episode); setOriginalBeats(episode.beats); }
-      const redo = shot !== null && progress?.shots[shot - 1]?.status === 'succeeded';
+      const redo = shot === null
+        ? progress?.export?.status === 'succeeded'
+        : progress?.shots[shot - 1]?.status === 'succeeded';
       const task = await vlogApi.render(project, episode, shot, redo);
       setLocked(true);
       setProgress(current => current && (shot === null ? { ...current, export: task } : {
@@ -454,6 +553,24 @@ function EpisodeEditor({ project, initial, diary, onDiary, onDelete, scenes, rol
       }));
     } catch (error) { toast((error as Error).message, 'fail'); }
     finally { setBusy(false); setRefresh(value => value + 1); }
+  }
+
+  async function generateAll() {
+    setBusy(true);
+    try {
+      const episode = dirty ? await vlogApi.saveEpisode(project, draft) : saved;
+      if (dirty) { setSaved(episode); setDraft(episode); setOriginalBeats(episode.beats); }
+      const { jobs } = await vlogApi.renderAll(project, episode);
+      setLocked(true);
+      setProgress((current) => ({
+        locked: true,
+        diary: current?.diary ?? diary,
+        export: null,
+        shots: jobs,
+      }));
+      toast(`已为 ${jobs.length} 个片段排队生成视频`, 'ok');
+    } catch (error) { toast((error as Error).message, 'fail'); }
+    finally { setBusy(false); setRefresh((value) => value + 1); }
   }
 
   async function deleteEpisode() {
@@ -496,16 +613,28 @@ function EpisodeEditor({ project, initial, diary, onDiary, onDelete, scenes, rol
       </div>
     </header>
     {draft.story && <section className="stack tight"><strong>故事正文</strong><div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{draft.story}</div></section>}
+    {draft.publishMeta && <section className="card stack tight">
+      <div className="row wrap" style={{ justifyContent: 'space-between' }}>
+        <strong>发布文案与标签</strong>
+        <button type="button" className="btn small" onClick={async () => {
+          const text = `${draft.publishMeta!.caption}${draft.publishMeta!.hashtags.length ? `\n${draft.publishMeta!.hashtags.map((t) => `#${t}`).join(' ')}` : ''}`;
+          try { await navigator.clipboard.writeText(text); toast('发布文案已复制', 'ok'); }
+          catch { toast('无法访问剪贴板', 'fail'); }
+        }}>复制文案</button>
+      </div>
+      <div>{draft.publishMeta.caption}</div>
+      {draft.publishMeta.hashtags.length > 0 && <div className="muted small">{draft.publishMeta.hashtags.map((t) => `#${t}`).join(' ')}</div>}
+    </section>}
     <fieldset className="card stack" disabled={busy || !!filming}><legend>本期拍摄要求</legend>
       <textarea aria-label="本期拍摄要求" maxLength={600} rows={3} value={styleInput} onChange={e => setStyleInput(e.target.value)} />
       <div className="row wrap"><button type="button" className="btn" disabled={styleInput === (saved.filmingStyle ?? '')} onClick={() => void saveStyle()}>保存本期要求</button>
         <small className="muted">保存后用于本故事的首帧生成、片段视频和即梦提示词。留空可关闭。</small></div>
     </fieldset>
     <details open>
-      <summary>{draft.beats.length} 段 / {total} 秒{draft.snapshot.scene ? ` · 场景：${draft.snapshot.scene.name}` : ''}{confirmed ? ' · 已记入日记' : ''}</summary>
+      <summary>{draft.beats.length} 段 / {total} 秒{draft.segmentMode ? ` · ${SEGMENT_MODE_LABELS[draft.segmentMode]}` : ''}{draft.snapshot.scene ? ` · 场景：${draft.snapshot.scene.name}` : ''}{confirmed ? ' · 已记入日记' : ''}</summary>
       <VlogOpening project={project} episode={draft} disabled={!!(busy || filming)} />
       <form className="stack" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
-        <p className="muted">对镜 {percentage}% · POV 空镜 {100 - percentage}%
+        <p className="muted">主角入镜 {percentage}% · POV 空镜 {100 - percentage}%
           {draft.source === 'demo' ? ' · 演示模板（未配置文本模型）' : ''}</p>
         {draft.beats.map((beat, index) => <fieldset className="card stack" key={index} disabled={busy}>
           <legend><span className="row wrap"><span>第 {index + 1} 段</span><span className="row">
@@ -516,10 +645,20 @@ function EpisodeEditor({ project, initial, diary, onDiary, onDelete, scenes, rol
           <div className="vlog-beat-columns"><fieldset className="stack" style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }} disabled={(confirmed || locked) && editing !== index}>
           <div className="row wrap">
             <Field label="类型"><select value={beat.type} onChange={(e) => changeBeat(index, { type: e.target.value as Beat['type'] })}>
-              <option value="selfie">对镜自拍</option><option value="pov">第一人称空镜</option>
+              <option value="selfie">对镜自拍</option>
+              <option value="third_person">第三人称跟拍</option>
+              <option value="closeup">主体 / 细节特写</option>
+              <option value="pov">第一人称空镜</option>
             </select></Field>
             <Field label="时长（秒）" hint="1–60 秒，整数"><input type="number" min={1} max={60} step={1} required
               value={beat.seconds || ''} onChange={e => changeBeat(index, { seconds: Number(e.target.value) })} /></Field>
+            {index > 0 && <Field label="与上段衔接">
+              <select value={beat.transition ?? 'cut'} onChange={(e) => changeBeat(index, { transition: e.target.value as BeatTransition })}>
+                {(Object.keys(BEAT_TRANSITION_LABELS) as BeatTransition[]).map((t) => (
+                  <option key={t} value={t}>{BEAT_TRANSITION_LABELS[t]}</option>
+                ))}
+              </select>
+            </Field>}
           </div>
           <small className="muted">输入 @ 引用场景或本档角色</small>
           {BEAT_FIELDS.map(([field, label]) => <ClipField key={field} label={label} value={beat[field]} required={field === 'scene' || field === 'action'} maxLength={field === 'continuity' ? 400 : 240}
@@ -534,6 +673,9 @@ function EpisodeEditor({ project, initial, diary, onDiary, onDelete, scenes, rol
               onClick={() => void generate(index + 1)}>{progress?.shots[index]?.status === 'succeeded' ? '重新生成视频' : JSON.stringify(beat) !== JSON.stringify(originalBeats[index]) ? '保存并生成此段视频' : '生成视频'}</button>
             <span className="muted">{progress ? TASK_LABEL[progress.shots[index]?.status ?? ''] ?? '未生成' : '读取进度中'}</span>
           </div>}
+          {index > 0 && beat.transition === 'continue' && (
+            <small className="muted">生成时自动截取第 {index} 段尾帧作为本段首帧，请先生成第 {index} 段视频。</small>
+          )}
           {progress?.shots[index]?.status === 'succeeded' && <video controls preload="metadata" width={180} aria-label={`第 ${index + 1} 段视频`} src={vlogApi.video(project, saved.id, String(index + 1), progress.shots[index]?.id)} />}
           <div className="row">
             <button type="button" className="btn small" disabled={!roles} onClick={async () => {
@@ -546,11 +688,73 @@ function EpisodeEditor({ project, initial, diary, onDiary, onDelete, scenes, rol
         </fieldset>)}
         {(recorded || draft.event) && <p className="muted">{recorded ? '已记录' : '合成后自动记录'}：{recorded?.text ?? draft.event}</p>}
       </form>
-      <button type="button" className="btn primary" disabled={busy || dirty || editing !== null || !progress || progress.shots.length !== saved.beats.length || !progress.shots.every(task => task?.status === 'succeeded') || activeTask(progress.export) || progress.export?.status === 'succeeded'}
-        onClick={() => void generate(null)}>合成竖屏成片</button>
+      <div className="card stack">
+        <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+          <strong>成片后期包装（硬字幕安全区 · BGM 闪避 · 竖屏封面）</strong>
+          <button type="button" className="btn small" disabled={packBusy || activeTask(progress?.export)} onClick={() => void savePackaging()}>
+            {packBusy ? '保存中…' : '保存包装设置'}
+          </button>
+        </div>
+        <PackagingFields value={packDraft} onChange={setPackDraft} showCoverText topicFallback={draft.topic} nicheFallback={channel?.niche} />
+      </div>
+      <div className="row wrap">
+        <button type="button" className="btn" disabled={busy || editing !== null || !progress || !!filming || progress.shots.every(task => task?.status === 'succeeded')}
+          onClick={() => void generateAll()}>一键生成全部片段</button>
+        <button type="button" className="btn primary" disabled={busy || dirty || editing !== null || !progress || progress.shots.length !== saved.beats.length || !progress.shots.every(task => task?.status === 'succeeded') || activeTask(progress.export)}
+          onClick={() => void generate(null)}>{progress?.export?.status === 'succeeded' ? '重新合成成片' : '合成竖屏成片'}</button>
+      </div>
       {progress?.export && <span className="muted">{TASK_LABEL[progress.export.status]}</span>}
-      {progress?.export?.status === 'succeeded' && <div className="stack"><video controls preload="metadata" width={270} src={vlogApi.video(project, saved.id, 'preview', progress.export.id)} />
-        <a href={vlogApi.video(project, saved.id, 'download', progress.export.id)}>下载成片 MP4</a></div>}
+      {progress?.export?.status === 'succeeded' && <div className="stack">
+        <div className="row wrap" style={{ alignItems: 'flex-start', gap: 16 }}>
+          <div className="stack tight">
+            <video controls preload="metadata" width={270} src={vlogApi.video(project, saved.id, 'preview', progress.export.id)} />
+            <a href={vlogApi.video(project, saved.id, 'download', progress.export.id)}>下载成片 MP4</a>
+          </div>
+          {packDraft.generateCover && <div className="stack tight">
+            <img alt="竖屏封面预览" src={vlogApi.episodeCover(project, saved.id, progress.export.id)} style={{ width: 152, height: 270, objectFit: 'cover', borderRadius: 8 }}
+              onError={(e) => { e.currentTarget.hidden = true; }} />
+            <a href={vlogApi.episodeCoverDownload(project, saved.id, progress.export.id)}>下载竖屏封面 PNG</a>
+          </div>}
+        </div>
+        {(() => {
+          const otherLang: ChannelLanguage = (channel?.language ?? 'zh') === 'zh' ? 'en' : 'zh';
+          const variant = progress.variants?.[otherLang];
+          const allShotsReady = progress.shots.length === saved.beats.length && progress.shots.every((task) => task?.status === 'succeeded');
+          return <div className="card stack tight">
+            <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+              <strong>一鱼多吃 · 派生{otherLang === 'en' ? '英文版（TikTok / IG）' : '中文版（抖音）'}</strong>
+              <button type="button" className="btn small" disabled={!allShotsReady || variantBusy || activeTask(variant?.export)}
+                onClick={() => void deriveVariant(otherLang)}>
+                {activeTask(variant?.export) ? '派生中…' : variant ? `重新派生${otherLang === 'en' ? '英文版' : '中文版'}` : `一键派生${otherLang === 'en' ? '英文版' : '中文版'}`}
+              </button>
+            </div>
+            <small className="muted">复用已生成的动态片段，自动改编配音、安全区硬字幕与封面。</small>
+            {variant && <div className="stack tight">
+              <div className="muted small">标题：{variant.topic} · 状态：{TASK_LABEL[variant.export?.status ?? ''] ?? '待处理'}</div>
+              {variant.publishMeta && <div className="row wrap" style={{ gap: 8, alignItems: 'center' }}>
+                <span className="small">{variant.publishMeta.caption} {variant.publishMeta.hashtags.map((t) => `#${t}`).join(' ')}</span>
+                <button type="button" className="btn small" onClick={async () => {
+                  const text = `${variant.publishMeta!.caption}${variant.publishMeta!.hashtags.length ? `\n${variant.publishMeta!.hashtags.map((t) => `#${t}`).join(' ')}` : ''}`;
+                  try { await navigator.clipboard.writeText(text); toast('派生版文案已复制', 'ok'); }
+                  catch { toast('无法访问剪贴板', 'fail'); }
+                }}>复制派生文案</button>
+              </div>}
+              {variant.export?.status === 'succeeded' && <div className="row wrap" style={{ alignItems: 'flex-start', gap: 16 }}>
+                <div className="stack tight">
+                  <video controls preload="metadata" width={220} src={vlogApi.variantVideo(project, saved.id, otherLang, 'preview', variant.export.id)} />
+                  <a href={vlogApi.variantVideo(project, saved.id, otherLang, 'download', variant.export.id)}>下载 {otherLang.toUpperCase()} 成片 MP4</a>
+                </div>
+                {variant.packaging.generateCover && <div className="stack tight">
+                  <img alt={`${otherLang} 封面`} src={vlogApi.variantCover(project, saved.id, otherLang, false, variant.export.id)}
+                    style={{ width: 124, height: 220, objectFit: 'cover', borderRadius: 8 }}
+                    onError={(e) => { e.currentTarget.hidden = true; }} />
+                  <a href={vlogApi.variantCover(project, saved.id, otherLang, true, variant.export.id)}>下载 {otherLang.toUpperCase()} 封面 PNG</a>
+                </div>}
+              </div>}
+            </div>}
+          </div>;
+        })()}
+      </div>}
     </details>
   </article>;
 }
@@ -559,3 +763,170 @@ const TASK_LABEL: Record<string, string> = {
   submitting: '待引擎确认，可重新提交', queued: '排队中', running: '生成中', succeeded: '已完成', failed: '失败，可重试', cancelled: '已取消',
 };
 const activeTask = (task: RenderTask | null | undefined) => task?.status === 'queued' || task?.status === 'running';
+
+const BLANK_CHANNEL: ChannelProfile = {
+  niche: '',
+  trendSummary: '',
+  hookFormula: '',
+  platforms: ['douyin'],
+  language: 'zh',
+  cadenceDays: 2,
+  status: 'incubating',
+  packaging: DEFAULT_PACKAGING,
+};
+
+function PackagingFields({ value, onChange, showCoverText = false, topicFallback, nicheFallback }: {
+  value: PackagingConfig;
+  onChange: (next: PackagingConfig) => void;
+  showCoverText?: boolean;
+  topicFallback?: string;
+  nicheFallback?: string;
+}) {
+  return (
+    <div className="stack tight">
+      <div className="row wrap">
+        <label className="check-opt">
+          <input type="checkbox" checked={value.hardSubtitles} onChange={(e) => onChange({ ...value, hardSubtitles: e.target.checked })} />
+          <span>烧录安全区硬字幕</span>
+        </label>
+        <label className="check-opt">
+          <input type="checkbox" checked={value.bgmDucking} disabled={value.bgmPreset === 'none'} onChange={(e) => onChange({ ...value, bgmDucking: e.target.checked })} />
+          <span>人声自动闪避 BGM</span>
+        </label>
+        <label className="check-opt">
+          <input type="checkbox" checked={value.generateCover} onChange={(e) => onChange({ ...value, generateCover: e.target.checked })} />
+          <span>自动生成竖屏封面</span>
+        </label>
+      </div>
+      <div className="row wrap">
+        <Field label="字幕安全区">
+          <select value={value.safeZone} disabled={!value.hardSubtitles} onChange={(e) => onChange({ ...value, safeZone: e.target.value as SafeZonePreset })}>
+            {(Object.keys(SAFE_ZONE_LABELS) as SafeZonePreset[]).map((z) => <option key={z} value={z}>{SAFE_ZONE_LABELS[z]}</option>)}
+          </select>
+        </Field>
+        <Field label="字幕样式">
+          <select value={value.subtitleStyle} disabled={!value.hardSubtitles} onChange={(e) => onChange({ ...value, subtitleStyle: e.target.value as SubtitleStylePreset })}>
+            {(Object.keys(SUBTITLE_STYLE_LABELS) as SubtitleStylePreset[]).map((s) => <option key={s} value={s}>{SUBTITLE_STYLE_LABELS[s]}</option>)}
+          </select>
+        </Field>
+        <Field label="背景音乐">
+          <select value={value.bgmPreset} onChange={(e) => onChange({ ...value, bgmPreset: e.target.value as BgmPreset })}>
+            {(Object.keys(BGM_PRESET_LABELS) as BgmPreset[]).map((b) => <option key={b} value={b}>{BGM_PRESET_LABELS[b]}</option>)}
+          </select>
+        </Field>
+        <Field label={`BGM 音量 (${Math.round(value.bgmVolume * 100)}%)`}>
+          <input type="range" min={0.05} max={0.5} step={0.01} disabled={value.bgmPreset === 'none'} value={value.bgmVolume}
+            onChange={(e) => onChange({ ...value, bgmVolume: Number(e.target.value) })} />
+        </Field>
+      </div>
+      {showCoverText && value.generateCover && (
+        <div className="row wrap">
+          <Field label="封面大字标题（选填）">
+            <input maxLength={60} value={value.coverTitle ?? ''} placeholder={topicFallback || '默认使用本期标题'}
+              onChange={(e) => onChange({ ...value, coverTitle: e.target.value || undefined })} />
+          </Field>
+          <Field label="封面角标（选填）">
+            <input maxLength={40} value={value.coverSubtitle ?? ''} placeholder={nicheFallback || '默认使用赛道定位'}
+              onChange={(e) => onChange({ ...value, coverSubtitle: e.target.value || undefined })} />
+          </Field>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ChannelCard({ id, saved, role, onSaved }: {
+  id: string;
+  saved?: ChannelProfile;
+  role?: { name: string; subject_type?: 'human' | 'animal' | 'object'; portrait: string | null };
+  onSaved: (next: ChannelProfile) => void;
+}) {
+  const [draft, setDraft] = useState<ChannelProfile>(saved ?? BLANK_CHANNEL);
+  const [busy, setBusy] = useState(false);
+  const toast = useToast();
+
+  function togglePlatform(platform: TargetPlatform) {
+    setDraft((current) => {
+      if (current.platforms.includes(platform)) {
+        return current.platforms.length > 1 ? { ...current, platforms: current.platforms.filter((p) => p !== platform) } : current;
+      }
+      return { ...current, platforms: [...current.platforms, platform] };
+    });
+  }
+
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    try {
+      const updated = await vlogApi.updateChannel(id, draft);
+      if (updated.channel) {
+        onSaved(updated.channel);
+        setDraft(updated.channel);
+      }
+      toast('频道档案已保存', 'ok');
+    } catch (error) {
+      toast((error as Error).message, 'fail');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <details className="card" open={!!saved}>
+      <summary>
+        <b>频道档案</b>
+        {saved ? ` · ${saved.niche} · ${saved.platforms.map((p) => PLATFORM_LABELS[p]).join('/')} · 每 ${saved.cadenceDays} 天 · ${CHANNEL_STATUS_LABELS[saved.status]}` : ' · 尚未设置频道定位'}
+      </summary>
+      <form className="stack" onSubmit={save}>
+        {role && (
+          <div className="row wrap" style={{ alignItems: 'center' }}>
+            {role.portrait && <img src={API_BASE + role.portrait} alt={role.name} style={{ width: 52, height: 52, objectFit: 'cover', borderRadius: 6 }} />}
+            <div className="muted small">
+              主角：{role.name}（{SUBJECT_LABELS[role.subject_type ?? 'human']}）· {role.portrait ? '已有主定妆照' : '尚未生成定妆照，可到「资产库 -> 角色管理」查看或生成'}
+            </div>
+          </div>
+        )}
+        <div className="row wrap">
+          <Field label="赛道定位">
+            <input required maxLength={120} value={draft.niche} onChange={(e) => setDraft({ ...draft, niche: e.target.value })} placeholder="例如：萌宠第一视角治愈日常" />
+          </Field>
+          <Field label="内容语言">
+            <select value={draft.language} onChange={(e) => setDraft({ ...draft, language: e.target.value as ChannelLanguage })}>
+              <option value="zh">中文</option>
+              <option value="en">English</option>
+            </select>
+          </Field>
+          <Field label="更新周期（天）">
+            <input type="number" min={1} max={30} required value={draft.cadenceDays} onChange={(e) => setDraft({ ...draft, cadenceDays: Math.max(1, Math.min(30, Number(e.target.value) || 1)) })} />
+          </Field>
+          <Field label="频道状态">
+            <select value={draft.status} onChange={(e) => setDraft({ ...draft, status: e.target.value as ChannelStatus })}>
+              {(['incubating', 'active', 'paused'] as const).map((s) => <option key={s} value={s}>{CHANNEL_STATUS_LABELS[s]}</option>)}
+            </select>
+          </Field>
+        </div>
+        <div className="field" role="group" aria-label="目标平台">
+          <span className="field-label">目标平台</span>
+          <div className="row wrap">
+            {(['douyin', 'tiktok', 'instagram'] as const).map((p) => (
+              <label key={p} className="check-opt">
+                <input type="checkbox" checked={draft.platforms.includes(p)} onChange={() => togglePlatform(p)} />
+                <span>{PLATFORM_LABELS[p]}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+        <Field label="开篇钩子公式（选填）">
+          <input maxLength={300} value={draft.hookFormula ?? ''} onChange={(e) => setDraft({ ...draft, hookFormula: e.target.value })} />
+        </Field>
+        <div className="stack tight">
+          <strong>默认成片后期包装</strong>
+          <PackagingFields value={draft.packaging ?? DEFAULT_PACKAGING} onChange={(packaging) => setDraft({ ...draft, packaging })} />
+        </div>
+        <div>
+          <button className="btn" disabled={busy || !draft.niche.trim()}>保存频道档案</button>
+        </div>
+      </form>
+    </details>
+  );
+}

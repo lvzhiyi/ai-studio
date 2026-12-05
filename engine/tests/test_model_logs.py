@@ -116,3 +116,70 @@ class ModelLogTests(unittest.TestCase):
         logs = output.getvalue()
         self.assertIn("本地 ComfyUI", logs)
         self.assertIn("t2i_klein", logs)
+
+    def test_remote_video_grant_logs_actual_model_and_metrics(self):
+        import base64
+        import json
+        import tempfile
+        from studio import metrics
+
+        claim = base64.urlsafe_b64encode(json.dumps({
+            "label": "fal · MiniMax H3 Max Turbo",
+            "model": "minimax/h3-max-turbo/image-to-video",
+        }).encode("utf-8")).decode("ascii").rstrip("=")
+        token = f"{claim}.{'a' * 43}"
+        cfg = {
+            "lmstudio": self.cfg,
+            "comfy": {"t2i_profile": "t2i_klein"},
+            "i2v": {"model": "dgrauet/ltx-2.3-mlx-q4", "width": 448, "height": 768},
+        }
+        with patch.dict(os.environ, {"STUDIO_VIDEO_GRANT": token}):
+            cli_out = io.StringIO()
+            with contextlib.redirect_stdout(cli_out), patch.object(cli, "load_config", return_value=cfg), patch.object(
+                cli, "cmd_i2v", return_value=0
+            ):
+                self.assertEqual(cli.main(["i2v", "test.json"]), 0)
+            cli_logs = cli_out.getvalue()
+            self.assertIn("远端 · fal · MiniMax H3 Max Turbo（minimax/h3-max-turbo/image-to-video）", cli_logs)
+            self.assertNotIn("dgrauet/ltx-2.3-mlx-q4", cli_logs)
+
+            i2v_out = io.StringIO()
+            with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(i2v_out), patch(
+                "studio.i2v.make_engine"
+            ) as make_engine:
+                make_engine.return_value.check.return_value = []
+                pipeline._i2v({"shots": []}, Path(tmp), cfg, [], False, None, None)
+            i2v_logs = i2v_out.getvalue()
+            self.assertIn("远端 · fal · MiniMax H3 Max Turbo（minimax/h3-max-turbo/image-to-video）", i2v_logs)
+            self.assertNotIn("dgrauet/ltx-2.3-mlx-q4", i2v_logs)
+            self.assertNotIn("448×768", i2v_logs)
+
+            m = metrics.Metrics("demo", Path("unused-test-project"), cfg)
+            self.assertEqual(m.meta["i2v_model"], "fal · MiniMax H3 Max Turbo（minimax/h3-max-turbo/image-to-video）")
+
+    def test_legacy_grant_without_metadata_falls_back_gracefully(self):
+        from studio import metrics
+
+        cfg = {
+            "lmstudio": self.cfg,
+            "comfy": {"t2i_profile": "t2i_klein"},
+            "i2v": {"model": "dgrauet/ltx-2.3-mlx-q4", "width": 448, "height": 768},
+        }
+        with patch.dict(os.environ, {"STUDIO_VIDEO_GRANT": "test-grant", "STUDIO_TEXT_GRANT": "test-grant"}):
+            cli_out = io.StringIO()
+            with contextlib.redirect_stdout(cli_out), patch.object(cli, "load_config", return_value=cfg), patch.object(
+                cli, "cmd_run", return_value=0
+            ):
+                self.assertEqual(cli.main(["run", "test.json"]), 0)
+            cli_logs = cli_out.getvalue()
+            self.assertIn("模型管理 · 已选远端文字模型", cli_logs)
+            self.assertIn("远端 · 已选远端视频模型", cli_logs)
+
+            llm_out = io.StringIO()
+            with contextlib.redirect_stdout(llm_out), patch.object(llm.urllib.request, "build_opener") as opener:
+                opener.return_value.open.return_value = response()
+                self.assertEqual(llm.chat(self.cfg, MESSAGES), "ok")
+            self.assertIn("已选远端文字模型", llm_out.getvalue())
+
+            m = metrics.Metrics("demo", Path("unused-test-project"), cfg)
+            self.assertEqual(m.meta["i2v_model"], "已选远端视频模型")

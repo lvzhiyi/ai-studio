@@ -3,10 +3,23 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
+from unittest import mock
 
+from PIL import Image
+
+from studio import video
 from studio.metrics import NULL
-from studio.pipeline import _vlog
+from studio.pipeline import _build_vlog_av_prompt, _vlog
+
+
+class _FakeMetrics:
+    def stage(self, _name):
+        return nullcontext()
+
+    def event(self, *_args, **_kwargs):
+        pass
 
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'requires FFmpeg')
@@ -38,6 +51,241 @@ class VlogVideoTest(unittest.TestCase):
                 'ffmpeg', '-v', 'error', '-i', str(final), '-vn', '-t', '1', '-ac', '1', '-f', 's16le', '-',
             ])
             self.assertGreater(max(memoryview(samples).cast('h')), 100)
+
+    def test_extract_last_frame_and_continue_shot_reuses_tail_frame(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            (out / 'clips').mkdir()
+            clip1 = out / 'clips' / '01.mp4'
+            self.make_clip(clip1, 2)
+
+            frame_path = out / 'tail.png'
+            video.extract_last_frame(clip1, frame_path)
+            self.assertTrue(frame_path.is_file())
+            with Image.open(frame_path) as img:
+                self.assertEqual(img.size, (112, 192))
+
+            captured_images: list[Path | None] = []
+
+            class FakeEngine:
+                def check(self):
+                    return []
+
+                def generate(self, image, prompt, frames, dest, seed):
+                    captured_images.append(image)
+                    VlogVideoTest.make_clip(dest, 3)
+                    return {'sec': 0.1, 'peak_gb': None}
+
+            storyboard = {
+                'characters': {},
+                'shots': [
+                    {'id': 1, 'duration': 2, 'transition': 'cut', 'characters': [], 'image': 'shot 1', 'line': ''},
+                    {'id': 2, 'duration': 3, 'transition': 'continue', 'characters': [], 'image': 'shot 2', 'line': ''},
+                ],
+            }
+            config = {'video': {'fps': 24}, 'i2v': {'fps': 24, 'face_check': False}, 'subtitle': {}, 'comfy': {}}
+            with mock.patch('studio.i2v.make_engine', return_value=FakeEngine()), \
+                 mock.patch('studio.pipeline._images') as images_mock, \
+                 mock.patch('studio.pipeline._audio') as audio_mock, \
+                 mock.patch('studio.pipeline._release_memory'):
+                _vlog(storyboard, out, config, _FakeMetrics(), 2, False)
+
+            images_mock.assert_not_called()
+            audio_mock.assert_not_called()
+            expected_still = out / 'images' / '02.png'
+            self.assertTrue(expected_still.is_file())
+            self.assertEqual(captured_images, [expected_still])
+
+            # 上一段视频缺失时回退为常规出图
+            clip1.unlink()
+            (out / 'clips' / '02.mp4').unlink()
+            expected_still.unlink()
+
+            def make_fake_still(single, target_out, *args, **kwargs):
+                (target_out / 'images').mkdir(parents=True, exist_ok=True)
+                Image.new('RGB', (112, 192), (40, 80, 120)).save(target_out / 'images' / '02.png')
+
+            with mock.patch('studio.i2v.make_engine', return_value=FakeEngine()), \
+                 mock.patch('studio.pipeline._images', side_effect=make_fake_still) as fallback_mock, \
+                 mock.patch('studio.pipeline._audio') as fallback_audio_mock, \
+                 mock.patch('studio.pipeline._release_memory'):
+                _vlog(storyboard, out, config, _FakeMetrics(), 2, False)
+            fallback_mock.assert_called_once()
+            fallback_audio_mock.assert_not_called()
+
+    def test_multi_clip_export_applies_audio_fades_with_exact_duration(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            (out / 'clips').mkdir()
+            self.make_clip(out / 'clips' / '01.mp4', 3)
+            self.make_clip(out / 'clips' / '02.mp4', 4)
+            storyboard = {
+                'shots': [
+                    {'id': 1, 'duration': 3, 'line': ''},
+                    {'id': 2, 'duration': 4, 'line': ''},
+                ],
+            }
+            config = {'video': {'fps': 24}, 'subtitle': {}}
+            _vlog(storyboard, out, config, NULL, None, False)
+            final = out / 'preview.mp4'
+            self.assertTrue(final.is_file())
+            probe = subprocess.check_output([
+                'ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type,duration',
+                '-of', 'json', str(final),
+            ])
+            streams = {s['codec_type']: float(s['duration']) for s in json.loads(probe)['streams']}
+            self.assertAlmostEqual(streams['video'], 7.0, places=1)
+            self.assertAlmostEqual(streams['audio'], 7.0, places=1)
+
+    def test_vlog_shot_and_export_keep_native_audio_without_tts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            captured_prompts: list[str] = []
+
+            class FakeEngine:
+                def check(self):
+                    return []
+
+                def generate(self, image, prompt, frames, dest, seed):
+                    captured_prompts.append(prompt)
+                    VlogVideoTest.make_clip(dest, 3)
+                    return {'sec': 0.1, 'peak_gb': None}
+
+            def make_fake_still(single, target_out, *args, **kwargs):
+                (target_out / 'images').mkdir(parents=True, exist_ok=True)
+                Image.new('RGB', (112, 192), (60, 90, 120)).save(target_out / 'images' / '01.png')
+
+            storyboard = {
+                'defaults': {'language': 'zh'},
+                'characters': {
+                    'host': {
+                        'name': '阿林',
+                        'look': '她挺喜欢自己素颜的样子，经过镜子还会倒回来多看两眼。',
+                        'subject_type': 'human',
+                    },
+                },
+                'shots': [
+                    {
+                        'id': 1,
+                        'duration': 3,
+                        'characters': ['host'],
+                        'image': 'Selfie of {host}',
+                        'motion': (
+                            '本期拍摄要求（以本段具体要求为准）：像本人用手机随手记录生活。'
+                            '不额外添加字幕或配乐。\n抬眼看向镜头轻笑。'
+                            '. Ambient sound: 室内安静底噪. Continuity: 昨天买过咖啡'
+                        ),
+                        'line': '早，带你看看今天。',
+                        'emotion': 'relaxed',
+                    },
+                ],
+            }
+            config = {
+                'video': {'fps': 24},
+                'i2v': {'fps': 24, 'face_check': False},
+                'subtitle': {'max_chars': 16},
+                'comfy': {},
+            }
+
+            with mock.patch('studio.i2v.make_engine', return_value=FakeEngine()), \
+                 mock.patch('studio.pipeline._images', side_effect=make_fake_still), \
+                 mock.patch('studio.pipeline._audio') as audio_mock, \
+                 mock.patch('studio.pipeline._release_memory'):
+                _vlog(storyboard, out, config, _FakeMetrics(), 1, False)
+
+            audio_mock.assert_not_called()
+            self.assertFalse((out / 'audio' / '01.wav').exists())
+            self.assertEqual(len(captured_prompts), 1)
+            sent = captured_prompts[0]
+            self.assertIn('早，带你看看今天。', sent)
+            self.assertIn('口型与发音精准同步', sent)
+            self.assertIn('现场环境音：室内安静底噪。', sent)
+            for forbidden in ('素颜', '多看两眼', '字幕', '配乐', '配音', '导演', '本期拍摄要求', 'Continuity', '昨天买过咖啡'):
+                self.assertNotIn(forbidden, sent)
+            clip_samples = subprocess.check_output([
+                'ffmpeg', '-v', 'error', '-i', str(out / 'clips' / '01.mp4'),
+                '-vn', '-t', '1', '-ac', '1', '-f', 's16le', '-',
+            ])
+            self.assertGreater(max(memoryview(clip_samples).cast('h')), 100)
+
+            _vlog(storyboard, out, config, _FakeMetrics(), None, False)
+            final = out / 'preview.mp4'
+            self.assertTrue(final.is_file())
+            self.assertIn('早，带你看看今天', (out / 'subtitles.srt').read_text(encoding='utf-8'))
+            final_samples = subprocess.check_output([
+                'ffmpeg', '-v', 'error', '-i', str(final),
+                '-vn', '-t', '1', '-ac', '1', '-f', 's16le', '-',
+            ])
+            self.assertGreater(max(memoryview(final_samples).cast('h')), 100)
+
+    def test_vlog_av_prompt_variants(self):
+        zh_short = _build_vlog_av_prompt(
+            {'characters': ['host'], 'motion': '看向镜头微笑', 'line': '大家好', 'emotion': '开心'},
+            {'defaults': {'language': 'zh'}, 'characters': {'host': {'subject_type': 'human', 'look': '长发'}}},
+            duration=3,
+        )
+        self.assertIn('自然张嘴清晰说话，口型与发音精准同步', zh_short)
+        self.assertIn('语气开心', zh_short)
+        self.assertNotIn('先安静完成动作', zh_short)
+        self.assertNotIn('长发', zh_short)
+
+        zh_long_pause = _build_vlog_av_prompt(
+            {
+                'characters': ['host'],
+                'image': 'Selfie of {host}',
+                'motion': '本期拍摄要求（以本段具体要求为准）：自然手持。不额外添加字幕或配乐。\n摸一下口袋，举起钥匙看一眼。. Ambient sound: 钥匙轻响',
+                'line': '找半天，原来一直在我手里。',
+            },
+            {
+                'defaults': {'language': 'zh'},
+                'characters': {'host': {'subject_type': 'human', 'look': '喜欢自己素颜的样子'}},
+            },
+            duration=10,
+        )
+        self.assertIn('先安静完成动作', zh_long_pause)
+        self.assertIn('开口前后均保持闭嘴与自然表情留白', zh_long_pause)
+        self.assertIn('现场环境音：钥匙轻响。', zh_long_pause)
+        self.assertNotIn('素颜', zh_long_pause)
+        self.assertNotIn('字幕', zh_long_pause)
+
+        zh_animal = _build_vlog_av_prompt(
+            {'characters': ['host'], 'motion': '蹲在空猫碗旁', 'line': '猫碗空了'},
+            {'defaults': {'language': 'zh'}, 'characters': {'host': {'subject_type': 'animal'}}},
+            duration=4,
+        )
+        self.assertIn('保持闭嘴', zh_animal)
+        self.assertIn('第一人称旁白', zh_animal)
+
+        en_short = _build_vlog_av_prompt(
+            {'characters': ['host'], 'motion': 'Smiles warmly', 'line': 'Good morning!', 'emotion': 'warm'},
+            {'defaults': {'language': 'en'}, 'characters': {'host': {'subject_type': 'human'}}},
+            duration=3,
+        )
+        self.assertIn('synced lip movement in a warm tone', en_short)
+        self.assertNotIn('performs the action quietly first', en_short)
+
+        en_long = _build_vlog_av_prompt(
+            {'characters': ['host'], 'motion': 'Checks pocket then smiles', 'line': 'Found my keys!'},
+            {'defaults': {'language': 'en'}, 'characters': {'host': {'subject_type': 'human'}}},
+            duration=10,
+        )
+        self.assertIn('performs the action quietly first', en_long)
+        self.assertIn('quiet pause', en_long)
+
+        silent = _build_vlog_av_prompt(
+            {'characters': ['host'], 'motion': 'Looking out window', 'line': ''},
+            {'defaults': {'language': 'zh'}, 'characters': {'host': {'subject_type': 'human'}}},
+            duration=4,
+        )
+        self.assertIn('全程保持安静，人物闭嘴', silent)
+
+        no_img = _build_vlog_av_prompt(
+            {'characters': ['host'], 'image': 'Sunny balcony of {host}', 'motion': 'Slow pan', 'line': '早安'},
+            {'defaults': {'language': 'zh'}, 'characters': {'host': {'subject_type': 'human', 'look': 'young woman'}}},
+            no_image=True,
+            duration=4,
+        )
+        self.assertIn('Sunny balcony of young woman', no_img)
 
     @staticmethod
     def make_clip(path: Path, seconds: int) -> None:
