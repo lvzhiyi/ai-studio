@@ -4,6 +4,16 @@
     "voice": "Serena",
     "language": "zh"
   },
+  "packaging": {
+    "hardSubtitles": true,
+    "safeZone": "universal",
+    "subtitleStyle": "pill",
+    "bgmPreset": "warm_lofi",
+    "bgmVolume": 0.18,
+    "bgmDucking": true,
+    "generateCover": true,
+    "coverTitle": "钥匙一直在手里"
+  },
   "characters": {
     "host": {
       "name": "林霞",
@@ -21,7 +31,7 @@
       "characters": [
         "host"
       ],
-      "image": "Vertical smartphone front-camera selfie of {host}, natural expression. 公寓玄关，柔和的窗光，竖屏固定机位。. 沿用首帧的发型和上衣，手里的钥匙不遮脸。. 保持正脸，摸一下口袋，听到钥匙轻响，举起钥匙看一眼，抬眼对镜头轻笑。",
+      "image": "Vertical smartphone front-camera selfie of {host}, natural expression. 酒店玄关，柔和的窗光，竖屏固定机位。酒店（酒店式一室一厅）. 沿用首帧的发型和上衣，手里的钥匙不遮脸。. 保持正脸，摸一下口袋，听到钥匙轻响，举起钥匙看一眼，抬眼对镜头轻笑。",
       "motion": "像本人用手机随手记录生活。保留现场光线和自然肤质；手持时允许轻微晃动，说话时可以停顿、移开视线。不额外添加字幕或配乐。 保持正脸，摸一下口袋，听到钥匙轻响，举起钥匙看一眼，抬眼对镜头轻笑。. Ambient sound: 室内底噪，钥匙轻碰一声。",
       "line": "找半天，原来一直在我手里。",
       "emotion": ""
@@ -39,16 +49,5 @@
       "line": "这回拿稳了，可以出门了。",
       "emotion": ""
     }
-  ],
-  "packaging": {
-    "hard_subtitles": true,
-    "safe_zone": "universal",
-    "subtitle_style": "pill",
-    "bgm_preset": "warm_lofi",
-    "bgm_volume": 0.18,
-    "bgm_ducking": true,
-    "generate_cover": true,
-    "cover_title": "钥匙一直在手里",
-    "cover_subtitle": ""
-  }
+  ]
 }

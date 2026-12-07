@@ -42,13 +42,20 @@ export class WorkspaceController {
   constructor(private readonly store: RunStore, private readonly config: ConfigService, private readonly adapter: StudioEngineAdapter) {}
 
   @Post('api/local-model-jobs')
-  submitLocal(@Body() body: { kind?: unknown; options?: { only?: unknown; i2v?: unknown } }) {
+  async submitLocal(@Body() body: { kind?: unknown; options?: { only?: unknown; i2v?: unknown } }) {
     if (managedMode()) throw new NotFoundException();
     const kinds: Array<'text' | 'image' | 'video'> = [];
     const only = body?.options?.only;
     if (['image', 'cast', 'qa', 'calibrate'].includes(String(body?.kind)) || (body?.kind === 'run' && (!only || only === 'images'))) kinds.push('image');
     if (body?.kind === 'i2v' || (body?.kind === 'run' && (only === 'i2v' || (!only && body.options?.i2v)))) kinds.push('video');
     if (['plan', 'qa', 'calibrate'].includes(String(body?.kind)) || (body?.kind === 'run' && (!only || only === 'images'))) kinds.push('text');
+    if (body.kind === 'image' && body.options && 'reference' in body.options) {
+      const response = await this.engine('/api/jobs', { method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...this.adapter.mediaHeaders('local', 'image') },
+        body: JSON.stringify(body),
+      }, true);
+      return response.json();
+    }
     return this.json('/api/jobs', 'POST', body, this.adapter.mediaHeaders('local', ...kinds));
   }
 
@@ -132,14 +139,92 @@ export class WorkspaceController {
 
   @Post('api/characters/local/:id/portrait-reference')
   @Throttle({ default: { limit: 8, ttl: 60_000 } })
-  referencePortrait(@Req() req: StudioRequest, @Param('id') id: string, @Query('view') view?: string) {
-    return this.uploadImage(req, `${this.characterPath(req, id)}/portrait-reference${portraitQuery(view)}`, 'POST');
+  async referencePortrait(@Req() req: StudioRequest, @Param('id') id: string, @Query('view') view?: string) {
+    const contentType = (req.get('content-type') ?? '').split(';', 1)[0].trim().toLowerCase();
+    const targetPath = `${this.characterPath(req, id)}/portrait-reference${portraitQuery(view)}`;
+    if (contentType === 'application/json') {
+      const body = req.body as Record<string, unknown> | undefined;
+      const refId = body && typeof body === 'object' && !Array.isArray(body) && typeof body.refId === 'string'
+        ? body.refId.trim()
+        : '';
+      if (!refId || refId.length > 200) throw new BadRequestException('请选择有效的人物参考图');
+      const response = await this.engine(targetPath, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...this.adapter.mediaHeaders(this.scope(req), 'image') },
+        body: JSON.stringify({ refId }),
+      }, 'ref');
+      return response.json();
+    }
+    return this.uploadImage(req, targetPath, 'POST');
+  }
+
+  @Get('api/character-refs')
+  characterRefs(
+    @Req() req: StudioRequest,
+    @Query('category') category?: string,
+    @Query('q') q?: string,
+    @Query('offset') offset?: string,
+    @Query('limit') limit?: string,
+  ) {
+    this.scope(req);
+    const search = new URLSearchParams();
+    if (category) search.set('category', category);
+    if (q) search.set('q', q);
+    if (offset !== undefined && /^\d+$/.test(offset)) search.set('offset', offset);
+    if (limit !== undefined && /^\d+$/.test(limit)) search.set('limit', limit);
+    const qs = search.toString();
+    return this.json(`/api/character-refs${qs ? `?${qs}` : ''}`);
+  }
+
+  @Get('api/character-refs/image')
+  @Throttle({ default: { limit: 600, ttl: 60_000 } })
+  async characterRefImage(
+    @Req() req: StudioRequest,
+    @Res() res: Response,
+    @Query('id') rawId?: string,
+    @Query('thumb') thumb?: string,
+  ) {
+    this.scope(req);
+    const id = typeof rawId === 'string' ? rawId.trim() : '';
+    if (!id || id.length > 200) throw new BadRequestException('缺少有效的人物参考图 ID');
+    const search = new URLSearchParams({ id });
+    if (thumb === '1' || thumb === 'true') search.set('thumb', '1');
+    const abort = new AbortController();
+    const onClose = () => abort.abort();
+    res.once('close', onClose);
+    const timeout = setTimeout(onClose, 15_000);
+    try {
+      const upstream = await this.engine(`/api/character-refs/image?${search.toString()}`, {
+        method: 'GET',
+        signal: abort.signal,
+      });
+      clearTimeout(timeout);
+      res.status(upstream.status);
+      res.setHeader('Content-Type', upstream.headers.get('content-type') || 'image/jpeg');
+      res.setHeader('Cache-Control', 'private, max-age=86400');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      const len = upstream.headers.get('content-length');
+      if (len) res.setHeader('Content-Length', len);
+      if (!upstream.body) res.end();
+      else await pipeline(Readable.fromWeb(upstream.body), res, { signal: abort.signal });
+    } catch (error) {
+      if (!res.destroyed && !res.headersSent) throw error;
+    } finally {
+      clearTimeout(timeout);
+      res.off('close', onClose);
+    }
   }
 
   @Put('api/characters/local/:id/portrait-upload')
   @Throttle({ default: { limit: 12, ttl: 60_000 } })
   uploadPortrait(@Req() req: StudioRequest, @Param('id') id: string, @Query('view') view?: string) {
     return this.uploadImage(req, `${this.characterPath(req, id)}/portrait-upload${portraitQuery(view)}`, 'PUT');
+  }
+
+  @Delete('api/characters/local/:id/portraits/:view')
+  deletePortrait(@Req() req: StudioRequest, @Param('id') id: string, @Param('view') view: string) {
+    if (view !== 'half' && !PORTRAIT_VIEWS.includes(view)) throw new BadRequestException('无效的定妆照角度');
+    return this.json(`${this.characterPath(req, id)}/portraits/${view}`, 'DELETE');
   }
 
   @Put('api/assets/local/scenes/:id/image')
@@ -356,7 +441,7 @@ export class WorkspaceController {
     return response.json() as Promise<T>;
   }
 
-  private async engine(path: string, init?: RequestInit, uploadKind: false | true | 'audio' = false): Promise<globalThis.Response> {
+  private async engine(path: string, init?: RequestInit, uploadKind: false | true | 'audio' | 'ref' = false): Promise<globalThis.Response> {
     const base = this.config.get('ENGINE_BASE_URL', 'http://127.0.0.1:8780').replace(/\/+$/, '');
     let response: globalThis.Response;
     try {
@@ -368,6 +453,10 @@ export class WorkspaceController {
     if (uploadKind === true && response.status === 400) {
       await response.body?.cancel();
       throw new BadRequestException('无法读取参考图，请上传最长边不超过 4096 像素的静态 PNG、JPEG 或 WebP 图片');
+    }
+    if (uploadKind === 'ref' && (response.status === 400 || response.status === 422)) {
+      const payload = await response.json().catch(() => null) as { error?: unknown } | null;
+      throw new BadRequestException(typeof payload?.error === 'string' && payload.error ? payload.error : '人物参考图无效或出图服务未启用参考图工作流');
     }
     if (uploadKind === 'audio' && response.status === 400) {
       const payload = await response.json().catch(() => null) as { error?: unknown } | null;

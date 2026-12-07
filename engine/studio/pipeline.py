@@ -6,13 +6,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import packaging, remote_media, storyboard as sbmod
+from . import dialogue_check, packaging, remote_media, storyboard as sbmod
 from . import subtitle, vc, video
 from .artifacts import artifact_path
 from .comfy import make_image
@@ -85,23 +86,26 @@ def _vlog(sb: dict, out: Path, cfg: dict, m, shot_id: int | None, redo: bool) ->
         single = {**sb, 'shots': [shot], 'characters': {cid: sb['characters'][cid] for cid in shot['characters']}}
         cfg = {**cfg, 'qa': {**cfg.get('qa', {}), 'cast_angles': False}}
         opening = out / 'opening' / 'selected.png'
-        no_image = (opening.parent / 'no-image').exists() and not opening.is_file()
-        if no_image:
-            from .remote_media import enabled
-            if enabled('video'):
-                raise ValueError('当前远端视频接口要求首帧。请选择本地 LTX 或为故事设置首帧。')
-        else:
+        explicit_no_image = (opening.parent / 'no-image').exists() and not opening.is_file()
+        has_opening = (shot_idx == 0 and opening.is_file())
+        prev_clip = out / 'clips' / f"{sbmod.shot_name(sb['shots'][shot_idx - 1])}.mp4" if shot_idx > 0 else None
+        is_continue = (shot_idx > 0 and shot.get('transition') == 'continue' and prev_clip is not None and prev_clip.is_file())
+        no_image = (
+            not has_opening
+            and not is_continue
+            and (explicit_no_image or bool(shot.get('scene_asset_id')) or remote_media.supports_reference('video'))
+        )
+        if not no_image:
             with m.stage('images'):
                 name = sbmod.shot_name(shot)
                 target = out / 'images' / f'{name}.png'
-                if shot_idx == 0 and opening.is_file():
+                if has_opening:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     with artifact_path(target) as temp:
                         shutil.copyfile(opening, temp)
                 elif shot_idx > 0 and shot.get('transition') == 'continue':
                     prev_name = sbmod.shot_name(sb['shots'][shot_idx - 1])
-                    prev_clip = out / 'clips' / f'{prev_name}.mp4'
-                    if prev_clip.is_file():
+                    if prev_clip is not None and prev_clip.is_file():
                         target.parent.mkdir(parents=True, exist_ok=True)
                         with artifact_path(target) as temp:
                             video.extract_last_frame(prev_clip, temp)
@@ -432,6 +436,10 @@ def _build_vlog_av_prompt(
     duration: float | None = None,
 ) -> str:
     """为 Vlog 音画一体生成构造干净的动作、口型同步与留白提示词。"""
+    # Studio submits the same final text used for copying and script exports.
+    # Older standalone CLI storyboards have no submitted prompt.
+    if prompt := os.environ.get('STUDIO_VLOG_SHOT_PROMPT'):
+        return prompt
     from . import i2v
 
     lang = sb.get("defaults", {}).get("language", "zh")
@@ -534,7 +542,7 @@ def _i2v(sb: dict, out: Path, cfg: dict, timeline: list[dict], force: bool, m, s
     if problems:
         raise i2v.I2VError("；".join(problems))
     clips = out / "clips"
-    clips.mkdir(exist_ok=True)
+    clips.mkdir(parents=True, exist_ok=True)
     dur = {t["name"]: t["duration"] for t in timeline}
     fps, max_frames = int(icfg.get("fps", 24)), int(icfg.get("max_frames", 121))
 
@@ -559,7 +567,8 @@ def _i2v(sb: dict, out: Path, cfg: dict, timeline: list[dict], force: bool, m, s
                 _log(f'  镜头 {name} 的已有片段不可用，重新生成')
         todo.append(s)
     if remote_media.enabled("video"):
-        _log(f"图生视频：{len(todo)} 个镜头待生成（远端 · {remote_media.describe('video') or '已选远端视频模型'}）")
+        mode = '文生视频' if no_image else '图生视频'
+        _log(f"{mode}：{len(todo)} 个镜头待生成（远端 · {remote_media.describe('video') or '已选远端视频模型'}）")
     else:
         _log(f"图生视频：{len(todo)} 个镜头待生成（本地 · {icfg.get('model')}，{icfg.get('width', 448)}×{icfg.get('height', 768)}）")
     if not todo:
@@ -585,19 +594,83 @@ def _i2v(sb: dict, out: Path, cfg: dict, timeline: list[dict], force: bool, m, s
         frames = i2v.frames_for(dur.get(name, 2.0), fps, max_frames)
         seed = int(icfg.get("seed") or s.get("seed") or 42)  # --seed 覆盖 > 镜头自己的 seed > 42
         if strict:
-            prompt = _build_vlog_av_prompt(s, sb, no_image=no_image, duration=dur.get(name))
+            prompt = dialogue_check.sanitize_video_prompt(
+                _build_vlog_av_prompt(s, sb, no_image=no_image, duration=dur.get(name))
+            )
         else:
             prompt = i2v.build_prompt(s, sb['characters'])
+        role_ref = None
+        scene_ref = None
+        if strict and s.get('scene_asset_id'):
+            from .web.assets import folder
+            owner = remote_media.grant_meta('video').get('owner')
+            if not isinstance(engine, remote_media.RemoteVideo) or not owner:
+                raise ValueError('当前模型未接入场景参考图，请选 H3 或解除本段场景绑定。')
+            scene_ref = folder(owner, 'scenes', s['scene_asset_id']) / 'image.png'
+            if not scene_ref.is_file():
+                raise ValueError('绑定的场景没有图片，请先在资产库上传或生成场景图。')
+        if strict and (no_image or scene_ref) and s['characters']:
+            cid = s['characters'][0]
+            ref = sb['characters'][cid].get('ref')
+            if not ref:
+                raise ValueError('出镜角色没有绑定定妆照，请补充角色定妆照或设置开场画面。')
+            owner = remote_media.grant_meta('video').get('owner')
+            if not isinstance(engine, remote_media.RemoteVideo):
+                raise ValueError('当前本地模型不能单独参考定妆照。请在开场画面中点击「生成首帧」，再生成视频。')
+            match = re.fullmatch(r'output/_characters/(local|[a-f0-9]{64})/[a-f0-9]{32}/portrait\.png', ref)
+            if not match or match[1] != owner or not (ROOT / ref).is_file():
+                raise ValueError('没有找到本角色库的定妆照，请检查角色或生成开场首帧。')
+            role_ref = ROOT / ref
+        if strict and (scene_ref or role_ref) and '@Image1' not in prompt:
+            lang = sb.get('defaults', {}).get('language', 'zh')
+            if scene_ref and role_ref:
+                ref_prefix = (
+                    '@Image1 is the character portrait reference; strictly preserve facial features, hairstyle, and appearance. '
+                    '@Image2 is the scene reference; preserve spatial layout, furnishings, materials, and lighting.'
+                    if lang == 'en'
+                    else '@Image1 为出镜人物定妆照参考，严格保持面部特征、发型与外貌一致；@Image2 为场景参考图，保持空间布局、陈设、材质与光线一致。'
+                )
+            elif scene_ref:
+                ref_prefix = (
+                    '@Image1 is the scene reference; preserve spatial layout, furnishings, materials, and lighting.'
+                    if lang == 'en'
+                    else '@Image1 为场景参考图，保持空间布局、陈设、材质与光线一致。'
+                )
+            else:
+                ref_prefix = (
+                    '@Image1 is the character portrait reference; strictly preserve facial features, hairstyle, and appearance.'
+                    if lang == 'en'
+                    else '@Image1 为出镜人物定妆照参考，严格保持面部特征、发型与外貌一致。'
+                )
+            prompt = f'{ref_prefix}\n{prompt}'
+        # H3 target_audio_url replaces the soundtrack; it does not promise lip sync.
         with artifact_path(clip) as temp:
-            r = engine.generate(None if no_image else img, prompt, frames, temp, seed=seed)
+            if scene_ref:
+                _log(f'镜头 {name}：使用绑定的场景参考图' + ('与角色定妆照' if role_ref else ''))
+                r = engine.generate_scene(None if no_image else img, role_ref, scene_ref, prompt, frames, temp, seed)
+            elif role_ref:
+                _log(f'镜头 {name}：使用角色定妆照作为人物参考，不指定首帧')
+                r = engine.generate(role_ref, prompt, frames, temp, seed=seed, character_reference=True)
+            else:
+                r = engine.generate(None if no_image else img, prompt, frames, temp, seed=seed)
             if strict:
                 video.require_video_duration(temp, dur[name])
         ev = {"shot": name, "sec": r["sec"], "frames": frames, "video_sec": round(frames / fps, 2), "seed": seed,
               "peak_gb": r["peak_gb"], "motion": bool(s.get("motion"))}
+        if strict:
+            try:
+                sc_info = dialogue_check.check_media_dialogue(
+                    clip, s.get("line") or "", lang=sb.get("defaults", {}).get("language", "zh")
+                )
+            except Exception as e:
+                sc_info = {"status": "error", "error": f"{type(e).__name__}: {str(e)[:120]}"}
+            ev["speech_check"] = sc_info
+            if sc_info.get("status") == "warn":
+                _log(f"  ⚠ 镜头 {name} 台词检测异常（{sc_info.get('reason')}，预计 {sc_info.get('expected_sec')}s / 实测 {sc_info.get('active_sec')}s）")
         vc_msg = ""
         if strict:
             try:
-                vc_info = vc.unify_clip_voice(clip, s, sb, cfg)
+                vc_info = vc.unify_clip_voice(clip, s, sb, cfg, overwrite_backup=True)
             except Exception as e:
                 vc_info = {"status": "failed", "error": f"{type(e).__name__}: {str(e)[:120]}"}
                 _log(f"  ⚠ 镜头 {name} 音色统一失败（已保留原声）：{vc_info['error']}")

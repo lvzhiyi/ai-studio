@@ -94,6 +94,9 @@ export function Models() {
             <p><label>模型 <Input value={model || provider?.model || ''} readOnly={provider?.fixed} required maxLength={160}
               onChange={event => setModel(event.target.value)} /></label></p>
             {provider?.id === 'gptImage' && <p className="muted">使用 OpenAI 官方 API Key。已有参考图会随任务发送给 OpenAI。</p>}
+            {(provider?.id === 'seedream' || provider?.id === 'klingImage' || provider?.id === 'nanoBanana') && (
+              <p className="muted">使用 fal.ai API Key（可与 fal 视频模型共用同一密钥）。已有参考图会上传至 fal 存储用于本次生成。</p>
+            )}
             <p><label>名称（选填） <Input value={name} maxLength={60} onChange={event => setName(event.target.value)} /></label></p>
             <p><label>API Key <Input.Password required autoComplete="new-password" spellCheck={false} value={apiKey} maxLength={512}
               onChange={event => setApiKey(event.target.value)} /></label></p>

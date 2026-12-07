@@ -36,11 +36,21 @@ def cmd_check(cfg: dict, _args) -> int:
 
 
 def cmd_image(cfg: dict, args) -> int:
-    from .comfy import make_image
+    import os
+    from .comfy import make_editor, make_image
 
     out = ROOT / "output" / "_quick" / f"{time.strftime('%Y%m%d-%H%M%S')}.png"
     t0 = time.time()
-    make_image(cfg["comfy"]).generate(args.prompt, out, seed=args.seed)
+    if args.with_reference:
+        ref = os.environ.get('STUDIO_QUICK_REFERENCE')
+        if not ref or not Path(ref).is_file():
+            raise ValueError('参考图不存在，请重新选择图片')
+        editor = make_editor(cfg['comfy'])
+        if editor is None:
+            raise ValueError('图片模型未启用参考图工作流')
+        editor.generate(args.prompt, out, seed=args.seed, ref_image=Path(ref))
+    else:
+        make_image(cfg['comfy']).generate(args.prompt, out, seed=args.seed)
     print(f"✅ {out}（用时 {time.time() - t0:.0f}s）")
     return 0
 
@@ -254,6 +264,34 @@ def cmd_opening(cfg, args):
     return 0
 
 
+def cmd_dance_frame(cfg: dict, args) -> int:
+    from .dance_clone import generate_dance_frame
+
+    generate_dance_frame(cfg, args.scope, args.id, args.track)
+    return 0
+
+
+def cmd_dance_motion(cfg: dict, args) -> int:
+    from .dance_clone import run_motion_control
+
+    run_motion_control(cfg, args.scope, args.id, args.track)
+    return 0
+
+
+def cmd_dance_compose(cfg: dict, args) -> int:
+    from .dance_clone import compose_dance_video
+
+    compose_dance_video(cfg, args.scope, args.id)
+    return 0
+
+
+def cmd_dance_pool_import(_cfg: dict, args) -> int:
+    from .dance_pool import run_url_import_batch
+
+    run_url_import_batch(args.scope, args.batch_id)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="studio", description="本地 AI 短剧生产线")
     p.add_argument("--llm-mode", choices=["local", "cloud", "auto"], help="拆分镜/看图：仅本地、仅云端或自动兜底")
@@ -264,6 +302,7 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("image", help="出一张图")
     s.add_argument("prompt")
     s.add_argument("--seed", type=int)
+    s.add_argument('--with-reference', action='store_true', help=argparse.SUPPRESS)
 
     s = sub.add_parser("plan", help="剧本 → 分镜表（本地优先，可选云端兜底）")
     s.add_argument("script", help="剧本文本文件")
@@ -319,6 +358,24 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser('vlog-opening', help='生成故事首帧').add_argument('file')
 
+    s = sub.add_parser('dance-frame', help='生成动作复刻首帧')
+    s.add_argument('scope')
+    s.add_argument('id')
+    s.add_argument('track', nargs='?', choices=['a'], default='a')
+
+    s = sub.add_parser('dance-motion', help='执行远端动作驱动生成')
+    s.add_argument('scope')
+    s.add_argument('id')
+    s.add_argument('track', nargs='?', choices=['a'], default='a')
+
+    s = sub.add_parser('dance-compose', help='合成单轨舞蹈视频')
+    s.add_argument('scope')
+    s.add_argument('id')
+
+    s = sub.add_parser('dance-pool-import', help='批量拉取并筛选参考视频')
+    s.add_argument('scope')
+    s.add_argument('batch_id')
+
     s = sub.add_parser("runs", help="查看运行历史（耗时、通过率）")
     s.add_argument("--project", help="只看某个项目（分镜表里的 title）")
     s.add_argument("-n", type=int, default=15, help="显示最近几次")
@@ -364,7 +421,10 @@ def main(argv: list[str] | None = None) -> int:
     handler = {"check": cmd_check, "image": cmd_image, "plan": cmd_plan, "import": cmd_import, "run": cmd_run,
                "cast": cmd_cast, "qa": cmd_qa, "calibrate": cmd_calibrate, "label": cmd_label, "runs": cmd_runs,
                "i2v": cmd_i2v, "web": cmd_web, 'character': cmd_character,
-               'voice-sample': cmd_voice_sample, 'voice-design': cmd_voice_design, 'scene-image': cmd_scene_image, 'vlog-opening': cmd_opening}[args.cmd]
+               'voice-sample': cmd_voice_sample, 'voice-design': cmd_voice_design, 'scene-image': cmd_scene_image,
+               'vlog-opening': cmd_opening, 'dance-frame': cmd_dance_frame,
+               'dance-motion': cmd_dance_motion, 'dance-compose': cmd_dance_compose,
+               'dance-pool-import': cmd_dance_pool_import}[args.cmd]
     try:
         return handler(cfg, args)
     except KeyboardInterrupt:

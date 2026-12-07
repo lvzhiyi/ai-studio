@@ -85,6 +85,7 @@ export interface Character {
 }
 
 export interface Beat {
+  sceneAssetId?: string;
   type: 'selfie' | 'pov' | 'third_person' | 'closeup';
   seconds: number;
   transition?: BeatTransition;

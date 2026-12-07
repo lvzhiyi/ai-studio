@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 from .artifacts import artifact_path
+import hashlib
 import json
 import struct
 import zlib
@@ -92,7 +93,14 @@ class ComfyClient:
                 problems.append(f"config.toml 里 {key} = {node!r}，但工作流里没有这个节点")
         return problems
 
-    def _build(self, prompt: str, seed: int | None, ref_name: str | None = None) -> dict:
+    def _build(
+        self,
+        prompt: str,
+        seed: int | None,
+        ref_name: str | None = None,
+        ref_names: list[str] | None = None,
+        size: tuple[int, int] | None = None,
+    ) -> dict:
         wf = copy.deepcopy(self.workflow)
         node = wf[self.cfg["prompt_node"]]["inputs"]
         for key in ("value", "text", "prompt"):
@@ -110,10 +118,16 @@ class ComfyClient:
         if res_node in wf and "aspect_ratio" in wf[res_node]["inputs"] and self.cfg.get("aspect_ratio"):
             wf[res_node]["inputs"]["aspect_ratio"] = self.cfg["aspect_ratio"]
 
+        names = list(ref_names) if ref_names is not None else ([ref_name] if ref_name else [])
         if self.profile == "edit":
-            if not ref_name:
+            if not names:
                 raise ComfyError("编辑模式需要参考图")
-            wf[self.cfg["image_node"]]["inputs"]["image"] = ref_name
+            base_image_node = self.cfg["image_node"]
+            wf[base_image_node]["inputs"]["image"] = names[0]
+            if len(names) > 1:
+                _attach_extra_refs(wf, base_image_node, names[1:])
+        if size is not None:
+            _apply_output_size(wf, size)
         return wf
 
     def upload_image(self, path: Path) -> str:
@@ -122,7 +136,8 @@ class ComfyClient:
         if key in self._uploaded:
             return self._uploaded[key]
         boundary = uuid.uuid4().hex
-        name = f"ai-tools_{path.stem}_{path.stat().st_mtime_ns % 10**8}{path.suffix}"
+        path_hash = hashlib.sha1(str(path.resolve()).encode("utf-8")).hexdigest()[:10]
+        name = f"ai-tools_{path_hash}_{path.stat().st_mtime_ns % 10**8}{path.suffix}"
         body = b"".join([
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{name}\"\r\n"
             f"Content-Type: image/png\r\n\r\n".encode(), path.read_bytes(), b"\r\n",
@@ -140,20 +155,41 @@ class ComfyClient:
         self._uploaded[key] = uploaded
         return uploaded
 
-    def generate(self, prompt: str, out_path: Path, seed: int | None = None, retries: int = 1,
-                 ref_image: Path | None = None) -> Path:
-        """出一张图并保存到 out_path；ref_image 是参考图（编辑模式）。纯黑图（数值算崩了）会换 seed 重画。"""
-        ref_name = self.upload_image(ref_image) if ref_image else None
+    def generate(
+        self,
+        prompt: str,
+        out_path: Path,
+        seed: int | None = None,
+        retries: int = 1,
+        ref_image: Path | None = None,
+        ref_images: list[Path] | None = None,
+        size: tuple[int, int] | None = None,
+    ) -> Path:
+        """出一张图并保存到 out_path；支持单张 ref_image 或多张 ref_images（编辑模式）。纯黑图会换 seed 重画。"""
+        paths = [p for p in ref_images if p is not None] if ref_images is not None else ([ref_image] if ref_image else [])
+        ref_names = [self.upload_image(p) for p in paths]
         for attempt in range(retries + 1):
-            path = self._generate_once(prompt, out_path, seed if attempt == 0 else None, ref_name)
+            path = self._generate_once(prompt, out_path, seed if attempt == 0 else None, ref_names=ref_names, size=size)
             if not is_black_png(path.read_bytes()):
                 return path
             print(f"  ⚠️ 出了一张纯黑图（第 {attempt + 1} 次），换个 seed 重画", flush=True)
         path.unlink(missing_ok=True)
         raise ComfyError("连续出纯黑图：通常是尺寸不合适或内存不足，检查分辨率是否为 64 的倍数、关掉 LM Studio 再试")
 
-    def _generate_once(self, prompt: str, out_path: Path, seed: int | None, ref_name: str | None = None) -> Path:
-        wf = self._build(prompt, seed, ref_name)
+    def _generate_once(
+        self,
+        prompt: str,
+        out_path: Path,
+        seed: int | None,
+        ref_name: str | None = None,
+        ref_names: list[str] | None = None,
+        size: tuple[int, int] | None = None,
+    ) -> Path:
+        names = list(ref_names) if ref_names is not None else ([ref_name] if ref_name else [])
+        wf = self._build(prompt, seed, ref_names=names, size=size)
+        from .prompt_trace import record
+        trace_label = f'ComfyUI · {self.profile}（{len(names)} 图参考）' if len(names) > 1 else f'ComfyUI · {self.profile}'
+        record('图片生成', trace_label, prompt)
         res = self._request("POST", "/prompt", {"prompt": wf, "client_id": self.client_id})
         if not isinstance(res, dict) or "prompt_id" not in res:
             raise ComfyError(f"提交任务失败：{res}")
@@ -192,6 +228,109 @@ class ComfyClient:
         with artifact_path(out_path) as temp:
             temp.write_bytes(data)
         return out_path
+
+
+def _attach_extra_refs(wf: dict, base_image_node: str, extra_ref_names: list[str]) -> None:
+    """Dynamically chain extra LoadImage -> Scale -> VAEEncode -> ReferenceLatent nodes for multi-ref FLUX.2 Klein."""
+    scale_id = next(
+        (
+            nid for nid, node in wf.items()
+            if node.get("class_type") == "ImageScaleToTotalPixels"
+            and node.get("inputs", {}).get("image") == [base_image_node, 0]
+        ),
+        None,
+    )
+    pixel_src = [scale_id, 0] if scale_id else [base_image_node, 0]
+    base_vae_id = next(
+        (
+            nid for nid, node in wf.items()
+            if node.get("class_type") == "VAEEncode" and node.get("inputs", {}).get("pixels") == pixel_src
+        ),
+        None,
+    )
+    if base_vae_id is None and scale_id is not None:
+        base_vae_id = next(
+            (
+                nid for nid, node in wf.items()
+                if node.get("class_type") == "VAEEncode"
+                and node.get("inputs", {}).get("pixels") == [base_image_node, 0]
+            ),
+            None,
+        )
+    if base_vae_id is None:
+        raise ComfyError("当前 ComfyUI 编辑工作流不支持多参考图串联（缺少 VAEEncode 节点）")
+
+    vae_link = wf[base_vae_id].get("inputs", {}).get("vae")
+    base_ref_latents = [
+        nid for nid, node in wf.items()
+        if node.get("class_type") == "ReferenceLatent"
+        and node.get("inputs", {}).get("latent") == [base_vae_id, 0]
+    ]
+    if not base_ref_latents:
+        raise ComfyError("当前 ComfyUI 编辑工作流不支持多参考图串联（缺少 ReferenceLatent 节点）")
+
+    tails = {nid: nid for nid in base_ref_latents}
+    created_ids: set[str] = set()
+    scale_template = wf[scale_id] if scale_id else None
+
+    for idx, ref_name in enumerate(extra_ref_names, start=2):
+        load_id = f"multi_load_{idx}"
+        wf[load_id] = {
+            "inputs": {"image": ref_name},
+            "class_type": "LoadImage",
+            "_meta": {"title": f"Load Image #{idx}"},
+        }
+        created_ids.add(load_id)
+
+        if scale_template is not None:
+            s_id = f"multi_scale_{idx}"
+            s_node = copy.deepcopy(scale_template)
+            s_node["inputs"]["image"] = [load_id, 0]
+            wf[s_id] = s_node
+            created_ids.add(s_id)
+            pixels_link = [s_id, 0]
+        else:
+            pixels_link = [load_id, 0]
+
+        vae_id = f"multi_vae_{idx}"
+        wf[vae_id] = {
+            "inputs": {"pixels": pixels_link, "vae": copy.deepcopy(vae_link)},
+            "class_type": "VAEEncode",
+            "_meta": {"title": f"VAE Encode #{idx}"},
+        }
+        created_ids.add(vae_id)
+
+        for base_ref_id in base_ref_latents:
+            ref_id = f"multi_ref_{base_ref_id}_{idx}"
+            ref_node = copy.deepcopy(wf[base_ref_id])
+            ref_node["inputs"]["conditioning"] = [tails[base_ref_id], 0]
+            ref_node["inputs"]["latent"] = [vae_id, 0]
+            wf[ref_id] = ref_node
+            created_ids.add(ref_id)
+            tails[base_ref_id] = ref_id
+
+    for nid, node in wf.items():
+        if nid in created_ids:
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        for key, val in inputs.items():
+            if isinstance(val, list) and len(val) == 2 and val[0] in tails:
+                inputs[key] = [tails[val[0]], val[1]]
+
+
+def _apply_output_size(wf: dict, size: tuple[int, int]) -> None:
+    """Force latent and scheduler dimensions to a fixed size (e.g., 768x1344 for 9:16)."""
+    w, h = int(size[0]), int(size[1])
+    for node in wf.values():
+        if node.get("class_type") in ("EmptyFlux2LatentImage", "EmptySD3LatentImage", "EmptyLatentImage", "Flux2Scheduler"):
+            inputs = node.get("inputs")
+            if isinstance(inputs, dict):
+                if "width" in inputs:
+                    inputs["width"] = w
+                if "height" in inputs:
+                    inputs["height"] = h
 
 
 def make_image(cfg: dict):

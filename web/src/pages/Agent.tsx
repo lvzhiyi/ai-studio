@@ -6,6 +6,7 @@ import { go, href, useJobs } from "../hooks";
 import { StoryboardEditor } from "./StoryboardEditor";
 
 const LAST_RUN = "studio-agent-last-run";
+export const agentLastRunKey = (user?: string) => (user ? `${LAST_RUN}:${user}` : LAST_RUN);
 const FAILURES: Record<string, string> = {
   upstream_error: "分镜模型请求失败，请检查模型服务后重试。",
   invalid_storyboard: "模型没有生成可用的分镜，重试或新建一轮修改故事。",
@@ -20,8 +21,14 @@ const PREVIEW_STATUS = {
 
 export function Agent({ id, user }: { id?: string; user?: string }) {
   return <div className="stack">
-    <header className="page-head"><div><h1>短剧 Agent</h1><div className="muted">提交故事 → 审阅分镜 → 生成带配音的预览</div></div></header>
-    {id ? <Run key={id} id={id} /> : <Create storageKey={user ? `${LAST_RUN}:${user}` : LAST_RUN} />}
+    <header className="page-head">
+      <div>
+        <a href={href("drama")} className="small muted">← 短剧</a>
+        <h1>{id ? "短剧生成任务" : "新建短剧"}</h1>
+        <div className="muted">提交故事 → 审阅分镜 → 生成带配音的预览</div>
+      </div>
+    </header>
+    {id ? <Run key={id} id={id} /> : <Create storageKey={agentLastRunKey(user)} />}
   </div>;
 }
 
@@ -140,14 +147,14 @@ function Run({ id }: { id: string }) {
   return <>
     <section className="card stack tight">
       <div className="row wrap"><h2>{preview ? "预览任务" : "分镜任务"}</h2>
-        {!busy && <a className="btn ghost small" href={href("agent")}>新建一轮</a>}
+        {!busy && <a className="btn ghost small" href={href("agent")}>新建短剧</a>}
       </div>
       <div role="status">{preview ? (preview.status === "succeeded" && !project?.preview ? "任务已结束 · 检查预览" : PREVIEW_STATUS[preview.status]) : draftStatus}
         {preview?.status === "running" && preview.stage ? ` · ${preview.stage}` : ""}
         {preview?.status === "running" && preview.progress ? ` · ${preview.progress.join("/")}` : ""}
       </div>
       {preview?.jobId && <a href={href("jobs", preview.jobId)}>查看任务详情</a>}
-      {run?.status === "succeeded" && <a href={href("p", run.file, "shots")}>打开项目</a>}
+      {run?.status === "succeeded" && <a href={href("p", run.file, "shots")}>打开短剧项目</a>}
       {runError && <ErrorBox error={FAILURES[runError] ?? "任务失败，请检查服务后重试。"} />}
       {(readError || error) && <ErrorBox error={readError || error} onRetry={refreshRun} />}
       {run?.status === "failed" && <button className="btn" disabled={busy} onClick={() => update((signal) => agentApi.retry(id, run.updatedAt, signal))}>重试拆分镜</button>}

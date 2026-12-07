@@ -99,8 +99,10 @@ def profile(scope: str, ident: str) -> dict:
             item['voice_mode'] = voice_asset['mode']
             item['voice_ref'] = voice_asset.get('ref_audio')
             item['voice_ref_text'] = voice_asset.get('ref_text', '')
-            if voice_asset['mode'] == 'builtin' and not item.get('voice'):
+            if voice_asset['mode'] == 'builtin' and voice_asset.get('voice'):
                 item['voice'] = voice_asset['voice']
+                if not item.get('emotion') and voice_asset.get('emotion'):
+                    item['emotion'] = voice_asset['emotion']
         except NotFound:
             pass
     return item

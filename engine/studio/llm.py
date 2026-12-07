@@ -78,6 +78,12 @@ def _request(cfg: dict, messages: list[dict], schema: dict | None, *,
     )
     try:
         opener = urllib.request.build_opener(_NoRedirect()).open if grant else urllib.request.urlopen
+        from .prompt_trace import record
+        for message in messages:
+            content = message.get('content', '')
+            if isinstance(content, list):
+                content = '\n'.join(part['text'] for part in content if part.get('type') == 'text')
+            record(f"文字 / 视觉 · {message['role']}", model, content)
         with opener(req, timeout=300 if grant else min(timeout, float(cfg.get("timeout_sec", timeout)))) as resp:
             data = json.load(resp)
     except urllib.error.HTTPError as e:

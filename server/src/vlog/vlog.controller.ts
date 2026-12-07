@@ -28,6 +28,7 @@ import {
   resolveEpisodePackaging,
   sceneReference,
   scopeOf,
+  shotPrompt,
   segmentModeOf,
   storyCandidates,
   text,
@@ -243,8 +244,12 @@ export class VlogController implements OnModuleInit, OnModuleDestroy {
       const draft = stream
         ? await modelDraft(stream, requested, { segmentMode, maxClipSec })
         : demoDraft(requested, diary, subjectType, project.channel?.language ?? 'zh', segmentMode, maxClipSec);
-      if (!stream && scene) {
-        draft.beats = draft.beats.map((beat) => ({ ...beat, scene: `${scene.name} · ${scene.description}`.slice(0, 240) }));
+      if (scene) {
+        draft.beats = draft.beats.map((beat) => ({
+          ...beat,
+          sceneAssetId: beat.sceneAssetId ?? scene.id,
+          ...(!stream && { scene: `${scene.name} · ${scene.description}`.slice(0, 240) }),
+        }));
       }
       const publishMeta = providedMeta ?? draft.publishMeta;
       const episode = this.store.addEpisode(
@@ -315,10 +320,21 @@ export class VlogController implements OnModuleInit, OnModuleDestroy {
     this.submitting.add(eid);
     try {
       if (episode.render && Object.keys(episode.render.shots).length) {
-        await this.engine.updateVlogOrder(`agent-run-${eid}.json`, renderStoryboard(next, owner, project.channel?.language));
+        const role = await this.role(owner, project.characterId);
+        await this.engine.updateVlogOrder(`agent-run-${eid}.json`, renderStoryboard(next, owner, project.channel?.language, undefined, role));
       }
       return this.store.saveStructure(owner, id, next);
     } finally { this.submitting.delete(eid); }
+  }
+
+  @Post(':id/episodes/:episodeId/prompts')
+  async previewPrompts(@Req() req: StudioRequest, @Param('id') id: string, @Param('episodeId') eid: string, @Body() body: unknown) {
+    const owner = scopeOf(req);
+    const project = this.store.project(owner, id);
+    const saved = this.store.renderEpisode(owner, id, eid);
+    const episode = { ...saved, beats: beats(record(body).beats) };
+    const role = await this.role(owner, project.characterId);
+    return episode.beats.map((_, i) => shotPrompt(episode, i, role, project.channel?.language));
   }
 
   @Put(':id/episodes/:episodeId/shots/:number')
@@ -340,7 +356,8 @@ export class VlogController implements OnModuleInit, OnModuleDestroy {
       if (exported && ['queued', 'running', 'submitting'].includes(exported.status)) throw new ConflictException('本期正在合成');
       this.settleMemory(owner, id, episodeId, render.export, exported?.status);
       const project = this.store.project(owner, id);
-      const shot = renderStoryboard({ ...episode, beats: next }, owner, project.channel?.language).shots[number - 1];
+      const role = await this.role(owner, project.characterId);
+      const shot = renderStoryboard({ ...episode, beats: next }, owner, project.channel?.language, undefined, role).shots[number - 1];
       await this.engine.replaceVlogShot(`agent-run-${episode.id}.json`, shot, AbortSignal.timeout(30_000));
       return this.store.saveRetake(owner, id, episodeId, number, next[number - 1]);
     } catch (error) {
@@ -381,7 +398,8 @@ export class VlogController implements OnModuleInit, OnModuleDestroy {
         delete next.render.export;
         if (Object.keys(episode.render.shots).length) {
           const lang = this.store.project(owner, id).channel?.language;
-          await this.engine.updateVlogOrder(`agent-run-${eid}.json`, renderStoryboard(next, owner, lang));
+          const role = await this.role(owner, this.store.project(owner, id).characterId);
+          await this.engine.updateVlogOrder(`agent-run-${eid}.json`, renderStoryboard(next, owner, lang, undefined, role));
         }
       }
       next.revision++;
@@ -418,9 +436,31 @@ export class VlogController implements OnModuleInit, OnModuleDestroy {
     const owner = scopeOf(req);
     const project = this.store.project(owner, id);
     const episode = this.store.renderEpisode(owner, id, episodeId);
-    const shots = await Promise.all(episode.beats.map((_, i) => this.taskStatus(episode.render?.shots[i + 1])));
+    const rawShots = await Promise.all(episode.beats.map((_, i) => this.taskStatus(episode.render?.shots[i + 1])));
     const exported = await this.taskStatus(episode.render?.export);
     this.settleMemory(owner, id, episodeId, episode.render?.export, exported?.status);
+    let i2vMeta: Record<string, { voice_convert?: unknown; speech_check?: unknown }> = {};
+    if (episode.render && rawShots.some((task) => task?.status === 'succeeded')) {
+      try {
+        const res = await this.engine.vlogMedia(`agent-run-${episode.id}.json`, 'clips/i2v.json', AbortSignal.timeout(5_000));
+        const parsed = JSON.parse(await res.text()) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          i2vMeta = parsed as typeof i2vMeta;
+        }
+      } catch {
+        // Optional metadata; ignore missing or transient read failures.
+      }
+    }
+    const shots = rawShots.map((task, i) => {
+      if (!task) return null;
+      const key = String(episode.assetNumbers?.[i] ?? i + 1).padStart(2, '0');
+      const meta = i2vMeta[key];
+      return {
+        ...task,
+        ...(meta?.voice_convert !== undefined && { voiceConvert: meta.voice_convert }),
+        ...(meta?.speech_check !== undefined && { speechCheck: meta.speech_check }),
+      };
+    });
     const variants: Record<string, unknown> = {};
     if (episode.variants) {
       for (const [lang, item] of Object.entries(episode.variants)) {
@@ -584,6 +624,7 @@ export class VlogController implements OnModuleInit, OnModuleDestroy {
         render = { shots: {} };
         this.store.updateRender(owner, id, episodeId, render);
       }
+      const role = shot === null ? undefined : await this.role(owner, project.characterId);
       if (shot === null) {
         const statuses = await Promise.all(episode.beats.map((_, i) => this.taskStatus(render.shots[i + 1])));
         if (!statuses.every((task) => task?.status === 'succeeded')) throw new ConflictException('请先生成所有节拍');
@@ -591,9 +632,21 @@ export class VlogController implements OnModuleInit, OnModuleDestroy {
         const exporting = await this.taskStatus(render.export);
         if (exporting && ['queued', 'running', 'submitting'].includes(exporting.status)) throw new ConflictException('成片正在合成，请稍后重做');
         this.settleMemory(owner, id, episodeId, render.export, exporting?.status);
+        const pack = resolveEpisodePackaging(project.channel, episode);
+        const storyboard = renderStoryboard(episode, owner, project.channel?.language, pack, role);
         if (!Object.keys(render.shots).length) {
-          const pack = resolveEpisodePackaging(project.channel, episode);
-          await this.engine.handoff({ file, title: episode.topic || '角色 Vlog', storyboard: renderStoryboard(episode, owner, project.channel?.language, pack) }, signal);
+          await this.engine.handoff({ file, title: episode.topic || '角色 Vlog', storyboard }, signal);
+        } else {
+          const activeOther = await Promise.all(
+            Object.entries(render.shots)
+              .filter(([key]) => Number(key) !== shot)
+              .map(([, item]) => this.taskStatus(item)),
+          );
+          if (!activeOther.some((item) => item && ['submitting', 'queued', 'running'].includes(item.status))) {
+            await this.engine.updateVlogOrder(file, storyboard).catch((error) => {
+              if (!(error instanceof ConflictException)) throw error;
+            });
+          }
         }
       }
       const prior = shot === null ? render.export : render.shots[shot];
@@ -611,7 +664,8 @@ export class VlogController implements OnModuleInit, OnModuleDestroy {
       }
       this.store.updateRender(owner, id, episodeId, render);
       try {
-        const job = await this.engine.submitVlog(file, task.requestId, shot, !!task.redo, signal, owner);
+        const prompt = shot === null ? undefined : shotPrompt(episode, shot - 1, role, project.channel?.language);
+        const job = await this.engine.submitVlog(file, task.requestId, shot, !!task.redo, signal, owner, prompt);
         task.jobId = job.id;
         this.store.updateRender(owner, id, episodeId, render);
         if (shot === null) this.settleMemory(owner, id, episodeId, task, job.status);

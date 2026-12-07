@@ -15,6 +15,7 @@ from PIL import Image
 
 from studio import remote_media, vc
 from studio.pipeline import _vlog
+from studio.web import projects as web_projects
 
 
 def _write_wav(path: Path, seconds: float = 1.5, freq: float = 440.0, sr: int = 24000, amp: float = 0.4) -> None:
@@ -333,3 +334,55 @@ class VoiceConversionTest(unittest.TestCase):
             updated = json.loads(meta_path.read_text(encoding='utf-8'))
             self.assertEqual(updated['01']['voice_convert']['status'], 'ok')
             self.assertEqual(updated['02']['voice_convert']['status'], 'ok')
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'requires FFmpeg')
+    def test_resolve_reference_does_not_fallback_to_vivian_and_overwrite_backup_updates_orig_wav(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cfg = {'tts': {'model': 'qwen3-tts', 'default_voice': 'Vivian'}, 'vc': {'enabled': True}}
+            sb_no_voice = {'defaults': {'language': 'zh', 'voice': ''}}
+            self.assertIsNone(vc.resolve_reference({'line': '你好'}, sb_no_voice, cfg))
+
+            clip = root / 'clips' / '01.mp4'
+            clip.parent.mkdir(parents=True)
+            _make_av_clip(clip, seconds=2, freq=480.0)
+            orig = root / 'clips' / '01.orig.wav'
+            _write_wav(orig, seconds=2.0, freq=220.0)
+            ref_wav = root / 'ref.wav'
+            _write_wav(ref_wav, seconds=1.5, freq=500.0)
+
+            class FakeVcEngine:
+                label = 'fake-vc'
+
+                def convert(self, source: Path, target: Path, out: Path) -> dict:
+                    _write_wav(out, seconds=2.0, freq=880.0)
+                    return {'sec': 0.1}
+
+            with mock.patch.object(vc, 'make_engine', return_value=FakeVcEngine()):
+                res_skip = vc.unify_clip_voice(clip, {'line': '你好'}, sb_no_voice, cfg)
+                self.assertEqual(res_skip, {'status': 'skipped', 'reason': 'no_voice'})
+
+                with mock.patch.object(vc, 'resolve_reference', return_value=(ref_wav, 'Serena')):
+                    vc.unify_clip_voice(clip, {'line': '你好'}, {'defaults': {'voice': 'Serena'}}, cfg, overwrite_backup=True)
+            self.assertAlmostEqual(_dominant_freq(orig), 480.0, delta=25.0)
+
+    def test_replace_vlog_shot_archives_orig_wav_alongside_clip(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            sb_dir = root / 'storyboards'
+            sb_dir.mkdir(parents=True)
+            file = 'agent-run-88919585-1122-48b6-8dad-bf9e22af97ab.json'
+            (sb_dir / file).write_text(json.dumps({
+                'title': 'test',
+                'shots': [{'id': 1, 'image': 'Shot 1', 'line': 'hi'}],
+            }), encoding='utf-8')
+            out = root / 'output' / 'agent' / Path(file).stem
+            (out / 'clips').mkdir(parents=True)
+            (out / 'clips' / '01.mp4').write_bytes(b'mp4')
+            (out / 'clips' / '01.orig.wav').write_bytes(b'origwav')
+            with mock.patch.object(web_projects, 'SB_DIR', sb_dir), mock.patch.object(web_projects, 'OUTPUT', root / 'output'):
+                web_projects.replace_vlog_shot(file, {'id': 1, 'image': 'Shot 1 updated', 'line': 'hello'})
+            self.assertFalse((out / 'clips' / '01.mp4').exists())
+            self.assertFalse((out / 'clips' / '01.orig.wav').exists())
+            archived = list((out / '_history').glob('retake-*/clips/01.orig.wav'))
+            self.assertEqual(len(archived), 1)

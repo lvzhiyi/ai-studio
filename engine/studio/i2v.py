@@ -81,6 +81,8 @@ class LtxMlx:
             env["LTX2_COMPUTE_DTYPE"] = c["compute_dtype"]
         log = out.with_suffix(".log")
         t0 = time.time()
+        from .prompt_trace import record
+        record('图生视频' if image else '文生视频', cmd[cmd.index('--model') + 1], prompt)
         with open(log, "w", encoding="utf-8") as f:
             f.write("$ " + " ".join(cmd) + "\n\n")
             f.flush()

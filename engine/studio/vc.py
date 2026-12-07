@@ -90,7 +90,6 @@ def resolve_reference(shot: dict, sb: dict, cfg: dict) -> tuple[Path, str] | Non
     voice = (
         shot.get("voice")
         or sb.get("defaults", {}).get("voice")
-        or tts_cfg.get("default_voice")
         or ""
     ).strip()
 
@@ -182,7 +181,7 @@ def _mux_converted_audio(clip: Path, converted_wav: Path, orig_dur: float) -> No
             raise RuntimeError(f"回封转换音轨失败：{r.stderr[-600:]}")
 
 
-def unify_clip_voice(clip: Path, shot: dict, sb: dict, cfg: dict) -> dict:
+def unify_clip_voice(clip: Path, shot: dict, sb: dict, cfg: dict, *, overwrite_backup: bool = False) -> dict:
     """将已有台词视频片段的人声转换为角色绑定音色，保留原视频流与时间轴。"""
     if not (shot.get("line") or "").strip():
         return {"status": "skipped", "reason": "no_line"}
@@ -201,7 +200,7 @@ def unify_clip_voice(clip: Path, shot: dict, sb: dict, cfg: dict) -> dict:
             return {"status": "skipped", "reason": "no_voice"}
         ref_wav, voice_label = ref
         orig_backup = clip.with_suffix(".orig.wav")
-        if not orig_backup.is_file():
+        if overwrite_backup or not orig_backup.is_file():
             shutil.copyfile(src_wav, orig_backup)
         res = engine.convert(src_wav, ref_wav, dst_wav)
         orig_dur = _probe_video_duration(clip)

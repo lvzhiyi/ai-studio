@@ -271,7 +271,17 @@ export class ChannelBootstrapController {
 
       let episode: Episode | null = null;
       if (generateFirstEpisode) {
-        episode = await this.createFirstEpisode(owner, project.id, character, diary, channel, scene, proposal.firstEpisode, segmentMode);
+        episode = await this.createFirstEpisode(
+          owner,
+          project.id,
+          character,
+          diary,
+          channel,
+          scene,
+          proposal.firstEpisode,
+          segmentMode,
+          Boolean(scene && generateSceneImage),
+        );
       }
 
       const autopilotTask = autoProduce && episode
@@ -305,6 +315,7 @@ export class ChannelBootstrapController {
     scene: SceneReference | undefined,
     firstEpisode: ChannelProposal['firstEpisode'],
     segmentMode: SegmentMode,
+    bindSceneImage = false,
   ): Promise<Episode> {
     const subjectType: SubjectType = character.subject_type ?? 'human';
     const maxClipSec = this.models.videoMaxDuration(owner);
@@ -317,8 +328,12 @@ export class ChannelBootstrapController {
       ? await modelDraft(stream, firstEpisode.title, { segmentMode, maxClipSec })
       : demoDraft(firstEpisode.title, diary, subjectType, channel.language, segmentMode, maxClipSec);
 
-    if (!stream && scene) {
-      draft.beats = draft.beats.map((beat) => ({ ...beat, scene: `${scene.name} · ${scene.description}`.slice(0, 240) }));
+    if (scene) {
+      draft.beats = draft.beats.map((beat) => ({
+        ...beat,
+        ...(bindSceneImage && { sceneAssetId: beat.sceneAssetId ?? scene.id }),
+        ...(!stream && { scene: `${scene.name} · ${scene.description}`.slice(0, 240) }),
+      }));
     }
 
     const publishMeta = firstEpisode.caption || firstEpisode.hashtags.length

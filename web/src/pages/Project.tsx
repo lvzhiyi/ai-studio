@@ -29,7 +29,7 @@ export function ProjectPage({ file, tab }: { file: string; tab: string }) {
     <div className="stack">
       <div className="page-head">
         <div>
-          <a href={href("projects")} className="small muted">← 项目</a>
+          <a href={href("drama")} className="small muted">← 短剧</a>
           <h1>{p.title}</h1>
           <div className="muted small">{p.file} · {p.shots.length} 个镜头 · 输出在 {p.dir}/</div>
         </div>
@@ -38,7 +38,7 @@ export function ProjectPage({ file, tab }: { file: string; tab: string }) {
           <button className="btn danger" disabled={!!busy || !!p.storyboard_locked || deleting} onClick={async () => {
             if (!await confirmAction(`永久删除「${p.title}」？此操作会清理项目的剧本、分镜、生成素材和任务记录，无法撤销。角色库会保留。`)) return;
             setDeleting(true);
-            try { await api.deleteProject(file); refresh(); go("projects"); toast("项目已删除", "ok"); }
+            try { await api.deleteProject(file); refresh(); go("drama"); toast("项目已删除", "ok"); }
             catch (e) { toast((e as Error).message, "fail"); }
             finally { setDeleting(false); }
           }}>{deleting ? "删除中…" : "删除项目"}</button>
@@ -47,7 +47,7 @@ export function ProjectPage({ file, tab }: { file: string; tab: string }) {
       <Tabs tabs={MANAGED ? TABS.filter(([key]) => key !== "label") : TABS} active={tab} onChange={(k) => go("p", file, k)} />
       {tab === "shots" && <ShotWall p={p} />}
       {tab === "generate" && (agentProjectId(file)
-        ? <a className="btn primary" href={href("agent", agentProjectId(file)!)}>打开 Agent · 确认或重试预览</a>
+        ? <a className="btn primary" href={href("agent", agentProjectId(file)!)}>打开短剧生成页 · 确认或重试预览</a>
         : <Generate p={p} />)}
       {tab === "edit" && (busy || p.storyboard_locked
         ? <p className="muted">生成期间分镜已锁定；任务结束后可以修改。</p>

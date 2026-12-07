@@ -1,3 +1,4 @@
+import { shotPrompt } from './vlog-prompt';
 import { BadRequestException, Injectable, Logger, NotFoundException, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'node:crypto';
@@ -233,11 +234,12 @@ export class AutopilotService implements OnModuleInit, OnModuleDestroy {
     if (!episode.render) {
       this.store.updateRender(task.owner, task.projectId, task.episodeId, render);
     }
+    const role = (await this.engine.characters(task.owner)).find((item) => item.id === project.characterId);
     if (!Object.keys(render.shots).length) {
       await this.engine.handoff({
         file,
         title: episode.topic || '角色 Vlog',
-        storyboard: renderStoryboard(episode, task.owner, project.channel?.language, effectivePackaging),
+        storyboard: renderStoryboard(episode, task.owner, project.channel?.language, effectivePackaging, role),
       }, signal);
     }
 
@@ -259,7 +261,9 @@ export class AutopilotService implements OnModuleInit, OnModuleDestroy {
         this.store.updateRender(task.owner, task.projectId, task.episodeId, render);
       }
       if (!shotTask.jobId) {
-        const job = await this.engine.submitVlog(file, shotTask.requestId, shot, false, signal, task.owner);
+        const role = (await this.engine.characters(task.owner)).find(item => item.id === project.characterId);
+        const prompt = shotPrompt(episode, shot - 1, role, project.channel?.language);
+        const job = await this.engine.submitVlog(file, shotTask.requestId, shot, false, signal, task.owner, prompt);
         shotTask.jobId = job.id;
         this.store.updateRender(task.owner, task.projectId, task.episodeId, render);
         if (job.status === 'succeeded') {

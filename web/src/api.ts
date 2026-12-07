@@ -11,6 +11,7 @@ export interface Job {
   created: number; started: number | null; finished: number | null;
   returncode: number | null; progress: [number, number] | null; stage: string | null;
   line_count: number; lines?: string[];
+  prompts?: { stage: string; model?: string; text: string }[];
 }
 
 export interface StoryboardItem {
@@ -55,6 +56,15 @@ export interface CharacterProfile {
   id: string; name: string; look: string; background?: string; voice: string; emotion: string;
   voice_id?: string; voice_name?: string; voice_mode?: 'builtin' | 'clone'; voice_ref?: string | null; voice_ref_text?: string;
   subject_type?: SubjectType; portrait: string | null; portraits?: Partial<Record<PortraitView, string | null>>; sample: string | null;
+}
+export interface CharacterRefCategory { name: string; count: number }
+export interface CharacterRefItem { id: string; category: string; name: string }
+export interface CharacterRefList {
+  categories: CharacterRefCategory[];
+  total: number;
+  offset: number;
+  limit: number;
+  items: CharacterRefItem[];
 }
 export type CharacterFields = Pick<CharacterProfile, 'name' | 'look' | 'background' | 'voice' | 'emotion' | 'voice_id' | 'subject_type'>;
 export interface SceneAsset { id: string; name: string; description: string; image?: string | null }
@@ -226,8 +236,26 @@ export const api = {
     const path = remote ? '/api/local-model-jobs/characters' : library;
     return uploadImage<{ id: string; status: JobStatus }>(`${path}/${enc(id)}/portrait-reference?view=${view}`, file, 'POST', remote ? AGENT_BASE : API_BASE);
   },
+  generateLibraryReferencePortrait: async (id: string, refId: string, view: PortraitView | 'missing') => {
+    const remote = !MANAGED;
+    const path = remote ? '/api/local-model-jobs/characters' : library;
+    return req<{ id: string; status: JobStatus }>('POST', `${path}/${enc(id)}/portrait-reference?view=${view}`, { refId }, remote ? AGENT_BASE : API_BASE);
+  },
+  characterRefs: (params?: { category?: string; q?: string; offset?: number; limit?: number }) => {
+    const search = new URLSearchParams();
+    if (params?.category) search.set('category', params.category);
+    if (params?.q) search.set('q', params.q);
+    if (params?.offset !== undefined) search.set('offset', String(params.offset));
+    if (params?.limit !== undefined) search.set('limit', String(params.limit));
+    const qs = search.toString();
+    return req<CharacterRefList>('GET', `/api/character-refs${qs ? `?${qs}` : ''}`);
+  },
+  characterRefImageUrl: (id: string, thumb = true) =>
+    `${API_BASE}/api/character-refs/image?id=${enc(id)}${thumb ? '&thumb=1' : ''}`,
   uploadPortrait: (id: string, file: File, view: PortraitView) =>
     uploadImage<CharacterProfile>(`${library}/${enc(id)}/portrait-upload?view=${view}`, file),
+  deletePortrait: (id: string, view: PortraitView) =>
+    req<CharacterProfile>('DELETE', `${library}/${enc(id)}/portraits/${view}`),
   characterJob: (id: string, job: string) => req<{ status: JobStatus }>('GET', `${library}/${enc(id)}/jobs/${enc(job)}`),
   scenes: () => req<SceneAsset[]>('GET', `${assets}/scenes`),
   voices: () => req<VoiceAsset[]>('GET', `${assets}/voices`),
@@ -262,6 +290,7 @@ export const api = {
   saveScript: (file: string, text: string) => req<{ file: string }>("POST", "/api/scripts", { file, text }),
   calibrations: () => req<Calibration[]>("GET", "/api/calibrations"),
   jobs: () => req<Job[]>("GET", "/api/jobs"),
+  quickImages: () => req<{ directory: string; filenames: string[] }>('GET', '/api/quick-images'),
   job: (id: string) => req<Job>("GET", `/api/jobs/${enc(id)}`),
   submit: async (kind: string, file: string | null, options: Record<string, unknown> = {}) => {
     const remote = !MANAGED;

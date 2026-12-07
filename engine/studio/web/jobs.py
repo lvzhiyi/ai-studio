@@ -26,6 +26,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from ..config import ROOT
+from .. import prompt_trace
 
 JOBS_DIR = ROOT / "output" / "_web" / "jobs"
 MAX_LINES = 5000
@@ -33,6 +34,7 @@ _PROGRESS = re.compile(r"\[(\d+)/(\d+)\]")
 _STAGE_HINTS = [  # 流水线日志（"[时:分:秒] 出图：……"）以这些字开头时，更新"当前在做什么"
     ("定妆照", "定妆照"), ("出图", "出图 + 质检"), ("第 ", "出图 + 质检"), ("质检", "出图 + 质检"),
     ("配音", "配音"), ("图生视频", "图生视频"), ("字幕", "字幕"), ("预览视频", "预览视频"),
+    ("动作驱动", "动作驱动"), ("首帧", "生成首帧"), ("成片合成", "合成成片"),
     ("对照组", "校准"), ("正样本", "校准"),
 ]
 _TIMESTAMP = re.compile(r"^\[\d\d:\d\d:\d\d\]\s*")
@@ -86,7 +88,8 @@ class JobManager:
 
     # ---------------------------------------------------------------- 提交 / 取消
     def submit(self, kind: str, argv: list[str], title: str, project: str | None = None,
-               request_id: str | None = None, *, media_env: dict[str, str] | None = None) -> Job:
+               request_id: str | None = None, *, media_env: dict[str, str] | None = None,
+               reference_image: tuple[bytes, str] | None = None) -> Job:
         argv = ["--llm-mode", "local", *argv]
         with self.lock:
             existing = self.requests.get(request_id)
@@ -97,7 +100,15 @@ class JobManager:
             job = Job(id=time.strftime("%m%d-%H%M%S-") + uuid.uuid4().hex, kind=kind, title=title,
                       argv=argv, project=project, request_id=request_id,
                       remote_media=bool(media_env), media_env=media_env or {})
-            self._persist(job)
+            if reference_image is not None:
+                from .characters import save_reference
+                save_reference(self._quick_reference(job), *reference_image)
+                job.argv.append('--with-reference')
+            try:
+                self._persist(job)
+            except Exception:
+                self._clear_reference(job)
+                raise
             self.jobs[job.id] = job
             self.order.append(job.id)
             if request_id:
@@ -105,12 +116,21 @@ class JobManager:
             self.q.put(job.id)
         return job
 
+    @staticmethod
+    def _quick_reference(job: Job) -> Path:
+        return ROOT / 'tmp' / 'quick-references' / f'{job.id}.png'
+
+    def _clear_reference(self, job: Job) -> None:
+        if job.kind == 'image' and '--with-reference' in job.argv:
+            self._quick_reference(job).unlink(missing_ok=True)
+
     def cancel(self, job_id: str) -> Job:
         with self.lock:
             job = self.jobs[job_id]
             if job.status == "queued":
                 job.status, job.finished = "cancelled", time.time()
                 job.media_env.clear()
+                self._clear_reference(job)
                 self._append(job, "（排队中被取消）")
                 self._persist(job)
             elif job.status == "running" and self.proc and self.current == job_id:
@@ -123,6 +143,11 @@ class JobManager:
     def busy(self, project: str) -> bool:
         with self.lock:
             return any(self._belongs(j, project) and j.status in ('queued', 'running') for j in self.jobs.values())
+
+    def busy_prefix(self, prefix: str) -> bool:
+        with self.lock:
+            return any(isinstance(j.project, str) and j.project.startswith(prefix) and j.status in ('queued', 'running')
+                       for j in self.jobs.values())
 
     @staticmethod
     def _belongs(job: Job, project: str) -> bool:
@@ -145,6 +170,7 @@ class JobManager:
                 for job in list(self.jobs.values()):
                     if not self._belongs(job, project):
                         continue
+                    (prompt_trace.DIRECTORY / f'{job.id}.jsonl').unlink(missing_ok=True)
                     for suffix in ('log', 'json', 'tmp'):
                         (JOBS_DIR / f'{job.id}.{suffix}').unlink(missing_ok=True)
                     del self.jobs[job.id]
@@ -195,6 +221,9 @@ class JobManager:
         env = {**os.environ, **job.media_env, "STUDIO_WEB_JOB": "1", "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
         job.media_env.clear()
         # Old queued web jobs may still have a retired cloud/auto selection.
+        env['STUDIO_PROMPT_JOB'] = job.id
+        if job.kind == 'image' and '--with-reference' in job.argv:
+            env['STUDIO_QUICK_REFERENCE'] = str(self._quick_reference(job))
         args = job.argv[2:] if job.argv[:1] == ["--llm-mode"] else job.argv
         cmd = [self.python, "-m", "studio.cli", "--llm-mode", "local", *args]
         try:
@@ -227,6 +256,7 @@ class JobManager:
         with self.lock:
             job.status = "cancelled" if job.cancel_requested else ("succeeded" if job.returncode == 0 else "failed")
             job.finished = time.time()
+            self._clear_reference(job)
             self.proc, self.current = None, None
             self._persist(job)
 
@@ -274,6 +304,7 @@ class JobManager:
                                                "started", "finished", "returncode", "progress", "stage", "request_id")})
             if job.status == "running" or (job.status == "queued" and d.get("remote_media")):
                 job.status, job.finished = "failed", time.time()
+                self._clear_reference(job)
                 self._append(job, "（执行引擎重启，任务中断，可重试）")
                 self._persist(job)
             self.jobs[job.id] = job

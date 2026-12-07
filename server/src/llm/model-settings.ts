@@ -13,6 +13,9 @@ export const providers = {
   deepseek: { kind: 'text', label: 'DeepSeek', url: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
   qwen: { kind: 'text', label: '通义千问', url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
   gptImage: { kind: 'image', label: 'OpenAI GPT Image', url: 'https://api.openai.com/v1', model: 'gpt-image-2.5-sunburst' },
+  seedream: { kind: 'image', label: 'fal · Seedream 4.5 Edit', url: 'https://queue.fal.run', model: 'fal-ai/bytedance/seedream/v4.5/edit' },
+  klingImage: { kind: 'image', label: 'fal · Kling Image O1', url: 'https://queue.fal.run', model: 'fal-ai/kling-image/o1' },
+  nanoBanana: { kind: 'image', label: 'fal · Nano Banana 2 Edit', url: 'https://queue.fal.run', model: 'fal-ai/nano-banana-2/edit' },
   kling: { kind: 'video', label: 'fal · Kling 2.6 Pro', url: 'https://queue.fal.run', model: 'fal-ai/kling-video/v2.6/pro/image-to-video', maxDurationSec: 10 },
   h3: { kind: 'video', label: 'fal · MiniMax H3 Max', url: 'https://queue.fal.run', model: 'minimax/h3-max/reference-to-video', maxDurationSec: 5 },
   h3Turbo: { kind: 'video', label: 'fal · MiniMax H3 Max Turbo', url: 'https://queue.fal.run', model: 'minimax/h3-max-turbo/image-to-video', maxDurationSec: 15 },
@@ -85,7 +88,7 @@ export class ModelSettings {
         kind: item.kind,
         label: item.label,
         model: item.model,
-        fixed: item.kind === 'video',
+        fixed: item.kind === 'video' || item.url === 'https://queue.fal.run',
         ...('maxDurationSec' in item && { maxDurationSec: item.maxDurationSec }),
         ...(item.kind === 'text' && { baseUrl: item.url, customBaseUrl: id === 'openaiCompatible' }),
       })),
@@ -100,7 +103,9 @@ export class ModelSettings {
     if (typeof provider !== 'string' || !Object.hasOwn(providers, provider)) throw new BadRequestException('请选择支持的服务商');
     const preset = providers[provider];
     const name = typeof fields?.name === 'string' ? fields.name.trim() : '';
-    const model = preset.kind === 'video' ? preset.model : typeof fields?.model === 'string' ? fields.model.trim() : preset.model;
+    const model = (preset.kind === 'video' || preset.url === 'https://queue.fal.run')
+      ? preset.model
+      : typeof fields?.model === 'string' ? fields.model.trim() : preset.model;
     const apiKey = typeof fields?.apiKey === 'string' ? fields.apiKey.trim() : '';
     if (provider !== 'openaiCompatible' && fields?.baseUrl !== undefined) throw new BadRequestException('请选择自定义服务商填写基础地址');
     const baseUrl = provider === 'openaiCompatible' ? compatibleBaseUrl(fields?.baseUrl) : undefined;
@@ -170,7 +175,24 @@ export class ModelSettings {
     const view = this.view(owner);
     const id = view.active[kind];
     if (!id) return;
-    const profile = view.profiles.find(item => item.id === id);
+    return this.signGrant(owner, kind, id, view.profiles.find(item => item.id === id));
+  }
+
+  /** 查找当前账号下可用的 fal 视频模型并签发短效 grant（优先指定服务商，其次当前激活项，否则回退首个 fal 配置）。 */
+  falGrant(owner: string, preferProvider?: string): string | undefined {
+    const view = this.view(owner);
+    const activeId = view.active.video;
+    const isFal = (provider: string) => isProvider(provider) && providers[provider].kind === 'video' && providers[provider].url === 'https://queue.fal.run';
+    const preferred = preferProvider
+      ? view.profiles.find(item => item.provider === preferProvider && isFal(item.provider))
+      : undefined;
+    const activeProfile = activeId ? view.profiles.find(item => item.id === activeId && isFal(item.provider)) : undefined;
+    const target = preferred ?? activeProfile ?? view.profiles.find(item => isFal(item.provider));
+    if (!target) return;
+    return this.signGrant(owner, 'video', target.id, target);
+  }
+
+  private signGrant(owner: string, kind: ModelKind, id: string, profile?: { name: string; model: string }): string {
     const base = { owner, kind, id, expires: Date.now() + 24 * 3600_000 };
     const candidates = [
       profile ? { ...base, label: profile.name.slice(0, 32), model: profile.model.slice(0, 96) } : base,

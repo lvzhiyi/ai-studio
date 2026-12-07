@@ -67,12 +67,35 @@ describe('托管工作台', () => {
         res.end(JSON.stringify({ id: job, status: 'queued' }));
         return;
       }
+      if (path === '/api/character-refs') {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({
+          categories: [{ name: 'face', count: 1 }],
+          total: 1,
+          offset: 0,
+          limit: 36,
+          items: [{ id: 'face/f001.png', category: 'face', name: 'f001' }],
+        }));
+        return;
+      }
+      if (path === '/api/character-refs/image') {
+        res.setHeader('Content-Type', 'image/jpeg');
+        res.end('ref-thumb');
+        return;
+      }
       if (path === `/api/characters/${aliceScope}/${roleId}/portrait-reference`) {
         const chunks: Buffer[] = [];
         req.on('data', (chunk: Buffer) => chunks.push(chunk));
         req.on('end', () => {
           res.setHeader('Content-Type', 'application/json');
-          const bytes = [...Buffer.concat(chunks)];
+          const rawBody = Buffer.concat(chunks);
+          if (req.headers['content-type'] === 'application/json') {
+            const parsed = JSON.parse(rawBody.toString('utf8')) as { refId?: string };
+            if (parsed.refId === '../bad.png') { res.writeHead(400).end(JSON.stringify({ error: '找不到指定的人物参考图' })); return; }
+            res.end(JSON.stringify({ id: job, status: 'queued', refId: parsed.refId }));
+            return;
+          }
+          const bytes = [...rawBody];
           if (bytes[0] === 1) { res.writeHead(400).end('{}'); return; }
           if (bytes[0] === 2) { res.writeHead(422).end('{}'); return; }
           res.end(JSON.stringify({ type: req.headers['content-type'], bytes }));
@@ -394,18 +417,19 @@ describe('托管工作台', () => {
     const submittedPayloads: Array<Record<string, unknown>> = [];
     const http = global.fetch;
     const provider = jest.spyOn(global, 'fetch').mockImplementation((url, init) => {
-      if (url === 'https://queue.fal.run/minimax/h3-max-turbo/image-to-video') {
+      if (/^https:\/\/queue\.fal\.run\/minimax\/h3-max-turbo\/(image|text|reference)-to-video$/.test(String(url))) {
         expect(new Headers(init?.headers).get('authorization')).toBe('Key test-fal-key');
         const payload = JSON.parse(String(init?.body)) as Record<string, unknown>;
         submittedPayloads.push(payload);
+        expect(url).toBe(`https://queue.fal.run/minimax/h3-max-turbo/${['image','text','reference'][submittedPayloads.length - 1]}-to-video`);
         return Promise.resolve(Response.json({ request_id: `turbo-req-${submittedPayloads.length}` }));
       }
       if (url === 'https://queue.fal.run/minimax/h3-max-turbo/requests/turbo-req-1/status'
-        || url === 'https://queue.fal.run/minimax/h3-max-turbo/requests/turbo-req-2/status') {
+        || url === 'https://queue.fal.run/minimax/h3-max-turbo/requests/turbo-req-2/status' || url === 'https://queue.fal.run/minimax/h3-max-turbo/requests/turbo-req-3/status') {
         return Promise.resolve(Response.json({ status: 'COMPLETED' }));
       }
       if (url === 'https://queue.fal.run/minimax/h3-max-turbo/requests/turbo-req-1'
-        || url === 'https://queue.fal.run/minimax/h3-max-turbo/requests/turbo-req-2') {
+        || url === 'https://queue.fal.run/minimax/h3-max-turbo/requests/turbo-req-2' || url === 'https://queue.fal.run/minimax/h3-max-turbo/requests/turbo-req-3') {
         return Promise.resolve(Response.json({ video: { url: 'https://v3b.fal.media/h3-turbo.mp4' } }));
       }
       if (url === 'https://v3b.fal.media/h3-turbo.mp4') {
@@ -423,7 +447,7 @@ describe('托管工作台', () => {
       expect(Buffer.from(await first.arrayBuffer())).toEqual(mp4);
 
       const second = await request('/internal/model-media/video', undefined, 'POST',
-        { prompt: '缓慢环顾四周', image: png, duration: 15 }, { 'x-studio-grant': grant });
+        { prompt: '缓慢环顾四周', duration: 15 }, { 'x-studio-grant': grant });
       expect(second.status).toBe(201);
       expect(Buffer.from(await second.arrayBuffer())).toEqual(mp4);
 
@@ -437,11 +461,17 @@ describe('托管工作台', () => {
       });
       expect(submittedPayloads[1]).toMatchObject({
         prompt: '缓慢环顾四周',
-        image_url: expect.stringMatching(/^data:image\/png;base64,/),
+        aspect_ratio: '9:16',
         duration: 15,
         resolution: '768P',
         prompt_expansion_mode: 'disabled',
       });
+      expect(submittedPayloads[1]).not.toHaveProperty('image_url');
+      const character = await request('/internal/model-media/video', undefined, 'POST',
+        { prompt: '对镜说话', image: png, characterReference: true, duration: 10 }, { 'x-studio-grant': grant });
+      expect(character.status).toBe(201);
+      expect(submittedPayloads[2]).toMatchObject({ reference_image_urls: [`data:image/png;base64,${png}`], aspect_ratio: '9:16' });
+      expect(submittedPayloads[2]).not.toHaveProperty('image_url');
     } finally {
       provider.mockRestore();
       models.select(aliceScope, 'video', 'local');
@@ -745,6 +775,7 @@ describe('托管工作台', () => {
     try {
       const project = await (await request('/api/vlogs', alice, 'POST', { title: '成片验收', characterId: roleId })).json() as VlogProject;
       const episode = await (await request(`/api/vlogs/${project.id}/episodes`, alice, 'POST', { sceneId: scene.id })).json() as Episode;
+      expect(episode.beats.every((beat) => beat.sceneAssetId === scene.id)).toBe(true);
       const path = `/api/vlogs/${project.id}/episodes/${episode.id}`;
       const render = (shot: number | null, redo = false) => request(`${path}/render`, alice, 'POST', { shot, redo, revision: 0 });
       expect((await request(`${path}/render`, bob, 'POST', { shot: 1, revision: 0 })).status).toBe(404);
@@ -774,7 +805,9 @@ describe('托管工作台', () => {
       status.mockImplementationOnce(async (id) => ({ id, status: 'queued', stage: null, progress: null }));
       expect((await render(3, true)).status).toBe(409);
       expect((await render(3, true)).status).toBe(201);
-      expect(submitted).toHaveBeenLastCalledWith(`agent-run-${episode.id}.json`, expect.any(String), 3, true, expect.anything(), aliceScope);
+      const prompts = await (await request(`${path}/prompts`, alice, 'POST', { beats: episode.beats })).json() as string[];
+      expect(prompts[2]).toContain('【本段镜头】');
+      expect(submitted).toHaveBeenLastCalledWith(`agent-run-${episode.id}.json`, expect.any(String), 3, true, expect.anything(), aliceScope, prompts[2]);
       expect((await request(`${path}/video/download`, alice)).status).toBe(404);
       expect((await request(`${path}?revision=0`, alice, 'DELETE')).status).toBe(200);
       expect((await request(`${path}/render`, alice)).status).toBe(404);
@@ -800,6 +833,20 @@ describe('托管工作台', () => {
       method: 'POST', headers: { cookie: alice, 'content-type': 'image/png' }, body: new Uint8Array(5 * 1024 * 1024 + 1),
     });
     expect(badImage.status).toBe(413);
+
+    expect((await fetch(`${base}/api/character-refs`)).status).toBe(401);
+    const refsRes = await request('/api/character-refs?category=face', alice);
+    expect(refsRes.status).toBe(200);
+    expect(await refsRes.json()).toMatchObject({ total: 1, items: [{ id: 'face/f001.png' }] });
+    const refImgRes = await request(`/api/character-refs/image?id=${encodeURIComponent('face/f001.png')}&thumb=1`, alice);
+    expect(refImgRes.status).toBe(200);
+    expect(await refImgRes.text()).toBe('ref-thumb');
+
+    const libRefRes = await request(`/api/characters/local/${roleId}/portrait-reference?view=half`, alice, 'POST', { refId: 'face/f001.png' });
+    expect(libRefRes.status).toBe(201);
+    expect(await libRefRes.json()).toMatchObject({ status: 'queued', refId: 'face/f001.png' });
+    expect((await request(`/api/characters/local/${roleId}/portrait-reference`, alice, 'POST', { refId: '../bad.png' })).status).toBe(400);
+    expect((await request(`/api/characters/local/${roleId}/portrait-reference`, alice, 'POST', {})).status).toBe(400);
   });
 
   it('托管角色库可连续上传十个角度并读取各自的图片', async () => {

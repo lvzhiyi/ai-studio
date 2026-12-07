@@ -39,7 +39,7 @@ export function SessionGate({ children }: { children: (user: string, logout: () 
       const res = await fetch("/session/logout", { method: "POST" });
       if (!res.ok) throw new Error();
       setUser(null);
-      window.location.hash = "/agent";
+      window.location.hash = "/drama";
       setError("");
     } catch { setError("未能退出，请重试。"); }
   }

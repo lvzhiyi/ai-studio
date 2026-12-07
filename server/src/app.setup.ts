@@ -8,10 +8,25 @@ import { json, raw } from 'express';
 export function configureApp(app: NestExpressApplication): void {
   app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
   const mediaJson = json({ limit: '7mb', inflate: false });
+  const imageJson = json({ limit: '30mb', inflate: false });
+  const videoJson = json({ limit: '21mb', inflate: false });
+  const motionJson = json({ limit: '45mb', inflate: false });
+  app.use(/^\/api\/local-model-jobs\/?$/, (req: Request, res: Response, next: NextFunction) => mediaJson(req, res, next));
   app.use(/^\/api\/vlogs\/[\w-]+\/episodes\/[\w-]+\/opening\/?$/, raw({
     type: ['image/png', 'image/jpeg', 'image/webp'], limit: '5mb', inflate: false,
   }));
-  app.use('/internal/model-media', (req: Request, res: Response, next: NextFunction) => mediaJson(req, res, next));
+  app.use(/^\/api\/dance-clone\/[0-9a-f-]{36}\/reference\/?$/, raw({
+    type: ['video/mp4', 'video/quicktime', 'video/webm', 'application/octet-stream'], limit: '30mb', inflate: false,
+  }));
+  app.use(/^\/api\/dance-pool\/upload\/?$/, raw({
+    type: ['video/mp4', 'video/quicktime', 'video/webm', 'application/octet-stream'], limit: '30mb', inflate: false,
+  }));
+  app.use(/^\/api\/dance-clone\/[0-9a-f-]{36}\/frame\/a\/?$/, raw({
+    type: ['image/png', 'image/jpeg', 'image/webp'], limit: '5mb', inflate: false,
+  }));
+  app.use('/internal/model-media', (req: Request, res: Response, next: NextFunction) => (
+    req.path === '/motion-control' ? motionJson : req.path === '/video' ? videoJson : req.path === '/image' ? imageJson : mediaJson
+  )(req, res, next));
   app.use(/^\/api\/(?:characters\/local\/[a-f0-9]{32}\/portrait-(?:reference|upload)|assets\/local\/scenes\/[a-f0-9]{32}\/image|local-model-jobs\/characters\/[a-f0-9]{32}\/portrait-reference)\/?$/, raw({
     type: ['image/png', 'image/jpeg', 'image/webp'], limit: '5mb', inflate: false,
   }));

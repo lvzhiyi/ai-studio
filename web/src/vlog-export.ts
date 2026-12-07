@@ -2,45 +2,8 @@ import { strToU8, zipSync } from 'fflate';
 import { PORTRAIT_VIEWS, type CharacterProfile, type SceneAsset } from './api';
 import type { Diary, Episode } from './vlog-api';
 
-export function shotPrompt(episode: Episode, index: number, role?: CharacterProfile) {
-  const beat = episode.beats[index];
-  const { character } = episode.snapshot;
-  const subjectType = (role ?? character).subject_type ?? 'human';
-  const subjectWord = subjectType === 'human' ? '人物' : '主体';
-  const cameraMap: Record<typeof beat.type, string> = {
-    selfie: `对镜自拍，${subjectWord}与参考图一致`,
-    pov: subjectType === 'animal' ? '宠物第一视角低机位空镜，不出现主角' : '第一人称视角，不出现主角正脸',
-    third_person: `第三人称跟拍，${subjectWord}与参考图一致`,
-    closeup: `主体细节特写，${subjectWord}与参考图一致`,
-  };
-  const camera = cameraMap[beat.type];
-  const scene = beat.scene.trim().replace(/[（(]([^（）()]+)[）)]/g, (original, name: string, offset: number, text: string) =>
-    text.slice(0, offset).trimEnd().endsWith(name.trim()) ? '' : original);
-  const memory = beat.continuity.trim();
-  const background = (role ?? character).background?.trim();
-  const transitionHint: Record<string, string> = {
-    continue: '衔接要求：承接上一段结尾画面与光线继续运动，保持场景连续。',
-    pov_switch: '衔接要求：从上一段切换至当前视角/特写。',
-    time_jump: '衔接要求：时间或场景自然跳切进入本段。',
-  };
-  const transitionLine = index > 0 && beat.transition && transitionHint[beat.transition];
-  return [
-    `【任务背景】\n${character.name}的 Vlog，${beat.seconds} 秒，9:16 竖屏。${camera}。`,
-    episode.filmingStyle && `【本期拍摄要求】\n${episode.filmingStyle}\n如与本段镜头冲突，以本段为准。`,
-    background && `【人物背景】\n${background}`,
-    '\n【本段镜头】',
-    transitionLine,
-    scene && `场景与光线：${scene}`,
-    beat.detail.trim() && `服装与道具：${beat.detail.trim()}`,
-    beat.action.trim() && `动作、视线与表情：${beat.action.trim()}`,
-    `台词或旁白：${beat.line.trim() || '无'}`,
-    beat.sound.trim() && `环境音：${beat.sound.trim()}`,
-    memory && !/^(?:无|暂无|待填|(\d)\1{2,})$/.test(memory) && `延续的记忆：${memory}`,
-  ].filter(Boolean).join('\n');
-}
-
 export async function scriptPackage(episode: Episode, index: number | null, diary: Diary,
-  role: CharacterProfile | undefined, sceneAsset: SceneAsset | undefined, base: string) {
+  role: CharacterProfile | undefined, sceneAsset: SceneAsset | undefined, base: string, shotPrompts: string[]) {
   const { character, scene } = episode.snapshot;
   const files: Record<string, Uint8Array> = {};
   const missing: string[] = [];
@@ -63,7 +26,7 @@ export async function scriptPackage(episode: Episode, index: number | null, diar
   const prompts: string[] = [];
   episode.beats.forEach((_, i) => {
     if (index !== null && i !== index) return;
-    const prompt = shotPrompt(episode, i, role);
+    const prompt = shotPrompts[i];
     prompts.push(`第 ${i + 1} 段\n${prompt}`);
     files[`逐段提示词/第${i + 1}段.txt`] = strToU8(prompt);
   });

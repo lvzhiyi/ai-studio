@@ -3,33 +3,39 @@ import { api, fmtTime } from "../api";
 import { go, href, useAsync, useOnProjectJobFinished, useToast } from "../hooks";
 import { Empty, ErrorBox, Field, Loading } from "../components/ui";
 import { MANAGED } from "../session";
-import { VlogProjects } from "./Vlog";
 import { vlogApi } from '../vlog-api';
 import { CardDelete } from '../components/CardDelete';
+import { agentLastRunKey } from "./Agent";
 
-export function Projects() {
+export function Projects({ user }: { user?: string }) {
   const { data: vlogs, error: vlogError, reload: reloadVlogs } = useAsync(vlogApi.list, []);
   const { data: boards, error, reload } = useAsync(() => api.storyboards(), []);
-  const owned = new Set(vlogs?.flatMap(v => v.episodeIds.map(id => `agent-run-${id}.json`)));
-  const data = vlogs && boards?.filter(p => !owned.has(p.file));
+  const owned = new Set(vlogs?.flatMap(v => v.episodeIds.map(id => `agent-run-${id}.json`)) ?? []);
+  const waitingVlogs = !vlogs && !vlogError;
+  const blockedByVlogs = MANAGED && !!vlogError;
+  const data = !waitingVlogs && !blockedByVlogs && boards ? boards.filter(p => !owned.has(p.file)) : undefined;
   useOnProjectJobFinished(null, reload);
   const [creating, setCreating] = useState(false);
+  const lastRun = localStorage.getItem(agentLastRunKey(user));
   return (
     <div className="stack">
       <div className="page-head">
-        <h1>项目</h1>
-        <div className="row">
+        <div>
+          <h1>短剧</h1>
+          <div className="muted">提交故事自动拆分镜，或管理已有短剧与分镜表</div>
+        </div>
+        <div className="row wrap">
           {!MANAGED && <button className="btn" onClick={() => setCreating(!creating)}>新建空白分镜表</button>}
-          <a className="btn" href={href("incubate")}>热点分析 · 一键起号</a>
-          <a className="btn" href={href("agent")}>新建短剧</a>
-          <a className="btn primary" href={href("vlog", "new")}>新建角色 Vlog</a>
+          {lastRun && <a className="btn" href={href("agent", lastRun)}>回到最近一次运行</a>}
+          <a className="btn primary" href={href("agent")}>新建短剧</a>
         </div>
       </div>
-      {vlogError ? <ErrorBox error={vlogError} onRetry={reloadVlogs} /> : vlogs ? <VlogProjects data={vlogs} reload={() => { reload(); reloadVlogs(); }} /> : <Loading />}
-      <h2>短剧</h2>
       {creating ? <NewStoryboard onDone={() => setCreating(false)} /> : null}
-      {error ? <ErrorBox error={error} onRetry={reload} /> : !data ? <Loading /> : !data.length ? (
-        <Empty title="还没有分镜表">在「短剧 Agent」里提交故事，生成分镜后会出现在这里。{!MANAGED && "也可以新建一张空白分镜表手写。"}</Empty>
+      {blockedByVlogs ? <ErrorBox error={vlogError!} onRetry={() => { reloadVlogs(); reload(); }} />
+        : error ? <ErrorBox error={error} onRetry={reload} />
+        : !data ? <Loading />
+        : !data.length ? (
+        <Empty title="还没有短剧">点击右上角「新建短剧」提交故事，生成分镜后会出现在这里。{!MANAGED && "也可以新建一张空白分镜表手写。"}</Empty>
       ) : (
         <div className="project-grid">
           {data.map((p) => {

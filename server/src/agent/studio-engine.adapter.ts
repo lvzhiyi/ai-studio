@@ -170,9 +170,9 @@ export class StudioEngineAdapter implements EngineAdapter {
     return this.previewJob(result);
   }
 
-  async submitVlog(file: string, requestId: string, shot: number | null, redo: boolean, signal: AbortSignal, owner = 'local') {
+  async submitVlog(file: string, requestId: string, shot: number | null, redo: boolean, signal: AbortSignal, owner = 'local', prompt?: string) {
     const result = await this.send('POST', '/api/jobs', signal, {
-      kind: shot === null ? 'vlog-export' : 'vlog-shot', file, request_id: requestId, options: { shot, redo },
+      kind: shot === null ? 'vlog-export' : 'vlog-shot', file, request_id: requestId, options: { shot, redo, prompt },
     }, shot === null ? this.mediaHeaders(owner, 'video') : this.mediaHeaders(owner, 'image', 'video', 'text'));
     if (!result.ok) this.fail('提交 Vlog', result);
     return this.previewJob(result);
@@ -258,6 +258,302 @@ export class StudioEngineAdapter implements EngineAdapter {
   private get timeoutMs(): number {
     const raw = Number(this.config.get<string>('ENGINE_TIMEOUT_MS') ?? 10_000);
     return Number.isFinite(raw) && raw > 0 ? raw : 10_000;
+  }
+
+  falMediaHeaders(owner: string, preferProvider?: string) {
+    const grant = this.models?.falGrant(owner, preferProvider);
+    return grant ? { 'x-studio-video-grant': grant } : {};
+  }
+
+  async uploadDanceReference(scope: string, id: string, body: Buffer, mime: string) {
+    const response = await fetch(`${this.baseUrl}/api/dance/${scope}/${encodeURIComponent(id)}/reference`, {
+      method: 'PUT',
+      signal: AbortSignal.timeout(120_000),
+      redirect: 'error',
+      headers: { 'content-type': mime },
+      body: new Uint8Array(body),
+    }).catch(() => { throw new BadGatewayException('动作参考视频预处理服务暂不可用'); });
+    if (!response.ok) {
+      const failure = await response.json().catch(() => null) as { error?: string } | null;
+      throw new BadRequestException(failure?.error || '参考视频处理失败');
+    }
+    return response.json() as Promise<{
+      durationSec: number; width: number; height: number; fps: number; hasAudio: boolean;
+      warnings: string[];
+    }>;
+  }
+
+  async uploadDanceFrame(scope: string, id: string, track: 'a', body: Buffer, mime: string) {
+    const response = await fetch(`${this.baseUrl}/api/dance/${scope}/${encodeURIComponent(id)}/frame/${track}`, {
+      method: 'PUT',
+      signal: AbortSignal.timeout(30_000),
+      redirect: 'error',
+      headers: { 'content-type': mime },
+      body: new Uint8Array(body),
+    }).catch(() => { throw new BadGatewayException('首帧上传服务暂不可用'); });
+    if (response.status === 409) throw new ConflictException('当前有任务正在执行，请完成后再更换首帧');
+    if (!response.ok) {
+      const failure = await response.json().catch(() => null) as { error?: string } | null;
+      throw new BadRequestException(failure?.error || '首帧上传失败');
+    }
+    return response.json();
+  }
+
+  async generateDanceFrame(
+    scope: string,
+    id: string,
+    track: 'a',
+    payload: {
+      characterId: string;
+      sceneId?: string;
+      prompt: string;
+      useReferenceFirst?: boolean;
+      usePortrait?: boolean;
+      useScene?: boolean;
+      outfitId?: string;
+    },
+    signal = AbortSignal.timeout(15_000),
+  ): Promise<EnginePreviewJob> {
+    const result = await this.send(
+      'POST',
+      `/api/dance/${scope}/${encodeURIComponent(id)}/frame/${track}/generate`,
+      signal,
+      payload,
+      this.mediaHeaders(scope, 'image'),
+    );
+    if (result.status === 409) throw new ConflictException('当前有首帧生成任务正在执行');
+    if (result.status === 400) {
+      const msg = (() => { try { return (JSON.parse(result.text) as { error?: string }).error; } catch { return undefined; } })();
+      throw new BadRequestException(msg || '无法提交首帧生成任务，请检查参考图与提示词设置');
+    }
+    if (!result.ok) this.fail('提交首帧生成', result);
+    return this.previewJob(result);
+  }
+
+  async danceFrameBrief(
+    scope: string,
+    id: string,
+    track: 'a',
+    payload: {
+      characterId: string;
+      sceneId?: string;
+      prompt: string;
+      useReferenceFirst?: boolean;
+      usePortrait?: boolean;
+      useScene?: boolean;
+      outfitId?: string;
+    },
+    signal = AbortSignal.timeout(10_000),
+  ) {
+    const result = await this.send(
+      'POST',
+      `/api/dance/${scope}/${encodeURIComponent(id)}/frame/${track}/brief`,
+      signal,
+      payload,
+    );
+    if (!result.ok) this.fail('读取首帧参考图清单', result);
+    return this.parseJson<{
+      track: 'a';
+      prompt: string;
+      targetPath: string;
+      references: Array<{
+        key: 'reference_first' | 'portrait' | 'outfit' | 'scene';
+        index: number;
+        label: string;
+        purpose: string;
+        localPath: string;
+      }>;
+    }>(result.text, '首帧参考图清单返回格式不正确');
+  }
+
+  async listDanceOutfits(
+    params: { category?: string; q?: string; offset?: number; limit?: number },
+    signal = AbortSignal.timeout(10_000),
+  ) {
+    const search = new URLSearchParams();
+    if (params.category) search.set('category', params.category);
+    if (params.q) search.set('q', params.q);
+    if (params.offset !== undefined) search.set('offset', String(params.offset));
+    if (params.limit !== undefined) search.set('limit', String(params.limit));
+    const qs = search.toString();
+    const result = await this.send('GET', `/api/dance-outfits${qs ? `?${qs}` : ''}`, signal);
+    if (!result.ok) this.fail('读取服装图库', result);
+    return this.parseJson<{
+      categories: Array<{ name: string; count: number }>;
+      total: number;
+      offset: number;
+      limit: number;
+      items: Array<{ id: string; category: string; name: string }>;
+    }>(result.text, '服装图库返回格式不正确');
+  }
+
+  async danceOutfitImage(id: string, thumb: boolean, signal: AbortSignal) {
+    const search = new URLSearchParams({ id });
+    if (thumb) search.set('thumb', '1');
+    const response = await fetch(`${this.baseUrl}/api/dance-outfits/image?${search.toString()}`, {
+      signal,
+      redirect: 'error',
+    }).catch(() => { throw new BadGatewayException('执行引擎暂不可用'); });
+    if (response.ok) return response;
+    await response.body?.cancel();
+    if (response.status === 400 || response.status === 404) throw new NotFoundException('找不到指定的服装参考图');
+    throw new BadGatewayException('读取服装参考图失败');
+  }
+
+  async submitDanceMotion(
+    scope: string,
+    id: string,
+    track: 'a',
+    payload: { model: string; characterOrientation: 'video' | 'image'; keepOriginalSound: boolean; prompt: string },
+    signal = AbortSignal.timeout(15_000),
+  ): Promise<EnginePreviewJob> {
+    const headers = this.falMediaHeaders(scope, 'kling');
+    if (!headers['x-studio-video-grant']) {
+      throw new BadRequestException('请先在左侧「模型管理」添加并保存一个 fal 视频模型（填写 fal API Key）');
+    }
+    const result = await this.send(
+      'POST',
+      `/api/dance/${scope}/${encodeURIComponent(id)}/motion/${track}`,
+      signal,
+      payload,
+      headers,
+    );
+    if (result.status === 409) throw new ConflictException('当前动作驱动任务正在执行');
+    if (result.status === 400) {
+      const msg = (() => { try { return (JSON.parse(result.text) as { error?: string }).error; } catch { return undefined; } })();
+      throw new BadRequestException(msg || '无法提交动作驱动任务，请确认已上传参考视频和角色首帧');
+    }
+    if (!result.ok) this.fail('提交动作驱动', result);
+    return this.previewJob(result);
+  }
+
+  async submitDanceCompose(
+    scope: string,
+    id: string,
+    payload: {
+      keepAudio: 'reference' | 'none';
+      title: string;
+      coverTitle: string;
+      coverSubtitle: string;
+    },
+    signal = AbortSignal.timeout(15_000),
+  ): Promise<EnginePreviewJob> {
+    const result = await this.send('POST', `/api/dance/${scope}/${encodeURIComponent(id)}/compose`, signal, payload);
+    if (result.status === 409) throw new ConflictException('合成任务正在执行，请稍候');
+    if (result.status === 400) {
+      const msg = (() => { try { return (JSON.parse(result.text) as { error?: string }).error; } catch { return undefined; } })();
+      throw new BadRequestException(msg || '请先完成动作驱动生成后再合成');
+    }
+    if (!result.ok) this.fail('提交成片合成', result);
+    return this.previewJob(result);
+  }
+
+  async danceMedia(scope: string, id: string, asset: string, signal: AbortSignal, range?: string) {
+    const response = await fetch(`${this.baseUrl}/api/dance/${scope}/${encodeURIComponent(id)}/media/${encodeURIComponent(asset)}`, {
+      signal, redirect: 'error', headers: range ? { range } : {},
+    }).catch(() => { throw new BadGatewayException('执行引擎暂不可用'); });
+    if (response.ok || response.status === 416) return response;
+    await response.body?.cancel();
+    if (response.status === 404) throw new NotFoundException('媒体文件尚未生成');
+    throw new BadGatewayException('读取媒体文件失败');
+  }
+
+  async deleteDanceWorkspace(scope: string, id: string, signal = AbortSignal.timeout(10_000)) {
+    const result = await this.send('DELETE', `/api/dance/${scope}/${encodeURIComponent(id)}`, signal);
+    if (result.status === 409) throw new ConflictException('当前项目仍有运行中的任务，请结束后再删除');
+    if (!result.ok && result.status !== 404) this.fail('清理动作复刻目录', result);
+  }
+
+  async uploadDancePoolVideo(scope: string, id: string, body: Buffer, mime: string, title = '') {
+    const query = title ? `?title=${encodeURIComponent(title)}` : '';
+    const response = await fetch(`${this.baseUrl}/api/dance-pool/${scope}/${encodeURIComponent(id)}/upload${query}`, {
+      method: 'PUT',
+      signal: AbortSignal.timeout(120_000),
+      redirect: 'error',
+      headers: { 'content-type': mime },
+      body: new Uint8Array(body),
+    }).catch(() => { throw new BadGatewayException('选材预处理服务暂不可用'); });
+    if (!response.ok) {
+      const failure = await response.json().catch(() => null) as { error?: string } | null;
+      throw new BadRequestException(failure?.error || '选材视频分析失败');
+    }
+    return response.json() as Promise<{
+      id: string;
+      title: string;
+      verdict: 'pass' | 'warn' | 'reject';
+      score: number;
+      warnings: string[];
+      metrics: Record<string, unknown>;
+    }>;
+  }
+
+  async submitDancePoolUrlImport(
+    scope: string,
+    batchId: string,
+    items: Array<{ id: string; url: string }>,
+    signal = AbortSignal.timeout(15_000),
+  ): Promise<EnginePreviewJob> {
+    const result = await this.send('POST', `/api/dance-pool/${scope}/import-urls`, signal, { batchId, items });
+    if (result.status === 409) throw new ConflictException('批量导入任务已在执行中');
+    if (result.status === 400) {
+      const msg = (() => { try { return (JSON.parse(result.text) as { error?: string }).error; } catch { return undefined; } })();
+      throw new BadRequestException(msg || '批量导入链接参数无效');
+    }
+    if (!result.ok) this.fail('提交批量选材导入', result);
+    return this.previewJob(result);
+  }
+
+  async dancePoolBatchStatus(scope: string, batchId: string, signal = AbortSignal.timeout(10_000)) {
+    const result = await this.send('GET', `/api/dance-pool/${scope}/import-batch/${encodeURIComponent(batchId)}`, signal);
+    if (result.status === 404) return null;
+    if (!result.ok) return null;
+    return this.parseJson<{
+      batchId: string;
+      items: Array<{
+        id: string;
+        url: string;
+        status: 'pending' | 'downloading' | 'ready' | 'failed';
+        error?: string;
+        analysis?: {
+          title: string;
+          verdict: 'pass' | 'warn' | 'reject';
+          score: number;
+          warnings: string[];
+          metrics: Record<string, unknown>;
+        };
+      }>;
+    }>(result.text, '批量导入状态格式不正确');
+  }
+
+  async promoteDancePoolItem(scope: string, itemId: string, projectId: string, signal = AbortSignal.timeout(30_000)) {
+    const result = await this.send(
+      'POST',
+      `/api/dance-pool/${scope}/${encodeURIComponent(itemId)}/promote/${encodeURIComponent(projectId)}`,
+      signal,
+      {},
+    );
+    if (result.status === 404) throw new NotFoundException('选材视频尚未就绪或不存在');
+    if (result.status === 409) throw new ConflictException('目标动作复刻项目正在执行任务');
+    if (!result.ok) this.fail('转入动作复刻项目', result);
+    return this.parseJson<{
+      durationSec: number; width: number; height: number; fps: number; hasAudio: boolean;
+      warnings: string[];
+    }>(result.text, '转入参考视频返回格式不正确');
+  }
+
+  async dancePoolMedia(scope: string, id: string, asset: string, signal: AbortSignal, range?: string) {
+    const response = await fetch(`${this.baseUrl}/api/dance-pool/${scope}/${encodeURIComponent(id)}/media/${encodeURIComponent(asset)}`, {
+      signal, redirect: 'error', headers: range ? { range } : {},
+    }).catch(() => { throw new BadGatewayException('执行引擎暂不可用'); });
+    if (response.ok || response.status === 416) return response;
+    await response.body?.cancel();
+    if (response.status === 404) throw new NotFoundException('选材媒体文件尚未生成');
+    throw new BadGatewayException('读取选材媒体文件失败');
+  }
+
+  async deleteDancePoolWorkspace(scope: string, id: string, signal = AbortSignal.timeout(10_000)) {
+    const result = await this.send('DELETE', `/api/dance-pool/${scope}/${encodeURIComponent(id)}`, signal);
+    if (!result.ok && result.status !== 404) this.fail('清理选材目录', result);
   }
 
   mediaHeaders(owner: string, ...kinds: Array<'text' | 'image' | 'video'>) {

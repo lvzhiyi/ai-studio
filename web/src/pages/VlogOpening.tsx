@@ -30,7 +30,7 @@ export function VlogOpening({ project, episode, disabled }: { project: string; e
     finally { setPending(false); }
   }
   return <fieldset className="card stack" disabled={disabled || pending || running}>
-    <legend>故事首帧 · 第 1 段</legend>
+    <legend>开场画面（可选）</legend>
     <div className="vlog-beat-columns">
     <div className="stack">
       <label>首帧提示词<textarea value={prompt} rows={6} maxLength={4000} onChange={e => setDraft(e.target.value)} /></label>
@@ -42,7 +42,7 @@ export function VlogOpening({ project, episode, disabled }: { project: string; e
       <button type="button" className="btn" onClick={() => picker.current?.click()}>上传自定义首帧</button>
       {state && !state.noImage && <button type="button" className="btn" onClick={() => void apply(() => vlogApi.clearOpening(project, episode.id))}>{state.version ? '清除首帧' : '不使用首帧'}</button>}
       <input hidden ref={picker} type="file" accept="image/png,image/jpeg,image/webp" onChange={e => { const file = e.currentTarget.files?.[0]; e.currentTarget.value = ''; if (file) void apply(() => vlogApi.uploadOpening(project, episode.id, file)); }} /></div>
-    <small className="muted">{state?.noImage ? '本故事不使用首帧图片，各段按文字生成。重新上传或生成首帧可恢复用图。' : '首帧供第 1 段下次生成或重拍使用。建议上传竖图，最大 5 MB。'}已有视频会保留。</small>
+    <small className="muted">{state?.noImage ? '已设为不使用开场首帧。H3 的出镜片段会自动将角色定妆照发给 fal 作人物参考，空镜只用文字。角色参考模式单独计费：768P 视频 $0.08/秒。' : state?.version ? '首帧供第 1 段下次生成或重拍使用。建议上传竖图，最大 5 MB。' : '未设置开场画面时，H3 / H3 Turbo 会自动使用角色定妆照作为出镜人物参考，无需手动生成首帧；Kling 或本地模型可点击「生成首帧」。'}已有视频会保留。</small>
     {imageUrl && <>
       <a href={imageUrl} aria-label="放大查看故事首帧" title="点击放大查看" style={{ width: 'fit-content', maxWidth: '100%', cursor: 'zoom-in' }}
         onClick={event => { event.preventDefault(); setPreviewOpen(true); }}>

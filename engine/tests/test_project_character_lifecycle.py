@@ -5,7 +5,11 @@ from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
-from studio.web import characters, jobs, projects
+from PIL import Image
+from starlette.testclient import TestClient
+
+from studio import character_refs
+from studio.web import app, characters, jobs, projects
 
 
 class ProjectCharacterLifecycle(unittest.TestCase):
@@ -107,3 +111,69 @@ class ProjectCharacterLifecycle(unittest.TestCase):
                 self.assertTrue(reference.exists())
                 self.assertNotIn(file, (output / 'runs.csv').read_text())
                 self.assertIn('other.json', (output / 'runs.csv').read_text())
+
+    def test_character_refs_library_and_json_portrait_reference_route(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            refs_dir = root / 'output' / '_character_refs'
+            (refs_dir / 'face').mkdir(parents=True)
+            (refs_dir / 'styling').mkdir(parents=True)
+            Image.new('RGB', (2000, 1000), (220, 140, 160)).save(refs_dir / 'face' / 'f001.png')
+            Image.new('RGB', (400, 600), (140, 180, 220)).save(refs_dir / 'styling' / 's001.png')
+
+            with patch.object(character_refs, 'ROOT', root), \
+                    patch.object(characters, 'ROOT', root), \
+                    patch.object(projects, 'OUTPUT', root / 'output'), \
+                    patch.object(app, 'ROOT', root), \
+                    patch.object(app, 'manager') as manager:
+                manager.return_value.busy.return_value = False
+                manager.return_value.submit.return_value = type('Job', (), {'id': 'job-ref-1', 'status': 'queued'})()
+                listing = character_refs.list_refs(category='face', query='f001')
+                self.assertEqual(listing['total'], 1)
+                self.assertEqual(listing['items'][0]['id'], 'face/f001.png')
+                self.assertEqual([c['name'] for c in listing['categories']], ['face', 'styling'])
+
+                thumb = character_refs.ref_thumbnail('face/f001.png', max_side=120)
+                self.assertTrue(thumb.is_file())
+                with Image.open(thumb) as im:
+                    self.assertLessEqual(max(im.size), 120)
+
+                for bad in ('../secret.png', 'face/../../etc/passwd', 'face/.hidden.png', 'face/missing.png'):
+                    with self.assertRaises(ValueError):
+                        character_refs.resolve_ref(bad)
+
+                client = TestClient(app.create_app())
+                res_list = client.get('/api/character-refs?limit=1')
+                self.assertEqual(res_list.status_code, 200)
+                self.assertEqual(res_list.json()['total'], 2)
+                self.assertEqual(len(res_list.json()['items']), 1)
+
+                res_img = client.get('/api/character-refs/image?id=face/f001.png&thumb=1')
+                self.assertEqual(res_img.status_code, 200)
+                self.assertEqual(res_img.headers['content-type'], 'image/jpeg')
+
+                role = characters.save('local', {'name': '小舞', 'look': 'East Asian woman'})
+                with patch.object(app, 'load_config', return_value={'comfy': {'edit': {'enabled': True}}}):
+                    bad_ref = client.post(
+                        f'/api/characters/local/{role["id"]}/portrait-reference?view=half',
+                        json={'refId': '../bad.png'},
+                    )
+                    self.assertEqual(bad_ref.status_code, 400)
+
+                    res_job = client.post(
+                        f'/api/characters/local/{role["id"]}/portrait-reference?view=half',
+                        json={'refId': 'face/f001.png'},
+                    )
+                    self.assertEqual(res_job.status_code, 201, res_job.text)
+
+                pending = characters.pending_reference('local', role['id'])
+                self.assertTrue(pending.is_file())
+                with Image.open(pending) as im:
+                    self.assertEqual((im.format, im.size), ('PNG', (1536, 768)))
+
+                with patch('studio.comfy.make_editor') as editor:
+                    editor.return_value.generate.side_effect = lambda prompt, target, **opts: target.write_bytes(b'lib-portrait')
+                    characters.generate({'comfy': {}}, 'local', role['id'], 'portrait-reference')
+                    self.assertEqual(editor.return_value.generate.call_args.kwargs['ref_image'], pending)
+                self.assertFalse(pending.exists())
+                self.assertEqual((characters.folder('local', role['id']) / 'portrait.png').read_bytes(), b'lib-portrait')

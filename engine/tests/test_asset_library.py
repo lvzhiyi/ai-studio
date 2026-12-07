@@ -62,6 +62,19 @@ class AssetLibraryTest(unittest.TestCase):
                                                 content=image.getvalue(), headers=headers).status_code, 404)
                 saved_role = client.get('/api/characters/local').json()[0]
                 self.assertIsNone(saved_role['portraits']['full'])
+                role_path = f"/api/characters/local/{role['id']}"
+                response = client.put(f'{role_path}/portrait-upload?view=side', content=image.getvalue(), headers=headers)
+                side_url = response.json()['portraits']['side']
+                side_bytes = client.get(side_url).content
+                self.assertEqual(client.delete(f'{role_path}/portraits/missing').status_code, 400)
+                manager.return_value.busy.return_value = True
+                self.assertEqual(client.delete(f'{role_path}/portraits/half').status_code, 409)
+                manager.return_value.busy.return_value = False
+                after_delete = client.delete(f'{role_path}/portraits/half').json()
+                self.assertIsNone(after_delete['portrait'])
+                self.assertIsNone(after_delete['portraits']['half'])
+                self.assertEqual(after_delete['portraits']['side'], side_url)
+                self.assertEqual(client.get(side_url).content, side_bytes)
                 manager.return_value.submit.assert_not_called()
 
     def test_project_snapshots_require_own_assets_and_update_only_on_sync(self):
@@ -190,3 +203,11 @@ class AssetLibraryTest(unittest.TestCase):
                 assets.resolve_bindings('local', role_board)
                 self.assertEqual(role_shot['voice'], '冷面总裁')
                 self.assertTrue(role_shot['voice_ref'].startswith(f'output/_assets/local/voices/{voice_id}/ref-'))
+
+                builtin_voice = client.post('/api/assets/local/voices', json={
+                    'name': '温柔女声资产', 'mode': 'builtin', 'voice': 'Serena', 'emotion': 'warm',
+                }).json()
+                overridden_role = client.post('/api/characters/local', json={
+                    'name': '切换音色角色', 'look': 'Dark hair', 'voice': 'Vivian', 'voice_id': builtin_voice['id'],
+                }).json()
+                self.assertEqual(overridden_role['voice'], 'Serena')

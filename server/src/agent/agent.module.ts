@@ -12,13 +12,19 @@ import { ChannelBootstrapController } from '../vlog/channel-bootstrap.controller
 import { VlogStore } from '../vlog/vlog.store';
 import { IdempotencyStore } from '../vlog/idempotency.store';
 import { AutopilotService } from '../vlog/autopilot.service';
+import { DanceCloneController } from '../dance/dance-clone.controller';
+import { DanceCloneStore } from '../dance/dance-clone.store';
+import { DancePoolController } from '../dance/dance-pool.controller';
+import { DancePoolStore } from '../dance/dance-pool.store';
 
 @Module({
   imports: [LlmModule],
-  controllers: [RunController, WorkspaceController, VlogController, ChannelBootstrapController],
+  controllers: [RunController, WorkspaceController, VlogController, ChannelBootstrapController, DanceCloneController, DancePoolController],
   providers: [
     RunStore,
     VlogStore,
+    DanceCloneStore,
+    DancePoolStore,
     IdempotencyStore,
     AutopilotService,
     DramaRunService,

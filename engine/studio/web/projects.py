@@ -213,7 +213,7 @@ def replace_vlog_shot(file: str, shot: dict) -> dict:
         raise ValueError('片段素材编号不匹配')
     archive = out / '_history' / f'retake-{uuid4().hex}'
     parts = [Path(folder) / f'{name}.{ext}' for folder, ext in [('images', 'png'), ('audio', 'wav'), ('clips', 'mp4')]]
-    parts.extend([Path('preview.mp4'), Path('cover.png')])
+    parts.extend([Path('clips') / f'{name}.orig.wav', Path('preview.mp4'), Path('cover.png')])
     if out.resolve() != OUTPUT.resolve() / 'agent' / Path(file).stem or any((out / p).resolve() != out.resolve() / p for p in [*parts, Path('_history')]):
         raise ValueError('无法确认片段素材目录')
     moved = []

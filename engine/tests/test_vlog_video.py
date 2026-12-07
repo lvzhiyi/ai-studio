@@ -1,17 +1,22 @@
+import base64
 import json
+import os
 import shutil
 import subprocess
 import tempfile
 import unittest
+import wave
 from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 
+import numpy as np
 from PIL import Image
 
-from studio import video
+from studio import dialogue_check, remote_media, video
 from studio.metrics import NULL
 from studio.pipeline import _build_vlog_av_prompt, _vlog
+from studio.web import assets as web_assets
 
 
 class _FakeMetrics:
@@ -286,6 +291,192 @@ class VlogVideoTest(unittest.TestCase):
             duration=4,
         )
         self.assertIn('Sunny balcony of young woman', no_img)
+
+    def test_h3_defaults_to_character_reference_without_no_image_flag(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            out = root / 'ep'
+            role_id = 'a' * 32
+            portrait = root / 'output' / '_characters' / 'local' / role_id / 'portrait.png'
+            portrait.parent.mkdir(parents=True, exist_ok=True)
+            Image.new('RGB', (64, 64), (10, 20, 30)).save(portrait)
+
+            calls: list[tuple[Path | None, str, bool]] = []
+
+            class FakeRemote(remote_media.RemoteVideo):
+                def check(self):
+                    return []
+
+                def generate(self, image, prompt, frames, dest, seed, *, character_reference=False):
+                    calls.append((image, prompt, character_reference))
+                    VlogVideoTest.make_clip(dest, 3)
+                    return {'sec': 0.1, 'peak_gb': None}
+
+            claim = base64.urlsafe_b64encode(json.dumps({
+                'owner': 'local',
+                'model': 'minimax/h3-max-turbo/image-to-video',
+                'label': 'H3 Turbo',
+            }).encode('utf-8')).decode('ascii').rstrip('=')
+            grant = f"{claim}.{'x' * 43}"
+            sb = {
+                'defaults': {'language': 'zh'},
+                'characters': {
+                    'host': {
+                        'name': '林霞',
+                        'look': 'young woman',
+                        'subject_type': 'human',
+                        'ref': f'output/_characters/local/{role_id}/portrait.png',
+                    },
+                },
+                'shots': [{'id': 1, 'duration': 3, 'characters': ['host'], 'image': 'Selfie', 'motion': 'Smiles', 'line': '早安'}],
+            }
+            cfg = {'video': {'fps': 24}, 'i2v': {'fps': 24, 'face_check': False}, 'subtitle': {}, 'comfy': {}, 'vc': {'enabled': False}}
+            with mock.patch.dict(os.environ, {'STUDIO_VIDEO_GRANT': grant}), \
+                 mock.patch('studio.pipeline.ROOT', root), \
+                 mock.patch('studio.i2v.make_engine', return_value=FakeRemote(cfg['i2v'])), \
+                 mock.patch('studio.pipeline._images') as images_mock, \
+                 mock.patch('studio.pipeline._release_memory'):
+                _vlog(sb, out, cfg, _FakeMetrics(), 1, False)
+
+            images_mock.assert_not_called()
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], portrait)
+            self.assertIn('@Image1', calls[0][1])
+            self.assertTrue(calls[0][2])
+
+    def test_continue_shot_extracts_last_frame_even_when_no_image_marker_exists(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            (out / 'opening').mkdir(parents=True)
+            (out / 'opening' / 'no-image').touch()
+            (out / 'clips').mkdir(parents=True)
+            clip1 = out / 'clips' / '01.mp4'
+            self.make_clip(clip1, 2)
+
+            captured_images: list[Path | None] = []
+
+            class FakeEngine:
+                def check(self):
+                    return []
+
+                def generate(self, image, prompt, frames, dest, seed):
+                    captured_images.append(image)
+                    VlogVideoTest.make_clip(dest, 3)
+                    return {'sec': 0.1, 'peak_gb': None}
+
+            sb = {
+                'characters': {},
+                'shots': [
+                    {'id': 1, 'duration': 2, 'transition': 'cut', 'characters': [], 'image': 'shot 1', 'line': ''},
+                    {'id': 2, 'duration': 3, 'transition': 'continue', 'characters': [], 'image': 'shot 2', 'line': ''},
+                ],
+            }
+            cfg = {'video': {'fps': 24}, 'i2v': {'fps': 24, 'face_check': False}, 'subtitle': {}, 'comfy': {}, 'vc': {'enabled': False}}
+            with mock.patch('studio.i2v.make_engine', return_value=FakeEngine()), \
+                 mock.patch('studio.pipeline._images') as images_mock, \
+                 mock.patch('studio.pipeline._release_memory'):
+                _vlog(sb, out, cfg, _FakeMetrics(), 2, False)
+
+            images_mock.assert_not_called()
+            self.assertEqual(captured_images, [out / 'images' / '02.png'])
+
+    def test_scene_asset_binding_passes_portrait_and_scene_to_remote_engine(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            out = root / 'ep'
+            role_id = 'a' * 32
+            scene_id = 'b' * 32
+            portrait = root / 'output' / '_characters' / 'local' / role_id / 'portrait.png'
+            portrait.parent.mkdir(parents=True, exist_ok=True)
+            Image.new('RGB', (64, 64), (10, 20, 30)).save(portrait)
+            scene_img = root / 'output' / '_assets' / 'local' / 'scenes' / scene_id / 'image.png'
+            scene_img.parent.mkdir(parents=True, exist_ok=True)
+            Image.new('RGB', (64, 64), (40, 50, 60)).save(scene_img)
+
+            scene_calls: list[tuple[Path | None, Path | None, Path | None, str]] = []
+
+            class FakeRemote(remote_media.RemoteVideo):
+                def check(self):
+                    return []
+
+                def generate_scene(self, opening, role_ref, scene_ref, prompt, frames, dest, seed):
+                    scene_calls.append((opening, role_ref, scene_ref, prompt))
+                    VlogVideoTest.make_clip(dest, 3)
+                    return {'sec': 0.1, 'peak_gb': None}
+
+            claim = base64.urlsafe_b64encode(json.dumps({
+                'owner': 'local',
+                'model': 'minimax/h3-max-turbo/image-to-video',
+                'label': 'H3 Turbo',
+            }).encode('utf-8')).decode('ascii').rstrip('=')
+            grant = f"{claim}.{'x' * 43}"
+            sb = {
+                'defaults': {'language': 'zh'},
+                'characters': {
+                    'host': {
+                        'name': '林霞',
+                        'look': 'young woman',
+                        'subject_type': 'human',
+                        'ref': f'output/_characters/local/{role_id}/portrait.png',
+                    },
+                },
+                'shots': [
+                    {'id': 1, 'duration': 3, 'characters': ['host'], 'scene_asset_id': scene_id, 'image': 'Selfie', 'motion': 'Smiles', 'line': '早'},
+                    {'id': 2, 'duration': 3, 'characters': [], 'scene_asset_id': scene_id, 'image': 'POV', 'motion': 'Looks around', 'line': ''},
+                ],
+            }
+            cfg = {'video': {'fps': 24}, 'i2v': {'fps': 24, 'face_check': False}, 'subtitle': {}, 'comfy': {}, 'vc': {'enabled': False}}
+            with mock.patch.dict(os.environ, {'STUDIO_VIDEO_GRANT': grant}), \
+                 mock.patch('studio.pipeline.ROOT', root), \
+                 mock.patch.object(web_assets, 'ROOT', root), \
+                 mock.patch('studio.i2v.make_engine', return_value=FakeRemote(cfg['i2v'])), \
+                 mock.patch('studio.pipeline._release_memory'):
+                _vlog(sb, out, cfg, _FakeMetrics(), 1, False)
+                _vlog(sb, out, cfg, _FakeMetrics(), 2, False)
+
+            self.assertEqual(len(scene_calls), 2)
+            self.assertEqual(scene_calls[0][:3], (None, portrait, scene_img))
+            self.assertIn('@Image1', scene_calls[0][3])
+            self.assertIn('@Image2', scene_calls[0][3])
+            self.assertEqual(scene_calls[1][:3], (None, None, scene_img))
+            self.assertIn('@Image1', scene_calls[1][3])
+
+    def test_dialogue_check_and_prompt_sanitization(self):
+        dirty = "【唯一允许说出的对白】\n你好\n【人物背景 · 表演参考】\n26岁，苏州打工。\n【本段镜头】\n微笑"
+        cleaned = dialogue_check.sanitize_video_prompt(dirty)
+        self.assertNotIn('人物背景', cleaned)
+        self.assertNotIn('26岁', cleaned)
+        self.assertIn('【本段镜头】', cleaned)
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            sr = 24000
+
+            def write_tone_wav(name: str, total_sec: float, active_start: float, active_end: float) -> Path:
+                p = root / name
+                t = np.arange(int(total_sec * sr), dtype=np.float32) / sr
+                sig = np.zeros_like(t)
+                mask = (t >= active_start) & (t <= active_end)
+                sig[mask] = 0.35 * np.sin(2 * np.pi * 650.0 * t[mask])
+                pcm = (sig * 32767).astype(np.int16)
+                with wave.open(str(p), 'wb') as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(sr)
+                    w.writeframes(pcm.tobytes())
+                return p
+
+            silent_unexpected = write_tone_wav('silent_bad.wav', 4.0, 0.5, 2.5)
+            self.assertEqual(dialogue_check.check_clip_dialogue(silent_unexpected, '', 'zh')['reason'], 'unexpected_speech_in_silent_shot')
+
+            normal_speech = write_tone_wav('normal.wav', 4.0, 0.8, 2.2)
+            self.assertEqual(dialogue_check.check_clip_dialogue(normal_speech, '你好呀今天真开心', 'zh')['status'], 'ok')
+
+            missing_speech = write_tone_wav('missing.wav', 4.0, 0.0, 0.0)
+            self.assertEqual(dialogue_check.check_clip_dialogue(missing_speech, '今天天气真不错', 'zh')['reason'], 'speech_missing')
+
+            too_long = write_tone_wav('too_long.wav', 8.0, 0.3, 6.5)
+            self.assertEqual(dialogue_check.check_clip_dialogue(too_long, '早安', 'zh')['reason'], 'speech_too_long')
 
     @staticmethod
     def make_clip(path: Path, seconds: int) -> None:

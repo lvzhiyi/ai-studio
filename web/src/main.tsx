@@ -14,16 +14,18 @@ import { History } from "./pages/History";
 import { Quick } from "./pages/Quick";
 import { Agent } from "./pages/Agent";
 import { Assets } from "./pages/Assets";
-import { VlogCreate, VlogDetail } from "./pages/Vlog";
+import { VlogCreate, VlogDetail, VlogList } from "./pages/Vlog";
 import { ChannelIncubator } from "./pages/ChannelIncubator";
+import { DanceClone } from "./pages/DanceClone";
 import { Models } from "./pages/Models";
 import { MANAGED, SessionGate } from "./session";
 
 const NAV: [string, string, string][] = [
   ["", "总览", "◎"],
   ["incubate", "热点起号", "✧"],
-  ["agent", "短剧 Agent", "✦"],
-  ["projects", "项目", "▤"],
+  ["dance", "动作复刻", "♫"],
+  ["vlog", "Vlog", "▤"],
+  ["drama", "短剧", "✦"],
   ["assets", "资产库", "♙"],
   ["models", "模型管理", "◈"],
   ["quick", "试一张图", "◐"],
@@ -59,25 +61,28 @@ function JobBar() {
   );
 }
 
-const MANAGED_PAGES = new Set(["incubate", "agent", "projects", "p", "jobs", "assets", "vlog", "models"]);
+const MANAGED_PAGES = new Set(["incubate", "dance", "drama", "agent", "projects", "p", "jobs", "assets", "vlog", "models"]);
 
 function App({ user, logout }: { user?: string; logout?: () => void }) {
   const route = useRoute();
   const [page, ...rest] = route;
   const oldScriptLink = page === "scripts";
   const oldCharacterLink = page === "characters";
+  const oldProjectsLink = page === "projects";
   useEffect(() => {
     if (oldScriptLink) window.location.replace(href("agent"));
     if (oldCharacterLink) window.location.replace(href("assets", "characters"));
-  }, [oldScriptLink, oldCharacterLink]);
+    if (oldProjectsLink) window.location.replace(href("drama"));
+  }, [oldScriptLink, oldCharacterLink, oldProjectsLink]);
   let body;
-  const selected = oldScriptLink ? "agent" : oldCharacterLink ? "assets" : MANAGED && !page ? "projects" : page ?? "";
+  const selected = oldScriptLink ? "agent" : oldCharacterLink ? "assets" : oldProjectsLink ? "drama" : MANAGED && !page ? "drama" : page ?? "";
   switch (selected) {
     case "": body = <Dashboard />; break;
     case "incubate": body = <ChannelIncubator />; break;
+    case "dance": body = <DanceClone />; break;
+    case "drama": body = <Projects user={user} />; break;
     case "agent": body = <Agent id={oldScriptLink ? undefined : rest[0]} user={user} />; break;
-    case "projects": body = <Projects />; break;
-    case "vlog": body = !rest[0] || rest[0] === "new" ? <VlogCreate /> : <VlogDetail key={rest.join('/')} id={rest[0]} episodeId={rest[1] === 'story' ? rest[2] : undefined} />; break;
+    case "vlog": body = !rest[0] ? <VlogList /> : rest[0] === "new" ? <VlogCreate /> : <VlogDetail key={rest.join('/')} id={rest[0]} episodeId={rest[1] === 'story' ? rest[2] : undefined} />; break;
     case "assets": body = <Assets tab={rest[0]} />; break;
     case "models": body = <Models />; break;
     case "p": body = <ProjectPage file={rest[0]} tab={rest[1] || "shots"} />; break;
@@ -88,7 +93,7 @@ function App({ user, logout }: { user?: string; logout?: () => void }) {
     default: body = <div className="pad">页面不存在</div>;
   }
   if (MANAGED && !MANAGED_PAGES.has(selected)) body = <div className="pad">此工具仅在本机引擎控制台提供。</div>;
-  const active = selected === "p" || selected === "vlog" ? "projects" : selected;
+  const active = selected === "p" || selected === "agent" ? "drama" : selected;
   return (
     <div className="shell">
       <aside className="side">

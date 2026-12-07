@@ -1,0 +1,41 @@
+{
+  "title": "练了十遍，终于卡准了",
+  "defaults": {
+    "voice": "Serena",
+    "language": "zh"
+  },
+  "packaging": {
+    "hard_subtitles": true,
+    "safe_zone": "douyin",
+    "subtitle_style": "clean",
+    "bgm_preset": "upbeat_pop",
+    "bgm_volume": 0.28,
+    "bgm_ducking": true,
+    "generate_cover": true,
+    "cover_title": "练了十遍，终于卡准了",
+    "cover_subtitle": "姜玲的舞蹈房 · EP.01"
+  },
+  "characters": {
+    "host": {
+      "name": "姜玲",
+      "look": "23-year-old East Asian woman with fair porcelain skin, graceful slender hourglass figure, slim waist and delicate collarbone. Long voluminous jet-black wavy hair cascading softly over her shoulders. Delicate oval face, expressive dark almond eyes with subtle winged eyeliner and natural lower-lid fullness, refined nose, soft rosy-red lips, and a poised yet gently alluring gaze. Wearing a tailored fitted black mini blazer dress with cinched waist, clean modern styling, soft beauty studio lighting, photorealistic portrait.",
+      "subject_type": "human",
+      "ref": "output/_characters/local/2abe38e3a7294c36b14540b8c9e5b05d/portrait.png"
+    }
+  },
+  "shots": [
+    {
+      "id": 1,
+      "scene_asset_id": "005759d2c2b1401093bf1b4408789fcb",
+      "duration": 12,
+      "transition": "cut",
+      "characters": [
+        "host"
+      ],
+      "image": "Vertical candid smartphone third-person shot following {host} naturally. 极简暖灰素墙舞蹈房角落，右侧可见浅木色门框边缘，柔和正面室内补光在墙面留出轻柔自然阴影，9:16 竖屏固定三脚架中景（头顶留白至大腿中段）。. 身穿与参考图完全一致的深灰色修身大领长袖露腰练功上衣与高腰黑色紧身练功裤，一头自然蓬松的黑长微卷披肩发，清透自然妆容，环境极简干净无杂物。. 前 3 秒站定在灰墙前，手指自然轻拨一侧黑长卷发，看着镜头弯眼轻笑开口说话；第 4 秒话音落下后嘴角含笑闭嘴，顺着轻快节拍流畅展开肩颈、手部卡点与柔美腰身律动，顺势轻转半身带起长发微扬再回正；最后 2 秒略微前倾靠近镜头，温柔甜笑双手比出小心心。\nSetting reference — 极简灰墙练舞角: Minimalist modern Chinese apartment indoor corner for vertical dance filming: smooth matte warm-gray plastered wall as the main backdrop, a subtle vertical light-oak wooden doorframe edge on the right side, clean uncluttered floor space, soft diffused frontal ring-light illumination casting a gentle soft shadow behind the subject area, clean high-aesthetic smartphone photography look, 9:16 vertical composition.",
+      "motion": "固定三脚架 9:16 竖屏手机实拍质感，柔和正面补光与暖灰墙面轻柔投影，自然真实肤质与发丝律动，全程稳定机位中景不切镜。 前 3 秒站定在灰墙前，手指自然轻拨一侧黑长卷发，看着镜头弯眼轻笑开口说话；第 4 秒话音落下后嘴角含笑闭嘴，顺着轻快节拍流畅展开肩颈、手部卡点与柔美腰身律动，顺势轻转半身带起长发微扬再回正；最后 2 秒略微前倾靠近镜头，温柔甜笑双手比出小心心。. Ambient sound: 安静的舞蹈房室内环境音与清晰自然的轻快舞曲节拍. Continuity: 严格保持与角色定妆照一致的五官、发型及深灰露腰练功服，固定暖灰墙与浅木门框机位。",
+      "line": "练了十遍，终于卡准了。",
+      "emotion": "温柔低柔、带点慵懒笑意，像深夜对着镜头轻声聊天"
+    }
+  ]
+}

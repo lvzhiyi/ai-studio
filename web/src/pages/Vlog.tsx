@@ -3,9 +3,9 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, API_BASE, SUBJECT_LABELS } from '../api';
 import { VlogOpening } from './VlogOpening';
 import { CardDelete } from '../components/CardDelete';
-import { scriptPackage, shotPrompt } from '../vlog-export';
+import { scriptPackage } from '../vlog-export';
 import { Empty, ErrorBox, Field, Loading } from '../components/ui';
-import { go, href, useAsync, useToast } from '../hooks';
+import { go, href, useAsync, useOnProjectJobFinished, useToast } from '../hooks';
 import {
   BEAT_TRANSITION_LABELS,
   BGM_PRESET_LABELS,
@@ -50,7 +50,9 @@ export function VlogCreate() {
   }
 
   return <div className="stack">
-    <h1>新建角色 Vlog</h1>
+    <div className="page-head">
+      <div><a href={href('vlog')} className="small muted">← Vlog</a><h1>新建角色 Vlog</h1></div>
+    </div>
     <p className="muted">选一个角色开一档连载，每期都有独立的节拍草稿。</p>
     {error ? <ErrorBox error={error} onRetry={reload} /> : !roles ? <Loading /> : !roles.length ? (
       <Empty title="还没有角色"><a href={href('assets', 'characters')}>去资产库创建角色</a></Empty>
@@ -65,20 +67,39 @@ export function VlogCreate() {
   </div>;
 }
 
+export function VlogList() {
+  const { data: vlogs, error, reload } = useAsync(vlogApi.list, []);
+  useOnProjectJobFinished(null, reload);
+  return (
+    <div className="stack">
+      <div className="page-head">
+        <div>
+          <h1>Vlog</h1>
+          <div className="muted">角色 Vlog 连载 · 选一个角色开一档连载，按期生成故事与节拍成片</div>
+        </div>
+        <div className="row wrap">
+          <a className="btn" href={href('incubate')}>热点分析 · 一键起号</a>
+          <a className="btn primary" href={href('vlog', 'new')}>新建角色 Vlog</a>
+        </div>
+      </div>
+      {error ? <ErrorBox error={error} onRetry={reload} /> : !vlogs ? <Loading /> : !vlogs.length ? (
+        <Empty title="还没有 Vlog 连载">点击右上角「新建角色 Vlog」从已有角色开一档连载，或去<a href={href('incubate')}>热点起号</a>一键孵化。</Empty>
+      ) : <VlogProjects data={vlogs} reload={reload} />}
+    </div>
+  );
+}
+
 export function VlogProjects({ data, reload }: { data: Awaited<ReturnType<typeof vlogApi.list>>; reload: () => void }) {
-  return <section className="stack">
-    <h2>角色 Vlog</h2>
-    {data.length ? <div className="project-grid">
-      {data.map((item) => <div key={item.id} className="deletable"><a className="project-card" href={href('vlog', item.id)}>
-        <div className="cover vlog-cover"><span className="muted">暂无首帧</span>{!!item.episodeCount && <img loading="lazy" alt="" src={vlogApi.cover(item.id)} onError={e => { e.currentTarget.hidden = true; }} />}</div>
-        <div className="project-body"><div className="project-title">{item.title}</div>
-          <div className="muted small">{item.characterName} · {item.episodeCount} 个故事 · {item.shotCount} 个片段</div>
-          {item.channel && <div className="muted small">
-            {item.channel.platforms.map((p) => PLATFORM_LABELS[p]).join('/')} · 每 {item.channel.cadenceDays} 天 · {CHANNEL_STATUS_LABELS[item.channel.status]}
-          </div>}</div>
-      </a><CardDelete name={item.title} detail={`将删除本项目、草稿、${item.episodeCount} 个故事及其生成素材。角色和角色记忆保留。`} remove={async () => { await vlogApi.remove(item.id); reload(); }} /></div>)}
-    </div> : <p className="muted">还没有 Vlog 连载。</p>}
-  </section>;
+  return <div className="project-grid">
+    {data.map((item) => <div key={item.id} className="deletable"><a className="project-card" href={href('vlog', item.id)}>
+      <div className="cover vlog-cover"><span className="muted">暂无首帧</span>{!!item.episodeCount && <img loading="lazy" alt="" src={vlogApi.cover(item.id)} onError={e => { e.currentTarget.hidden = true; }} />}</div>
+      <div className="project-body"><div className="project-title">{item.title}</div>
+        <div className="muted small">{item.characterName} · {item.episodeCount} 个故事 · {item.shotCount} 个片段</div>
+        {item.channel && <div className="muted small">
+          {item.channel.platforms.map((p) => PLATFORM_LABELS[p]).join('/')} · 每 {item.channel.cadenceDays} 天 · {CHANNEL_STATUS_LABELS[item.channel.status]}
+        </div>}</div>
+    </a><CardDelete name={item.title} detail={`将删除本项目、草稿、${item.episodeCount} 个故事及其生成素材。角色和角色记忆保留。`} remove={async () => { await vlogApi.remove(item.id); reload(); }} /></div>)}
+  </div>;
 }
 
 export function VlogDetail({ id, episodeId }: { id: string; episodeId?: string }) {
@@ -243,7 +264,7 @@ function VlogWorkspace({ id, initial, episodeId }: { id: string; initial: Awaite
     </div>;
   }
   return <div className="stack">
-    <div className="page-head"><div><a href={href('projects')}>← 项目</a><h1>{initial.project.title}</h1></div>
+    <div className="page-head"><div><a href={href('vlog')} className="small muted">← Vlog</a><h1>{initial.project.title}</h1></div>
       <span className="muted">角色 Vlog · {initial.project.characterName}{roleProfile?.subject_type && roleProfile.subject_type !== 'human' ? `（${SUBJECT_LABELS[roleProfile.subject_type]}）` : ''}</span></div>
     <section className="stack tight" aria-label="故事列表">
       <h2>故事列表 <small className="muted">{episodes.length} 个故事</small></h2>
@@ -380,7 +401,7 @@ const BEAT_FIELDS = [ ['scene', '场景与光线'], ['detail', '服装与道具'
 type ClipAsset = { kind: string; id: string; name: string; description: string };
 
 function ClipField({ label, value, assets, required, maxLength, change }: {
-  label: string; value: string; assets: ClipAsset[]; required: boolean; maxLength: number; change: (value: string) => void;
+  label: string; value: string; assets: ClipAsset[]; required: boolean; maxLength: number; change: (value: string, asset?: ClipAsset) => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
   const [cursor, setCursor] = useState<number | null>(null);
@@ -396,7 +417,7 @@ function ClipField({ label, value, assets, required, maxLength, change }: {
     const detail = asset.kind === '场景' && asset.description?.trim() && asset.description.trim() !== asset.name.trim() && label !== '台词或旁白' ? `（${asset.description.trim()}）` : '';
     const insert = prefix + (prefix.length + detail.length + end.length <= maxLength ? detail : '');
     if (insert.length + end.length > maxLength) { toast(`引用后超过 ${maxLength} 字`, 'fail'); return; }
-    change(insert + end); setCursor(null);
+    change(insert + end, asset); setCursor(null);
     requestAnimationFrame(() => { input.current?.focus(); input.current?.setSelectionRange(insert.length, insert.length); });
   }
   return <div onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) setCursor(null); }}>
@@ -478,7 +499,7 @@ function EpisodeEditor({ project, initial, channel, diary, onDiary, onDelete, sc
     try {
       const sceneId = draft.snapshot.scene?.id;
       const [roles, scenes] = await Promise.all([vlogApi.roles(), sceneId ? api.scenes() : Promise.resolve([])]);
-      const { bytes, missing } = await scriptPackage(draft, index, diary, roles.find(r => r.id === draft.snapshot.character.id), scenes.find(s => s.id === sceneId), API_BASE);
+      const { bytes, missing } = await scriptPackage(draft, index, diary, roles.find(r => r.id === draft.snapshot.character.id), scenes.find(s => s.id === sceneId), API_BASE, await vlogApi.prompts(project, draft));
       const link = document.createElement('a');
       link.href = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: 'application/zip' }));
       link.download = `${draft.topic.replace(/[\\/:*?"<>|]/g, '_').slice(0, 70)}-${index === null ? '整期' : `第${index + 1}段`}-脚本.zip`;
@@ -630,12 +651,15 @@ function EpisodeEditor({ project, initial, channel, diary, onDiary, onDelete, sc
       <div className="row wrap"><button type="button" className="btn" disabled={styleInput === (saved.filmingStyle ?? '')} onClick={() => void saveStyle()}>保存本期要求</button>
         <small className="muted">保存后用于本故事的首帧生成、片段视频和即梦提示词。留空可关闭。</small></div>
     </fieldset>
-    <details open>
-      <summary>{draft.beats.length} 段 / {total} 秒{draft.segmentMode ? ` · ${SEGMENT_MODE_LABELS[draft.segmentMode]}` : ''}{draft.snapshot.scene ? ` · 场景：${draft.snapshot.scene.name}` : ''}{confirmed ? ' · 已记入日记' : ''}</summary>
+    <section className="stack">
+      <header className="stack tight">
+        <small className="muted">全故事分镜</small>
+        <h2 style={{ margin: 0, fontSize: 'clamp(1.5rem, 3vw, 2rem)' }}>{draft.beats.length} 段 · 共 {total} 秒</h2>
+        <small className="muted">主角入镜 {percentage}% · POV 空镜 {100 - percentage}%{draft.snapshot.scene ? ` · 场景：${draft.snapshot.scene.name}` : ''}{confirmed ? ' · 已记入日记' : ''}{draft.source === 'demo' ? ' · 演示模板（未配置文本模型）' : ''}</small>
+      </header>
       <VlogOpening project={project} episode={draft} disabled={!!(busy || filming)} />
       <form className="stack" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
-        <p className="muted">主角入镜 {percentage}% · POV 空镜 {100 - percentage}%
-          {draft.source === 'demo' ? ' · 演示模板（未配置文本模型）' : ''}</p>
+        <h3 style={{ margin: 0 }}>片段列表</h3>
         {draft.beats.map((beat, index) => <fieldset className="card stack" key={index} disabled={busy}>
           <legend><span className="row wrap"><span>第 {index + 1} 段</span><span className="row">
             {progress?.locked && editing === null && <button type="button" className="btn small" disabled={busy || filming} onClick={() => setEditing(index)}>{progress.shots[index] ? '编辑重拍' : '编辑片段'}</button>}
@@ -662,8 +686,17 @@ function EpisodeEditor({ project, initial, channel, diary, onDiary, onDelete, sc
           </div>
           <small className="muted">输入 @ 引用场景或本档角色</small>
           {BEAT_FIELDS.map(([field, label]) => <ClipField key={field} label={label} value={beat[field]} required={field === 'scene' || field === 'action'} maxLength={field === 'continuity' ? 400 : 240}
-            assets={[{ kind: '角色', id: draft.snapshot.character.id, name: draft.snapshot.character.name, description: draft.snapshot.character.look }, ...scenes.map(s => ({ ...s, kind: '场景' }))]}
-            change={value => changeBeat(index, { [field]: value })} />)}
+            assets={field === 'line'
+              ? [{ kind: '角色', id: draft.snapshot.character.id, name: draft.snapshot.character.name, description: draft.snapshot.character.look }]
+              : [{ kind: '角色', id: draft.snapshot.character.id, name: draft.snapshot.character.name, description: draft.snapshot.character.look }, ...scenes.map(s => ({ ...s, kind: '场景' }))]}
+            change={(value, asset) => changeBeat(index, { [field]: value, ...(field !== 'line' && asset?.kind === '场景' && { sceneAssetId: asset.id }) })} />)}
+          {beat.sceneAssetId && (() => {
+            const boundScene = scenes.find(s => s.id === beat.sceneAssetId);
+            return <div className="stack tight">
+              <div className="row wrap"><small>场景参考图：{boundScene?.name || '已绑定场景'} · H3 生成时发送给 fal</small><button className="btn small" type="button" onClick={() => changeBeat(index, { sceneAssetId: undefined })}>解除绑定</button></div>
+              {boundScene && !boundScene.image && <small style={{ color: 'var(--danger, #c62828)' }}>⚠ 该场景尚未上传或生成场景图，请先到资产库补图或解除绑定</small>}
+            </div>;
+          })()}
           </fieldset>
           <div className="stack vlog-beat-media"><strong>片段视频</strong>
           {editing === index ? <div className="row wrap"><button className="btn primary" disabled={busy || filming}>{progress?.shots[index] ? '保存并重拍此段' : '保存并生成此段视频'}</button>
@@ -676,11 +709,37 @@ function EpisodeEditor({ project, initial, channel, diary, onDiary, onDelete, sc
           {index > 0 && beat.transition === 'continue' && (
             <small className="muted">生成时自动截取第 {index} 段尾帧作为本段首帧，请先生成第 {index} 段视频。</small>
           )}
-          {progress?.shots[index]?.status === 'succeeded' && <video controls preload="metadata" width={180} aria-label={`第 ${index + 1} 段视频`} src={vlogApi.video(project, saved.id, String(index + 1), progress.shots[index]?.id)} />}
+          {progress?.shots[index]?.status === 'succeeded' && <>
+            <video controls preload="metadata" width={180} aria-label={`第 ${index + 1} 段视频`} src={vlogApi.video(project, saved.id, String(index + 1), progress.shots[index]?.id)} />
+            {(() => {
+              const vc = progress.shots[index]?.voiceConvert;
+              const sc = progress.shots[index]?.speechCheck;
+              const vcReasonLabel: Record<string, string> = {
+                no_voice: '未绑定角色音色，已保留原声',
+                no_engine: '未启用音色修正，已保留原声',
+                no_audible_audio: '未检测到可转换人声，已保留原声',
+              };
+              const scReasonLabel = sc?.status === 'warn'
+                ? sc.reason === 'speech_missing'
+                  ? '⚠ 台词检测：未检测到明显说话声'
+                  : sc.reason === 'speech_too_long'
+                    ? `⚠ 台词检测：语音偏长（约 ${sc.active_sec ?? '-'}s / 预计 ${sc.expected_sec ?? '-'}s），请复听是否夹杂多余语句`
+                    : `⚠ 台词检测：静音镜头检测到人声（约 ${sc.active_sec ?? '-'}s），请复听`
+                : null;
+              return <>
+                {vc?.status === 'ok' && <small className="muted">音色已修正：{vc.voice || '角色音色'}（{vc.engine || 'S2S'}）</small>}
+                {vc?.status === 'failed' && <small style={{ color: 'var(--danger, #c62828)' }}>⚠ 音色修正失败，当前为视频原声</small>}
+                {vc?.status === 'skipped' && vc.reason && vc.reason !== 'no_line' && (
+                  <small className="muted">{vcReasonLabel[vc.reason] ?? '音色修正已跳过'}</small>
+                )}
+                {scReasonLabel && <small style={{ color: 'var(--danger, #c62828)' }}>{scReasonLabel}</small>}
+              </>;
+            })()}
+          </>}
           <div className="row">
             <button type="button" className="btn small" disabled={!roles} onClick={async () => {
-              try { await navigator.clipboard.writeText(shotPrompt(draft, index, roles?.find(r => r.id === draft.snapshot.character.id))); toast('本段完整提示词已复制，可粘贴到即梦', 'ok'); }
-              catch { toast('无法访问剪贴板，请导出此段脚本并复制逐段提示词', 'fail'); }
+              try { await navigator.clipboard.writeText((await vlogApi.prompts(project, draft))[index]); toast('本段完整提示词已复制，可粘贴到即梦', 'ok'); }
+              catch (e) { toast(`未能复制：${(e as Error).message}`, 'fail'); }
             }}>复制即梦提示词</button>
             <button type="button" className="btn small" disabled={packing} onClick={() => void exportScript(index)}>导出此段脚本</button>
           </div>
@@ -755,7 +814,7 @@ function EpisodeEditor({ project, initial, channel, diary, onDiary, onDelete, sc
           </div>;
         })()}
       </div>}
-    </details>
+    </section>
   </article>;
 }
 

@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from contextlib import asynccontextmanager
 import copy
 import re
@@ -46,7 +47,12 @@ from ..tts import BUILTIN_VOICES
 from . import projects as P
 from . import characters as C
 from . import assets as A
+from .. import character_refs as CR
+from .. import dance_clone as D
+from .. import dance_outfits as DO
+from .. import dance_pool as DP
 from .jobs import JobManager, ProjectBusy
+from .. import prompt_trace
 
 STATIC = Path(__file__).parent / "static"
 jobs: JobManager | None = None
@@ -211,6 +217,246 @@ async def uploaded_audio(request: Request):
     return bytes(audio), content_type
 
 
+async def uploaded_video(request: Request):
+    content_type = request.headers.get('content-type', '').split(';', 1)[0].strip().lower()
+    if content_type not in D.VIDEO_EXT_BY_MIME:
+        raise ValueError('仅支持 MP4、MOV 或 WebM 视频')
+    video = bytearray()
+    async for chunk in request.stream():
+        if len(video) + len(chunk) > D.MAX_REFERENCE_VIDEO_BYTES:
+            return None, content_type
+        video.extend(chunk)
+    return bytes(video), content_type
+
+
+@handle
+async def dance_reference(request: Request):
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    D.folder(scope, ident)
+    if manager().busy_prefix(f'dance:{scope}:{ident}:'):
+        raise ProjectBusy('请等待当前动作复刻任务结束后再替换参考视频')
+    data, content_type = await uploaded_video(request)
+    if data is None:
+        return ok({'error': '参考视频不能超过 30 MB'}, 413)
+    return ok(await asyncio.to_thread(D.save_and_analyze_reference, scope, ident, data, content_type))
+
+
+@handle
+async def dance_frame_upload(request: Request):
+    scope, ident, track = (request.path_params[k] for k in ('scope', 'ident', 'track'))
+    if track not in D.TRACKS:
+        raise ValueError('当前仅支持单轨复刻（轨道 a）')
+    work = D.folder(scope, ident)
+    if manager().busy(f'dance:{scope}:{ident}:frame:{track}') or manager().busy(f'dance:{scope}:{ident}:motion:{track}'):
+        raise ProjectBusy('请先等待当前轨道任务结束')
+    image, content_type = await uploaded_image(request)
+    if image is None:
+        return ok({'error': '图片不能超过 5 MB'}, 413)
+    C.save_reference(work / f'frame_{track}.png', image, content_type)
+    return ok({'saved': True, 'track': track})
+
+
+@handle
+async def dance_frame_brief(request: Request):
+    scope, ident, track = (request.path_params[k] for k in ('scope', 'ident', 'track'))
+    body = await request.json()
+    return ok(D.build_frame_brief(scope, ident, track, body if isinstance(body, dict) else {}))
+
+
+@handle
+async def dance_frame_generate(request: Request):
+    scope, ident, track = (request.path_params[k] for k in ('scope', 'ident', 'track'))
+    if track not in D.TRACKS:
+        raise ValueError('当前仅支持单轨复刻（轨道 a）')
+    D.folder(scope, ident)
+    owner = f'dance:{scope}:{ident}:frame:{track}'
+    if manager().busy(owner):
+        raise ProjectBusy('首帧生成任务正在执行')
+    body = await request.json()
+    D.prepare_frame_request(scope, ident, track, body)
+    job = manager().submit('dance-frame', ['dance-frame', scope, ident, track], '动作复刻 · 生成角色首帧', owner,
+                           media_env=media_environment(request, 'image'))
+    return ok({'id': job.id, 'status': job.status, 'stage': job.stage, 'progress': job.progress}, 201)
+
+
+@handle
+async def dance_motion(request: Request):
+    scope, ident, track = (request.path_params[k] for k in ('scope', 'ident', 'track'))
+    if track not in D.TRACKS:
+        raise ValueError('当前仅支持单轨复刻（轨道 a）')
+    D.folder(scope, ident)
+    owner = f'dance:{scope}:{ident}:motion:{track}'
+    if manager().busy(owner):
+        raise ProjectBusy(f'{track.upper()} 轨动作驱动任务正在执行')
+    body = await request.json()
+    D.prepare_motion_request(scope, ident, track, body)
+    env = media_environment(request, 'video')
+    if 'STUDIO_VIDEO_GRANT' not in env:
+        raise ValueError('缺少 fal 视频模型授权，请在「模型管理」添加 fal 视频模型')
+    job = manager().submit('dance-motion', ['dance-motion', scope, ident, track], '动作复刻 · 动作驱动', owner,
+                           media_env=env)
+    return ok({'id': job.id, 'status': job.status, 'stage': job.stage, 'progress': job.progress}, 201)
+
+
+@handle
+async def dance_compose(request: Request):
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    D.folder(scope, ident)
+    owner = f'dance:{scope}:{ident}:compose'
+    if manager().busy(owner) or manager().busy_prefix(f'dance:{scope}:{ident}:motion:'):
+        raise ProjectBusy('请等待动作驱动或合成任务结束后再合成')
+    body = await request.json()
+    D.prepare_compose_request(scope, ident, body)
+    job = manager().submit('dance-compose', ['dance-compose', scope, ident], '动作复刻 · 合成成片', owner)
+    return ok({'id': job.id, 'status': job.status, 'stage': job.stage, 'progress': job.progress}, 201)
+
+
+DANCE_MEDIA_ASSETS = {
+    'reference.mp4': 'video/mp4',
+    'reference_first.png': 'image/png',
+    'frame_a.png': 'image/png',
+    'track_a.mp4': 'video/mp4',
+    'final.mp4': 'video/mp4',
+    'cover.png': 'image/png',
+}
+
+
+@handle
+async def dance_media(request: Request):
+    scope, ident, asset = (request.path_params[k] for k in ('scope', 'ident', 'asset'))
+    media_type = DANCE_MEDIA_ASSETS.get(asset)
+    if not media_type:
+        raise P.NotFound('找不到请求的动作复刻文件')
+    path = D.folder(scope, ident) / asset
+    if path.is_symlink() or not path.is_file():
+        raise P.NotFound('动作复刻文件尚未生成')
+    return FileResponse(path, media_type=media_type)
+
+
+@handle
+async def dance_outfits_list(request: Request):
+    qp = request.query_params
+    category = qp.get('category', '')
+    q = qp.get('q', '')
+    try:
+        offset = int(qp.get('offset', '0'))
+    except ValueError:
+        offset = 0
+    try:
+        limit = int(qp.get('limit', '36'))
+    except ValueError:
+        limit = 36
+    return ok(await asyncio.to_thread(DO.list_outfits, category, q, offset, limit))
+
+
+@handle
+async def dance_outfits_image(request: Request):
+    qp = request.query_params
+    outfit_id = qp.get('id', '')
+    use_thumb = qp.get('thumb', '') in ('1', 'true', 'yes')
+    if use_thumb:
+        path = await asyncio.to_thread(DO.outfit_thumbnail, outfit_id)
+        return FileResponse(path, media_type='image/jpeg', headers={'Cache-Control': 'private, max-age=86400'})
+    path = await asyncio.to_thread(DO.resolve_outfit, outfit_id)
+    ext = path.suffix.lower()
+    media_type = 'image/jpeg' if ext in ('.jpg', '.jpeg') else 'image/webp' if ext == '.webp' else 'image/png'
+    return FileResponse(path, media_type=media_type, headers={'Cache-Control': 'private, max-age=86400'})
+
+
+@handle
+async def dance_delete(request: Request):
+    import shutil
+
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    work = D.folder(scope, ident)
+    if manager().busy_prefix(f'dance:{scope}:{ident}:'):
+        raise ProjectBusy('请等待当前动作复刻任务结束后再删除')
+    if work.exists():
+        shutil.rmtree(work)
+    return ok({'deleted': True})
+
+
+@handle
+async def dance_pool_upload(request: Request):
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    DP.pool_folder(scope, ident)
+    data, content_type = await uploaded_video(request)
+    if data is None:
+        return ok({'error': '参考视频不能超过 30 MB'}, 413)
+    title = request.query_params.get('title', '')
+    return ok(await asyncio.to_thread(DP.save_and_analyze_upload, scope, ident, data, content_type, title))
+
+
+@handle
+async def dance_pool_import_urls(request: Request):
+    scope = request.path_params['scope']
+    body = await request.json()
+    batch_id = str(body.get('batchId') or '')
+    items = body.get('items')
+    DP.batch_folder(scope, batch_id)
+    DP.prepare_url_import_batch(scope, batch_id, items)
+    owner = f'dance-pool:{scope}:{batch_id}'
+    if manager().busy(owner):
+        raise ProjectBusy('该批量导入任务已在执行中')
+    job = manager().submit('dance-pool-import', ['dance-pool-import', scope, batch_id], '动作选材 · 批量拉取筛选', owner)
+    return ok({'id': job.id, 'status': job.status, 'stage': job.stage, 'progress': job.progress}, 201)
+
+
+@handle
+async def dance_pool_batch_status(request: Request):
+    scope, batch_id = (request.path_params[k] for k in ('scope', 'batch_id'))
+    try:
+        return ok(DP.read_url_import_batch(scope, batch_id))
+    except FileNotFoundError as exc:
+        raise P.NotFound(str(exc)) from exc
+
+
+@handle
+async def dance_pool_promote(request: Request):
+    scope, ident, project_id = (request.path_params[k] for k in ('scope', 'ident', 'project_id'))
+    if manager().busy_prefix(f'dance:{scope}:{project_id}:'):
+        raise ProjectBusy('目标动作复刻项目正在执行任务')
+    try:
+        return ok(await asyncio.to_thread(DP.copy_to_dance_project, scope, ident, project_id))
+    except FileNotFoundError as exc:
+        raise P.NotFound(str(exc)) from exc
+
+
+@handle
+async def dance_pool_media(request: Request):
+    scope, ident, asset = (request.path_params[k] for k in ('scope', 'ident', 'asset'))
+    media_type = DP.POOL_MEDIA_ASSETS.get(asset)
+    if not media_type:
+        raise P.NotFound('找不到请求的选材媒体文件')
+    path = DP.pool_folder(scope, ident) / asset
+    if path.is_symlink() or not path.is_file():
+        raise P.NotFound('选材媒体文件尚未生成')
+    return FileResponse(path, media_type=media_type)
+
+
+@handle
+async def dance_pool_delete(request: Request):
+    import shutil
+
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    work = DP.pool_folder(scope, ident)
+    if work.exists():
+        shutil.rmtree(work)
+    return ok({'deleted': True})
+
+
+@handle
+async def delete_portrait(request: Request):
+    scope, ident, view = (request.path_params[k] for k in ('scope', 'ident', 'view'))
+    if view not in C.PORTRAIT_VIEWS:
+        raise ValueError('无效的定妆照角度')
+    C.profile(scope, ident)
+    if manager().busy(C.job_project(scope, ident)):
+        raise ProjectBusy('请先等待该角色的生成任务结束')
+    (C.folder(scope, ident) / C.PORTRAIT_VIEWS[view][1]).unlink(missing_ok=True)
+    return ok(C.profile(scope, ident))
+
+
 @handle
 async def portrait_upload(request: Request):
     scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
@@ -304,6 +550,36 @@ async def scene_image_status(request: Request):
 
 
 @handle
+async def character_refs_list(request: Request):
+    qp = request.query_params
+    category = qp.get('category', '')
+    q = qp.get('q', '')
+    try:
+        offset = int(qp.get('offset', '0'))
+    except ValueError:
+        offset = 0
+    try:
+        limit = int(qp.get('limit', '36'))
+    except ValueError:
+        limit = 36
+    return ok(await asyncio.to_thread(CR.list_refs, category, q, offset, limit))
+
+
+@handle
+async def character_refs_image(request: Request):
+    qp = request.query_params
+    ref_id = qp.get('id', '')
+    use_thumb = qp.get('thumb', '') in ('1', 'true', 'yes')
+    if use_thumb:
+        path = await asyncio.to_thread(CR.ref_thumbnail, ref_id)
+        return FileResponse(path, media_type='image/jpeg', headers={'Cache-Control': 'private, max-age=86400'})
+    path = await asyncio.to_thread(CR.resolve_ref, ref_id)
+    ext = path.suffix.lower()
+    media_type = 'image/jpeg' if ext in ('.jpg', '.jpeg') else 'image/webp' if ext == '.webp' else 'image/png'
+    return FileResponse(path, media_type=media_type, headers={'Cache-Control': 'private, max-age=86400'})
+
+
+@handle
 async def character_job(request: Request):
     scope, ident, action = (request.path_params[k] for k in ('scope', 'ident', 'action'))
     if action not in ('portrait', 'portrait-reference', 'sample'):
@@ -314,10 +590,19 @@ async def character_job(request: Request):
     project = C.job_project(scope, ident)
     if action == 'sample':
         data = await request.json()
+    ref_id: str | None = None
+    reference: bytes | None = None
+    content_type = ''
     if action == 'portrait-reference':
-        reference, content_type = await uploaded_image(request)
-        if reference is None:
-            return ok({'error': '参考图不能超过 5 MB'}, 413)
+        req_mime = (request.headers.get('content-type') or '').split(';', 1)[0].strip().lower()
+        if req_mime == 'application/json':
+            payload = await request.json()
+            ref_id = str(payload.get('refId') or '').strip() if isinstance(payload, dict) else ''
+            CR.resolve_ref(ref_id)
+        else:
+            reference, content_type = await uploaded_image(request)
+            if reference is None:
+                return ok({'error': '参考图不能超过 5 MB'}, 413)
     if manager().busy(project):
         raise ProjectBusy('请先等待该角色的生成任务结束')
     character = C.profile(scope, ident)
@@ -334,7 +619,11 @@ async def character_job(request: Request):
         if not edit or not edit.get('enabled', True):
             return ok({'error': '出图服务未启用参考图工作流'}, 422)
     if action == 'portrait-reference':
-        C.save_reference(C.pending_reference(scope, ident), reference, content_type)
+        if ref_id is not None:
+            await asyncio.to_thread(CR.save_library_reference, ref_id, C.pending_reference(scope, ident))
+        else:
+            assert reference is not None
+            C.save_reference(C.pending_reference(scope, ident), reference, content_type)
     label = '旁白测试' if action == 'sample' else ('补齐定妆照' if view == 'missing' else C.PORTRAIT_VIEWS[view][0])
     job = manager().submit('character', ['character', scope, ident, action, '--view', view],
                            f"{character['name']} · {label}", project, media_env=media_env)
@@ -567,7 +856,7 @@ def build_job(body: dict) -> tuple[str, list[str], str, str | None]:
         return kind, ["plan", f"screenplays/{script_file}", "--max-shots", str(int(o.get("max_shots", 12)))], \
             f"拆分镜 · {script_file}", f'{Path(script_file).stem}.json'
     if kind == "image":
-        argv = ["image", str(o["prompt"])] + (["--seed", str(int(o["seed"]))] if o.get("seed") else [])
+        argv = ["image", str(o["prompt"])] + (["--seed", str(int(o["seed"]))] if o.get("seed") is not None else [])
         return kind, argv, "试一张图", None
     raise ValueError(f"未知任务类型：{kind}")
 
@@ -583,8 +872,27 @@ async def jobs_root(request: Request):
                 raise ValueError("无效的任务提交凭据")
             request_id = str(UUID(request_id))
         kind, argv, title, file = build_job(body)
+        env = media_environment(request, 'image', 'video', 'text')
+        if kind == 'image' and 'reference' in body.get('options', {}):
+            source = body['options']['reference']
+            if not isinstance(source, str) or len(source) > 4 * ((C.MAX_REFERENCE_BYTES + 2) // 3) + 32:
+                raise ValueError('参考图不能超过 5 MB')
+            header, _, encoded = source.partition(',')
+            mime = next((mime for mime in C.REFERENCE_TYPES if header == f'data:{mime};base64'), None)
+            if not mime or not encoded:
+                raise ValueError('请上传 PNG、JPEG 或 WebP 参考图')
+            reference = base64.b64decode(encoded, validate=True)
+            if request_id:
+                raise ValueError('参考图试拍不支持重复提交凭据')
+            return ok(manager().submit(kind, argv, '试一张图 · 参考图生成', media_env=env,
+                                       reference_image=(reference, mime)).public(), 201)
+        if kind == 'vlog-shot' and 'prompt' in body['options']:
+            prompt = body['options']['prompt']
+            if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 24000 or '\0' in prompt:
+                raise ValueError('无效的片段视频提示词')
+            env['STUDIO_VLOG_SHOT_PROMPT'] = prompt
         return ok(manager().submit(kind, argv, title, file, request_id,
-                                   media_env=media_environment(request, 'image', 'video', 'text')).public(), 201)
+                                   media_env=env).public(), 201)
     projects = request.query_params.getlist("project")
     return ok(manager().list(int(request.query_params.get("limit", 50)), set(projects) if projects else None))
 
@@ -598,7 +906,10 @@ async def job_detail(request: Request):
     with_lines = request.query_params.get("lines") != "0"
     if with_lines:
         manager().load_lines(job)
-    return ok(job.public(with_lines=with_lines))
+    detail = job.public(with_lines=with_lines)
+    if with_lines:
+        detail['prompts'] = prompt_trace.entries(job.id)
+    return ok(detail)
 
 
 @handle
@@ -654,11 +965,32 @@ async def index(request: Request):
     return FileResponse(page, headers={"Cache-Control": "no-cache"})
 
 
+@handle
+async def quick_images(request: Request):
+    directory = ROOT / 'output' / '_quick'
+    filenames = sorted((p.name for p in directory.glob('*.png') if not p.is_symlink() and p.is_file()
+                        and re.fullmatch(r'\d{8}-\d{6}\.png', p.name)), reverse=True)
+    return ok({'directory': str(directory), 'filenames': filenames})
+
+
+@handle
+async def download_quick_image(request: Request):
+    name = request.path_params['name']
+    if not re.fullmatch(r'\d{8}-\d{6}\.png', name):
+        raise P.NotFound('试图原图不存在')
+    path = ROOT / 'output' / '_quick' / name
+    if path.is_symlink() or not path.is_file():
+        raise P.NotFound('试图原图不存在')
+    return FileResponse(path, filename=name, media_type='image/png')
+
+
 def create_app() -> Starlette:
     (ROOT / "output").mkdir(exist_ok=True)
     api = [
         Route("/overview", overview), Route("/checks", get_checks), Route("/config", get_config),
         Route("/history", get_history),
+        Route('/quick-images', quick_images),
+        Route('/quick-images/{name}/download', download_quick_image),
         Route("/storyboards", storyboards, methods=["GET", "POST"]),
         Route("/storyboards/{file}", storyboard, methods=["GET", "PUT"]),
         Route('/vlog-opening/{file}', story_opening, methods=['GET', 'POST', 'PUT', 'DELETE']),
@@ -672,7 +1004,10 @@ def create_app() -> Starlette:
         Route('/characters/{scope}/{ident}', character, methods=['PUT', 'DELETE']),
         Route('/characters/{scope}/{ident}/jobs/{job_id}', character_job_status),
         Route('/characters/{scope}/{ident}/portrait-upload', portrait_upload, methods=['PUT']),
+        Route('/characters/{scope}/{ident}/portraits/{view}', delete_portrait, methods=['DELETE']),
         Route('/characters/{scope}/{ident}/{action}', character_job, methods=['POST']),
+        Route('/character-refs', character_refs_list),
+        Route('/character-refs/image', character_refs_image),
         Route('/assets/{scope}/{kind}', asset_library, methods=['GET', 'POST']),
         Route('/assets/{scope}/{kind}/{ident}', save_asset, methods=['PUT', 'DELETE']),
         Route('/assets/{scope}/scenes/{ident}/image', scene_image, methods=['PUT']),
@@ -682,6 +1017,22 @@ def create_app() -> Starlette:
         Route('/assets/{scope}/voices/{ident}/reference', voice_reference, methods=['PUT']),
         Route('/assets/{scope}/voices/{ident}/design', voice_design, methods=['POST']),
         Route('/assets/{scope}/voices/{ident}/jobs/{job_id}', voice_sample_status),
+        Route('/dance/{scope}/{ident}/reference', dance_reference, methods=['PUT']),
+        Route('/dance/{scope}/{ident}/frame/{track}', dance_frame_upload, methods=['PUT']),
+        Route('/dance/{scope}/{ident}/frame/{track}/brief', dance_frame_brief, methods=['POST']),
+        Route('/dance/{scope}/{ident}/frame/{track}/generate', dance_frame_generate, methods=['POST']),
+        Route('/dance/{scope}/{ident}/motion/{track}', dance_motion, methods=['POST']),
+        Route('/dance/{scope}/{ident}/compose', dance_compose, methods=['POST']),
+        Route('/dance/{scope}/{ident}/media/{asset}', dance_media),
+        Route('/dance/{scope}/{ident}', dance_delete, methods=['DELETE']),
+        Route('/dance-outfits', dance_outfits_list),
+        Route('/dance-outfits/image', dance_outfits_image),
+        Route('/dance-pool/{scope}/import-urls', dance_pool_import_urls, methods=['POST']),
+        Route('/dance-pool/{scope}/import-batch/{batch_id}', dance_pool_batch_status),
+        Route('/dance-pool/{scope}/{ident}/upload', dance_pool_upload, methods=['PUT']),
+        Route('/dance-pool/{scope}/{ident}/promote/{project_id}', dance_pool_promote, methods=['POST']),
+        Route('/dance-pool/{scope}/{ident}/media/{asset}', dance_pool_media),
+        Route('/dance-pool/{scope}/{ident}', dance_pool_delete, methods=['DELETE']),
         Route("/calibrations", calibrations),
         Route("/jobs", jobs_root, methods=["GET", "POST"]),
         Route("/jobs/{id}", job_detail), Route("/jobs/{id}/cancel", job_cancel, methods=["POST"]),

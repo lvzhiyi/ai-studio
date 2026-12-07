@@ -35,6 +35,9 @@ def _run_generate(out_path: Path, text: str, **gen_kwargs) -> Path:
         cwd = os.getcwd()
         os.chdir(tmp)  # generate_audio 把文件写到当前目录
         try:
+            from .prompt_trace import record
+            for key, value in [('音色要求', gen_kwargs.get('instruct')), ('声音参考文本', gen_kwargs.get('ref_text')), ('配音台词', text)]:
+                record(key, gen_kwargs.get('model'), value)
             generate_audio(
                 text=text,
                 file_prefix="line",

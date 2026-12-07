@@ -355,7 +355,9 @@ export function beats(input: unknown, options: BeatsValidationOptions = {}): Bea
       throw new BadRequestException(`每段需选择类型，时长为 ${minSeconds}–${maxSeconds} 秒的整数`);
     }
     const transition = idx === 0 ? 'cut' : beatTransitionOf(row.transition, 'cut', !model);
+    if (!model && row.sceneAssetId !== undefined && (typeof row.sceneAssetId !== 'string' || !/^[a-f0-9]{32}$/.test(row.sceneAssetId))) throw new BadRequestException('场景引用无效');
     return {
+      ...(!model && typeof row.sceneAssetId === 'string' && { sceneAssetId: row.sceneAssetId }),
       type: type as Beat['type'],
       seconds,
       transition,
@@ -564,13 +566,151 @@ export function beatShotPrompt(beat: Beat, subjectType: SubjectType, scene?: Sce
   return `${framing}. ${clean(beat.scene)}. ${clean(beat.detail)}. ${clean(beat.action)}${scene ? `\nSetting reference — ${clean(scene.name)}: ${clean(scene.description)}` : ''}`;
 }
 
+const NEGATIVE_STYLE_CLAUSE = /(?:字幕|配乐|baked-in\s+(?:text|subtitles)|自我介绍|旁白|解说)/i;
+
+export function cleanSpokenLine(raw: string): string {
+  return (raw || '')
+    .replace(/\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）/g, ' ')
+    .replace(/[@＠](?:场景|角色)[:：][^\s，。！？；、,.!?;@＠]*/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanFilmingStyle(raw?: string): string {
+  if (!raw?.trim()) return '';
+  return raw
+    .split(/(?<=[。！？!?.])\s*|\n+/)
+    .map((part) => part.trim())
+    .filter((part) => part && !NEGATIVE_STYLE_CLAUSE.test(part))
+    .join(' ')
+    .trim();
+}
+
+function estimateSpeechSec(line: string, language: ChannelLanguage): number {
+  if (language === 'en') return (line.match(/[A-Za-z0-9']+/g)?.length ?? 0) / 2.4;
+  return (line.match(/[\u4e00-\u9fffA-Za-z0-9]/g)?.length ?? 0) / 3.8;
+}
+
+export function shotPrompt(episode: Episode, index: number, role?: Character, language: ChannelLanguage = 'zh') {
+  const beat = episode.beats[index];
+  const { character } = episode.snapshot;
+  const subjectType = (role ?? character).subject_type ?? 'human';
+  const subjectWord = subjectType === 'human' ? '人物' : '主体';
+  const scene = beat.scene.trim().replace(/[（(]([^（）()]+)[）)]/g, (original, name: string, offset: number, text: string) =>
+    text.slice(0, offset).trimEnd().endsWith(name.trim()) ? '' : original);
+  const style = cleanFilmingStyle(episode.filmingStyle);
+  const line = cleanSpokenLine(beat.line);
+  const speechSec = line ? estimateSpeechSec(line, language) : 0;
+  const hasLongPause = Boolean(line && beat.seconds >= 6 && beat.seconds >= speechSec + 2.5);
+  const onCameraHuman = beat.type !== 'pov' && subjectType === 'human';
+
+  if (language === 'en') {
+    const cameraMap: Record<typeof beat.type, string> = {
+      selfie: 'Vertical smartphone front-camera selfie matching the reference subject.',
+      pov: subjectType === 'animal'
+        ? 'Vertical low-angle animal eye-level POV, protagonist out of frame.'
+        : 'Vertical smartphone first-person POV, no visible face.',
+      third_person: 'Vertical candid smartphone third-person shot following the reference subject.',
+      closeup: 'Vertical close-up shot focusing on the reference subject.',
+    };
+    const transitionHint: Record<string, string> = {
+      continue: 'Transition: Continue smoothly from the previous shot ending frame, keeping lighting and environment consistent.',
+      pov_switch: 'Transition: Cut smoothly from the previous shot to this POV or close-up angle.',
+      time_jump: 'Transition: Natural time or location jump cut into this shot.',
+    };
+    const transitionLine = index > 0 && beat.transition && transitionHint[beat.transition];
+    const refLine = beat.sceneAssetId
+      ? beat.type === 'pov'
+        ? '@Image1 is the scene reference; preserve spatial layout, furnishings, materials, and lighting.'
+        : '@Image1 is the character reference; strictly preserve facial features, hairstyle, and appearance. @Image2 is the scene reference; preserve spatial layout, furnishings, materials, and lighting.'
+      : '';
+    let speechLine: string;
+    if (line) {
+      if (onCameraHuman) {
+        speechLine = hasLongPause
+          ? `The person performs the action quietly with mouth closed first, then looks toward the camera and speaks clearly with natural synced lip movement, saying ONLY this exact English line: "${line}". Keep mouth closed with a natural quiet pause before and after speaking; do not add any self-introduction, background narration, or extra words.`
+          : `The person speaks clearly with natural synced lip movement, saying ONLY this exact English line: "${line}". After finishing, keep mouth closed naturally; do not add any self-introduction, background narration, or extra words.`;
+      } else if (hasLongPause) {
+        speechLine = `The subject moves naturally with mouth closed throughout. A first-person voiceover speaks at the right moment in conversational English, saying ONLY: "${line}", leaving quiet ambient pauses before and after and adding no extra words.`;
+      } else {
+        speechLine = `The subject moves naturally with mouth closed throughout. A first-person voiceover speaks in conversational English, saying ONLY: "${line}", with no extra words.`;
+      }
+    } else {
+      speechLine = 'Quiet shot with no spoken dialogue or narration; keep mouth closed throughout.';
+    }
+    const soundLine = beat.sound.trim()
+      ? `Ambient sound: ${beat.sound.trim()}`
+      : (line ? 'Clean natural voice and subtle room ambience.' : 'Natural ambient sound only.');
+    return [
+      refLine,
+      `[Shot ${index + 1} · ${beat.seconds}s · 9:16 vertical]`,
+      cameraMap[beat.type],
+      transitionLine,
+      style && `Visual style: ${style}`,
+      scene && `Scene & lighting: ${scene}`,
+      beat.detail.trim() && `Wardrobe & props: ${beat.detail.trim()}`,
+      beat.action.trim() && `Action & expression: ${beat.action.trim()}`,
+      speechLine,
+      soundLine,
+    ].filter(Boolean).join('\n');
+  }
+
+  const cameraMap: Record<typeof beat.type, string> = {
+    selfie: `对镜自拍，${subjectWord}与参考图一致`,
+    pov: subjectType === 'animal' ? '宠物第一视角低机位空镜，不出现主角' : '第一人称视角，不出现主角正脸',
+    third_person: `第三人称跟拍，${subjectWord}与参考图一致`,
+    closeup: `主体细节特写，${subjectWord}与参考图一致`,
+  };
+  const transitionHint: Record<string, string> = {
+    continue: '衔接要求：承接上一段结尾画面与光线继续运动，保持场景连续。',
+    pov_switch: '衔接要求：从上一段切换至当前视角/特写。',
+    time_jump: '衔接要求：时间或场景自然跳切进入本段。',
+  };
+  const transitionLine = index > 0 && beat.transition && transitionHint[beat.transition];
+  const refLine = beat.sceneAssetId
+    ? beat.type === 'pov'
+      ? '@Image1 为场景参考图，保持空间布局、陈设、材质与光线一致。'
+      : '@Image1 为出镜人物参考，严格保持面部特征、发型与外貌一致；@Image2 为场景参考图，保持空间布局、陈设、材质与光线一致。'
+    : '';
+  let speechLine: string;
+  if (line) {
+    if (onCameraHuman) {
+      speechLine = hasLongPause
+        ? `画面中的人物先安静完成动作，保持闭嘴；在合适时机看向镜头自然张嘴清晰说话，口型与发音精准同步，只说这一句中文台词：“${line}”。说完立刻闭嘴保持自然表情留白，绝不添加任何自我介绍、背景说明或其他台词。`
+        : `画面中的人物自然张嘴清晰说话，口型与发音精准同步，只说这一句中文台词：“${line}”。说完后保持自然表情停顿闭嘴，绝不添加任何自我介绍、背景说明或其他台词。`;
+    } else if (hasLongPause) {
+      speechLine = `画面主体自然完成动作，始终保持闭嘴。第一人称旁白在合适时机用自然口语中文只说这一句：“${line}”，其余时间保持安静留白，绝不添加其他台词。`;
+    } else {
+      speechLine = `画面主体自然完成动作，始终保持闭嘴。第一人称旁白用自然口语中文只说这一句：“${line}”，绝不添加其他台词。`;
+    }
+  } else {
+    speechLine = '全程保持安静，人物闭嘴，无任何说话声或旁白。';
+  }
+  const soundLine = beat.sound.trim()
+    ? `环境音：${beat.sound.trim()}`
+    : (line ? '声音为干净自然的人声与现场室内底噪。' : '仅保留自然现场环境音。');
+  return [
+    refLine,
+    `【本段镜头】${beat.seconds} 秒，9:16 竖屏。${cameraMap[beat.type]}。`,
+    transitionLine,
+    style && `画面质感：${style}`,
+    scene && `场景与光线：${scene}`,
+    beat.detail.trim() && `服装与道具：${beat.detail.trim()}`,
+    beat.action.trim() && `动作、视线与表情：${beat.action.trim()}`,
+    speechLine,
+    soundLine,
+  ].filter(Boolean).join('\n');
+}
+
 export function renderStoryboard(
   episode: Episode,
   owner: string,
   language: ChannelLanguage = 'zh',
   packaging?: PackagingConfig,
+  latestRole?: Character,
 ) {
-  const { character, scene } = episode.snapshot;
+  const { scene } = episode.snapshot;
+  const character = latestRole ? { ...episode.snapshot.character, ...latestRole } : episode.snapshot.character;
   const subjectType: SubjectType = character.subject_type ?? 'human';
   const role = { name: character.name, look: character.look, subject_type: subjectType };
   const prefix = `/files/_characters/${owner}/${character.id}/`;
@@ -602,13 +742,14 @@ export function renderStoryboard(
         : '';
       return {
         id: i + 1,
+        ...(beat.sceneAssetId && { scene_asset_id: beat.sceneAssetId }),
         ...(episode.assetNumbers && { asset_number: episode.assetNumbers[i] }),
         duration: beat.seconds,
         transition,
         characters: beat.type === 'pov' ? [] : ['host'],
         image: beatShotPrompt(beat, subjectType, scene),
         motion: `${contPrefix}${style || 'Subtle handheld smartphone movement. '}${clean(beat.action)}. Ambient sound: ${clean(beat.sound)}${beat.continuity ? `. Continuity: ${clean(beat.continuity)}` : ''}`,
-        line: beat.line,
+        line: cleanSpokenLine(beat.line),
         emotion: character.emotion,
       };
     }),

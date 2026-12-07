@@ -129,6 +129,7 @@ export interface Diary {
 }
 
 export interface Beat {
+  sceneAssetId?: string;
   type: 'selfie' | 'pov' | 'third_person' | 'closeup';
   seconds: number;
   transition?: BeatTransition;
@@ -175,7 +176,13 @@ export interface StoryBatch {
 
 export interface ManualStory { id?: string; title: string; story: string }
 
-export interface RenderTask { status: string; id?: string; stage?: string }
+export interface RenderTask {
+  status: string;
+  id?: string;
+  stage?: string;
+  voiceConvert?: { status: string; voice?: string; engine?: string; sec?: number; reason?: string; error?: string };
+  speechCheck?: { status: string; reason?: string; expected_sec?: number; active_sec?: number };
+}
 export interface Opening { prompt: string | null; version: string | null; status: string | null; noImage: boolean }
 export interface RenderStatus {
   shots: Array<RenderTask | null>;
@@ -235,6 +242,7 @@ export const vlogApi = {
     if (!res.ok) throw new Error((await res.json().catch(() => null))?.message || `上传失败（${res.status}）`);
     return res.json();
   },
+  prompts: (id: string, episode: Episode) => request<string[]>(`${renderPath(id, episode.id)}/prompts`, 'POST', { beats: episode.beats }),
   editShot: (id: string, episode: Episode, number: number, beat: Beat) =>
     request<Episode>(`${renderPath(id, episode.id)}/shots/${number}`, 'PUT', { revision: episode.revision, beat }),
   status: (id: string, episode: string) => request<RenderStatus>(`${renderPath(id, episode)}/render`),
