@@ -26,6 +26,7 @@ VIDEO_EXT_BY_MIME = {
     'application/octet-stream': '.mp4',
 }
 TRACKS = ('a',)
+REFERENCE_AUDIO_FILENAME = 'reference_audio.m4a'
 
 
 def folder(scope: str, ident: str) -> Path:
@@ -98,6 +99,17 @@ def _check_dark_flash_warning(video_path: Path) -> list[str]:
     return []
 
 
+def save_reference_audio(source: Path, target: Path) -> None:
+    with artifact_path(target) as temp_audio:
+        result = subprocess.run(
+            ['ffmpeg', '-v', 'error', '-y', '-i', str(source), '-t', '30', '-vn',
+             '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', str(temp_audio)],
+            capture_output=True,
+        )
+        if result.returncode != 0 or not temp_audio.is_file() or temp_audio.stat().st_size == 0:
+            raise ValueError('无法提取参考视频音轨，请检查原视频后重试')
+
+
 def save_and_analyze_reference(scope: str, ident: str, data: bytes, media_type: str) -> dict:
     mime = (media_type or '').split(';', 1)[0].strip().lower()
     ext = VIDEO_EXT_BY_MIME.get(mime)
@@ -108,12 +120,15 @@ def save_and_analyze_reference(scope: str, ident: str, data: bytes, media_type: 
     work.mkdir(parents=True, exist_ok=True)
     ref_mp4 = work / 'reference.mp4'
     ref_first = work / 'reference_first.png'
-    ref_audio = work / 'reference_audio.m4a'
+    ref_audio = work / REFERENCE_AUDIO_FILENAME
 
     with tempfile.TemporaryDirectory(dir=work) as tmp:
         raw_path = Path(tmp) / f'upload{ext}'
         raw_path.write_bytes(data)
         meta = _probe_video(raw_path)
+        staged_audio = Path(tmp) / REFERENCE_AUDIO_FILENAME
+        if meta['hasAudio']:
+            save_reference_audio(raw_path, staged_audio)
 
         with artifact_path(ref_mp4) as temp_mp4:
             cmd = [
@@ -136,13 +151,8 @@ def save_and_analyze_reference(scope: str, ident: str, data: bytes, media_type: 
             if res.returncode != 0 or not temp_png.is_file():
                 raise ValueError('无法抽取参考视频首帧')
 
-        if meta['hasAudio']:
-            with artifact_path(ref_audio) as temp_m4a:
-                subprocess.run(
-                    ['ffmpeg', '-v', 'error', '-y', '-i', str(raw_path), '-t', '30', '-vn', '-c:a', 'aac', '-b:a', '128k', str(temp_m4a)],
-                    capture_output=True,
-                    text=True,
-                )
+        if staged_audio.is_file():
+            staged_audio.replace(ref_audio)
         else:
             ref_audio.unlink(missing_ok=True)
 
@@ -491,7 +501,7 @@ def compose_dance_video(cfg: dict, scope: str, ident: str) -> None:
     data = json.loads(req_path.read_text(encoding='utf-8'))
     keep_audio = data.get('keepAudio', 'none')
     track_a = work / 'track_a.mp4'
-    ref_audio = work / 'reference_audio.m4a'
+    ref_audio = work / REFERENCE_AUDIO_FILENAME
     _probe_video(track_a)
 
     print(f'[成片合成] 开始合成最终视频（audio={keep_audio}）', flush=True)

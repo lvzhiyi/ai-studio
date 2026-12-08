@@ -1,10 +1,11 @@
-import { BadRequestException, Body, Controller, Delete, Get, NotFoundException, Param, Post, Put, Query, Req, Res, UseGuards } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, Body, Controller, Delete, Get, NotFoundException, Param, Post, Put, Query, Req, Res, UseGuards } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import type { Response } from 'express';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { StudioEngineAdapter, type EnginePreviewJob } from '../agent/studio-engine.adapter';
 import { SessionGuard, managedMode, type StudioRequest } from '../auth/session';
+import { LlmService, UpstreamError } from '../llm/llm.service';
 import { record, scopeOf, text } from '../vlog/vlog-prompt';
 import { ROLE_ID } from '../vlog/vlog.store';
 import {
@@ -24,9 +25,10 @@ export const DANCE_MOTION_MODELS = [
 export const DEFAULT_FRAME_PROMPT_A = 'Vertical 9:16 full-body framing from head above hair down to mid-thigh, standing naturally centered in a dance room corner under soft indoor lighting, looking at the camera.';
 const ALLOWED_ASSETS = new Map<string, { type: string; downloadName?: string }>([
   ['reference.mp4', { type: 'video/mp4' }],
+  ['reference_audio.m4a', { type: 'audio/mp4' }],
   ['reference_first.png', { type: 'image/png' }],
   ['frame_a.png', { type: 'image/png' }],
-  ['track_a.mp4', { type: 'video/mp4' }],
+  ['track_a.mp4', { type: 'video/mp4', downloadName: 'dance-clone.mp4' }],
   ['final.mp4', { type: 'video/mp4', downloadName: 'dance-clone.mp4' }],
   ['cover.png', { type: 'image/png', downloadName: 'dance-cover.png' }],
 ]);
@@ -38,6 +40,7 @@ export class DanceCloneController {
   constructor(
     private readonly store: DanceCloneStore,
     private readonly engine: StudioEngineAdapter,
+    private readonly llm: LlmService,
   ) {}
 
   @Get()
@@ -311,6 +314,18 @@ export class DanceCloneController {
       };
     }
 
+    if (fields.publishCopy !== undefined) {
+      const parsed = parseOptionalCopy(fields.publishCopy, '中文发布文案');
+      if (parsed) next.publishCopy = parsed;
+      else delete next.publishCopy;
+    }
+
+    if (fields.publishCopyEn !== undefined) {
+      const parsed = parseOptionalCopy(fields.publishCopyEn, '英文发布文案');
+      if (parsed) next.publishCopyEn = parsed;
+      else delete next.publishCopyEn;
+    }
+
     return this.store.save(owner, next);
   }
 
@@ -473,6 +488,103 @@ export class DanceCloneController {
     return { project, job };
   }
 
+  @Post(':id/publish-copy')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  async generatePublishCopy(@Req() req: StudioRequest, @Param('id') id: string, @Body() body: unknown) {
+    const owner = scopeOf(req);
+    const project = this.store.get(owner, id);
+    const fields = body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+    const hint = fields.hint === undefined ? '' : text(fields.hint ?? '', 300);
+
+    const [roles, scenes] = await Promise.all([
+      this.engine.characters(owner).catch(() => []),
+      project.sceneId ? this.engine.scenes(owner).catch(() => []) : Promise.resolve([]),
+    ]);
+    const role = roles.find((item) => item.id === project.characterId);
+    const scene = project.sceneId ? scenes.find((item) => item.id === project.sceneId) : undefined;
+
+    const outfitLabel = project.frameOptions?.useOutfit && project.frameOutfitId
+      ? project.frameOutfitId.replace(/\.[^.]+$/, '')
+      : undefined;
+    const visualNotes = project.framePromptA && project.framePromptA !== DEFAULT_FRAME_PROMPT_A
+      ? project.framePromptA
+      : undefined;
+    const motionNotes = project.motionPrompt || undefined;
+
+    const context = {
+      title: project.title,
+      character: {
+        name: role?.name || project.characterName,
+        ...(role?.look && { look: role.look }),
+        ...(role?.emotion && { emotion: role.emotion }),
+      },
+      ...(scene && { scene: { name: scene.name, description: scene.description } }),
+      ...(outfitLabel && { outfit: outfitLabel }),
+      ...(project.reference?.durationSec && { durationSec: project.reference.durationSec }),
+      ...(visualNotes && { visualNotes }),
+      ...(motionNotes && { motionNotes }),
+      ...(hint && { userHint: hint }),
+    };
+
+    const systemPrompt = [
+      '你是短视频平台（抖音、小红书、视频号、TikTok、Instagram Reels）的舞蹈与人物短片双语文案策划。',
+      '请根据提供的作品标题、出镜角色、场景、穿搭和补充要求，同时生成中文与英文两套发布文案：',
+      '1. 中文文案适配抖音/小红书/视频号：1 到 3 句自然口语化、有生活感或节奏感的中文正文 + 3 到 6 个中文话题标签。',
+      '2. 英文文案适配 TikTok/Instagram Reels：1 到 3 句地道自然的英文短句（不要生硬直译）+ 3 到 6 个英文话题标签。',
+      '3. 中英文正文中绝对不要出现“AI生成”“动作复刻”“模型”“提示词”“AI generated”“motion clone”等内部制作词。',
+      '4. 只输出 JSON 对象：{"zh":{"caption":"中文正文","hashtags":["中文标签1","中文标签2"]},"en":{"caption":"English caption","hashtags":["tag1","tag2"]}}，不要附加额外说明。',
+    ].join('\n');
+
+    let stream: AsyncGenerator<string> | null = null;
+    try {
+      stream = this.llm.streamText([
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: JSON.stringify(context) },
+      ], AbortSignal.timeout(60_000), owner, 0.8);
+    } catch (error) {
+      if (error instanceof UpstreamError && error.status === 503) {
+        throw new BadGatewayException('文字模型不可用');
+      }
+      throw error;
+    }
+
+    let generated: { publishCopy: string; publishCopyEn: string };
+    if (!stream) {
+      generated = buildDemoPublishCopy(project.title, role?.name || project.characterName, scene?.name, hint);
+    } else {
+      let output = '';
+      try {
+        for await (const chunk of stream) {
+          output += chunk;
+          if (output.length > 12_000) throw new Error('output too long');
+        }
+      } catch (error) {
+        if (error instanceof UpstreamError) {
+          if (error.status === 401) {
+            throw new BadGatewayException('当前文字模型认证失败（401）。请到「模型管理」检查 API Key，或切换到本地 LM Studio 后重试。');
+          }
+          if (error.status === 403) {
+            throw new BadGatewayException('服务商拒绝了当前文字模型的请求（403）。请检查模型权限，或在「模型管理」切换文字模型。');
+          }
+          if (error.status === 429) {
+            throw new BadGatewayException('当前文字模型请求受限（429）。请检查服务商额度，或稍后重试。');
+          }
+          throw new BadGatewayException(`当前文字模型暂不可用（${error.status}）。请检查「模型管理」中的文字模型配置。`);
+        }
+        if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+          throw new BadGatewayException('当前文字模型响应超时，请重试或在「模型管理」切换文字模型。');
+        }
+        throw new BadGatewayException('模型未返回可用的发布文案，请重试');
+      }
+      generated = parsePublishCopyOutput(output);
+    }
+
+    project.publishCopy = generated.publishCopy;
+    project.publishCopyEn = generated.publishCopyEn;
+    const saved = this.store.save(owner, project);
+    return { project: saved, publishCopy: generated.publishCopy, publishCopyEn: generated.publishCopyEn };
+  }
+
   @Post(':id/compose')
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
   async compose(@Req() req: StudioRequest, @Param('id') id: string, @Body() body: unknown) {
@@ -555,4 +667,93 @@ function parseMotionModel(raw: unknown): string {
   if (raw === undefined || raw === null || raw === '') return DANCE_MOTION_MODELS[0];
   if (typeof raw === 'string' && (DANCE_MOTION_MODELS as readonly string[]).includes(raw)) return raw;
   throw new BadRequestException('不支持的动作驱动模型');
+}
+
+function parseOptionalCopy(value: unknown, label: string): string | undefined {
+  if (value === '' || value === null) return undefined;
+  if (typeof value !== 'string') {
+    throw new BadRequestException(`${label}格式不正确`);
+  }
+  const normalized = value.replace(/\r\n/g, '\n');
+  if (normalized.length > 2000) {
+    throw new BadRequestException(`${label}最多 2000 字`);
+  }
+  const trimmed = normalized.trim();
+  return trimmed || undefined;
+}
+
+function buildDemoPublishCopy(
+  title: string,
+  characterName: string,
+  sceneName?: string,
+  hint?: string,
+): { publishCopy: string; publishCopyEn: string } {
+  const placeZh = sceneName ? `在${sceneName}` : '随手记录';
+  const extraZh = hint ? `${hint}。` : '';
+  const captionZh = `${characterName}${placeZh}来一段「${title}」，${extraZh}今天状态在线，这遍节奏你们打几分？`;
+  const tagsZh = ['今日份跳舞', '日常随拍', '节拍卡点', characterName.replace(/\s+/g, '')]
+    .filter(Boolean)
+    .map((t) => `#${t}`);
+
+  const captionEn = `Caught a clean take of "${title}" today — how did the rhythm land?`;
+  const tagsEn = ['#danceclip', '#dailyvibe', '#onbeat', '#reels'];
+
+  return {
+    publishCopy: `${captionZh}\n\n${tagsZh.join(' ')}`.slice(0, 2000),
+    publishCopyEn: `${captionEn}\n\n${tagsEn.join(' ')}`.slice(0, 2000),
+  };
+}
+
+function formatCopySection(rawCaption: unknown, rawHashtags: unknown): string {
+  const caption = typeof rawCaption === 'string' ? rawCaption.replace(/\r\n/g, '\n').trim() : '';
+  if (!caption) return '';
+  const rawTags = Array.isArray(rawHashtags) ? rawHashtags : [];
+  const seen = new Set<string>();
+  const tags: string[] = [];
+  for (const item of rawTags) {
+    if (typeof item !== 'string') continue;
+    const cleanTag = item.trim().replace(/^#+/, '').replace(/\s+/g, '').slice(0, 40);
+    if (!cleanTag || seen.has(cleanTag.toLowerCase())) continue;
+    seen.add(cleanTag.toLowerCase());
+    tags.push(`#${cleanTag}`);
+    if (tags.length >= 8) break;
+  }
+  return (tags.length ? `${caption}\n\n${tags.join(' ')}` : caption).slice(0, 2000);
+}
+
+function parsePublishCopyOutput(raw: string): { publishCopy: string; publishCopyEn: string } {
+  const cleaned = raw.trim().replace(/^```(?:json)?\s*|\s*```$/gi, '').trim();
+  const candidates = [cleaned];
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    candidates.push(cleaned.slice(firstBrace, lastBrace + 1));
+  }
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      const obj = parsed as Record<string, unknown>;
+      const zhBlock = obj.zh && typeof obj.zh === 'object' && !Array.isArray(obj.zh)
+        ? (obj.zh as Record<string, unknown>)
+        : undefined;
+      const enBlock = obj.en && typeof obj.en === 'object' && !Array.isArray(obj.en)
+        ? (obj.en as Record<string, unknown>)
+        : undefined;
+
+      const publishCopy = zhBlock
+        ? formatCopySection(zhBlock.caption, zhBlock.hashtags)
+        : formatCopySection(obj.captionZh ?? obj.caption, obj.hashtagsZh ?? obj.hashtags);
+      const publishCopyEn = enBlock
+        ? formatCopySection(enBlock.caption, enBlock.hashtags)
+        : formatCopySection(obj.captionEn, obj.hashtagsEn);
+
+      if (publishCopy && publishCopyEn) {
+        return { publishCopy, publishCopyEn };
+      }
+    } catch {
+      // ignore and try next candidate
+    }
+  }
+  throw new BadGatewayException('模型未返回完整的中英文发布文案，请重试');
 }

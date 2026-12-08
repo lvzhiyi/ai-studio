@@ -7,6 +7,26 @@ import { dirname, join } from 'node:path';
 export type DancePoolVerdict = 'pass' | 'warn' | 'reject';
 export type DancePoolStatus = 'pending' | 'downloading' | 'ready' | 'failed';
 export type DancePoolSourceType = 'url' | 'upload';
+type VideoPlatform = 'tiktok' | 'instagram' | 'douyin';
+export type DancePoolSourcePlatform = VideoPlatform | 'local' | 'unknown';
+
+const PLATFORMS_BY_HOST = new Map<string, VideoPlatform>([
+  ['www.tiktok.com', 'tiktok'],
+  ['tiktok.com', 'tiktok'],
+  ['vm.tiktok.com', 'tiktok'],
+  ['www.instagram.com', 'instagram'],
+  ['instagram.com', 'instagram'],
+  ['m.instagram.com', 'instagram'],
+  ['www.douyin.com', 'douyin'],
+  ['douyin.com', 'douyin'],
+  ['m.douyin.com', 'douyin'],
+  ['v.douyin.com', 'douyin'],
+  ['www.iesdouyin.com', 'douyin'],
+]);
+
+export function dancePoolPlatformForHost(host: string): VideoPlatform | undefined {
+  return PLATFORMS_BY_HOST.get(host);
+}
 
 export interface DancePoolMetrics {
   durationSec: number;
@@ -29,8 +49,10 @@ export interface DancePoolItem {
   id: string;
   title: string;
   sourceType: DancePoolSourceType;
+  sourcePlatform: DancePoolSourcePlatform;
   sourceUrl?: string;
   batchId?: string;
+  isVlog?: boolean;
   status: DancePoolStatus;
   verdict?: DancePoolVerdict;
   score?: number;
@@ -42,16 +64,30 @@ export interface DancePoolItem {
   updatedAt: string;
 }
 
+type DancePoolRecord = Omit<DancePoolItem, 'sourcePlatform'>;
+
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const SCOPE = /^(local|[0-9a-f]{64})$/;
 
-function normalizeItem(raw: DancePoolItem & Record<string, unknown>): DancePoolItem {
+function sourcePlatform(record: DancePoolRecord): DancePoolSourcePlatform {
+  if (!record.sourceUrl) return record.sourceType === 'upload' ? 'local' : 'unknown';
+  try {
+    const url = new URL(record.sourceUrl);
+    return url.protocol === 'https:' ? dancePoolPlatformForHost(url.hostname) ?? 'unknown' : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+function normalizeItem(raw: DancePoolRecord): DancePoolItem {
   return {
     id: raw.id,
     title: raw.title,
     sourceType: raw.sourceType,
+    sourcePlatform: sourcePlatform(raw),
     ...(raw.sourceUrl && { sourceUrl: raw.sourceUrl }),
     ...(raw.batchId && { batchId: raw.batchId }),
+    ...(raw.isVlog === true && { isVlog: true }),
     status: raw.status,
     ...(raw.verdict && { verdict: raw.verdict }),
     ...(typeof raw.score === 'number' && { score: raw.score }),
@@ -77,8 +113,8 @@ export class DancePoolStore {
     const dir = join(this.root, scope, 'pool');
     return entries(dir)
       .filter((name) => name.endsWith('.json') && UUID.test(name.slice(0, -5)))
-      .map((name) => read<DancePoolItem & Record<string, unknown>>(join(dir, name)))
-      .filter((item): item is DancePoolItem & Record<string, unknown> => Boolean(item))
+      .map((name) => read<DancePoolRecord>(join(dir, name)))
+      .filter((item): item is DancePoolRecord => Boolean(item))
       .map(normalizeItem)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
@@ -90,7 +126,7 @@ export class DancePoolStore {
   }
 
   find(scope: string, id: string): DancePoolItem | undefined {
-    const item = read<DancePoolItem & Record<string, unknown>>(this.itemPath(scope, id));
+    const item = read<DancePoolRecord>(this.itemPath(scope, id));
     return item && normalizeItem(item);
   }
 
@@ -102,12 +138,12 @@ export class DancePoolStore {
 
   create(
     scope: string,
-    input: Omit<DancePoolItem, 'id' | 'createdAt' | 'updatedAt'> & { id?: string },
+    input: Omit<DancePoolRecord, 'id' | 'createdAt' | 'updatedAt'> & { id?: string },
   ): DancePoolItem {
     this.checkScope(scope);
     const now = new Date().toISOString();
     const id = input.id && UUID.test(input.id) ? input.id : randomUUID();
-    const item: DancePoolItem = {
+    const item: DancePoolRecord = {
       ...input,
       id,
       createdAt: now,
@@ -116,8 +152,8 @@ export class DancePoolStore {
     return this.save(scope, item);
   }
 
-  save(scope: string, item: DancePoolItem): DancePoolItem {
-    const clean = normalizeItem({ ...item, updatedAt: new Date().toISOString() } as DancePoolItem & Record<string, unknown>);
+  save(scope: string, item: DancePoolRecord): DancePoolItem {
+    const clean = normalizeItem({ ...item, updatedAt: new Date().toISOString() });
     write(this.itemPath(scope, clean.id), clean);
     return clean;
   }

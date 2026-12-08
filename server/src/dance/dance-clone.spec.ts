@@ -127,9 +127,14 @@ describe('单轨动作复刻（Dance Clone）与 fal Motion Control', () => {
           res.end(JSON.stringify({ id: path.split('/').pop(), status: 'succeeded', stage: '完成', progress: [1, 1] }));
           return;
         }
-        if (request.method === 'GET' && /^\/api\/dance\/local\/[^/]+\/media\/final\.mp4$/.test(path)) {
+        if (request.method === 'GET' && /^\/api\/dance\/local\/[^/]+\/media\/(?:final|track_a)\.mp4$/.test(path)) {
           res.setHeader('Content-Type', 'video/mp4');
           res.end(fakeMp4);
+          return;
+        }
+        if (request.method === 'GET' && /^\/api\/dance\/local\/[^/]+\/media\/reference_audio\.m4a$/.test(path)) {
+          res.setHeader('Content-Type', 'audio/mp4');
+          res.end('reference audio fixture');
           return;
         }
         if (request.method === 'DELETE' && /^\/api\/dance\/[^/]+\/[^/]+$/.test(path)) {
@@ -861,6 +866,135 @@ describe('单轨动作复刻（Dance Clone）与 fal Motion Control', () => {
       const cleared = await clearRes.json() as { frameOutfitId?: string };
       expect(cleared.frameOutfitId).toBeUndefined();
     } finally {
+      await fetch(`${base}/api/dance-clone/${created.id}`, { method: 'DELETE' });
+    }
+  });
+
+  it('POST /api/dance-clone/:id/publish-copy 生成并持久化中英文发布文案，支持编辑清空、演示模式与 track_a 下载', async () => {
+    const createRes = await fetch(`${base}/api/dance-clone`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: '开灯关灯霹雳舞', characterId: charId, sceneId }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = await createRes.json() as { id: string };
+
+    const models = app.get(ModelSettings);
+    const textProfileId = models.add('local', { provider: 'openai', apiKey: 'test-text-key' }).profiles.at(-1)!.id;
+    models.select('local', 'text', textProfileId);
+
+    const http = global.fetch;
+    let capturedPrompt = '';
+    const mockFetch = jest.spyOn(global, 'fetch').mockImplementation((url, init) => {
+      const target = String(url);
+      if (target === 'https://api.openai.com/v1/chat/completions') {
+        capturedPrompt = String(init?.body ?? '');
+        const sse = [
+          'data: {"choices":[{"delta":{"content":"{\\"zh\\":{\\"caption\\":\\"晚饭后练了一遍这段节奏，最后一个定点总算稳住了。\\","}}]}\n\n',
+          'data: {"choices":[{"delta":{"content":"\\"hashtags\\":[\\"日常练舞\\",\\"#卡点舞\\",\\"练舞室\\"]},"}}]}\n\n',
+          'data: {"choices":[{"delta":{"content":"\\"en\\":{\\"caption\\":\\"Ran this groove one more time after dinner—finally nailed that last freeze.\\","}}]}\n\n',
+          'data: {"choices":[{"delta":{"content":"\\"hashtags\\":[\\"dancereel\\",\\"#onbeat\\",\\"studiovibes\\"]}}"}}]}\n\n',
+          'data: [DONE]\n\n',
+        ].join('');
+        return Promise.resolve(new Response(sse, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        }));
+      }
+      if (target.startsWith('https://')) throw new Error(`unexpected upstream ${target}`);
+      return http(url, init);
+    });
+
+    try {
+      const genRes = await fetch(`${base}/api/dance-clone/${created.id}/publish-copy`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ hint: '带一点互动提问' }),
+      });
+      expect(genRes.status).toBe(201);
+      const genBody = await genRes.json() as {
+        publishCopy: string;
+        publishCopyEn: string;
+        project: { publishCopy?: string; publishCopyEn?: string };
+      };
+      expect(capturedPrompt).toContain('带一点互动提问');
+      expect(genBody.publishCopy).toBe('晚饭后练了一遍这段节奏，最后一个定点总算稳住了。\n\n#日常练舞 #卡点舞 #练舞室');
+      expect(genBody.publishCopyEn).toBe('Ran this groove one more time after dinner—finally nailed that last freeze.\n\n#dancereel #onbeat #studiovibes');
+      expect(genBody.project.publishCopy).toBe(genBody.publishCopy);
+      expect(genBody.project.publishCopyEn).toBe(genBody.publishCopyEn);
+
+      // PUT 编辑多行中英文文案并持久化
+      const editRes = await fetch(`${base}/api/dance-clone/${created.id}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          publishCopy: '第一行正文\r\n第二行补充 #街舞',
+          publishCopyEn: 'Line one\r\nLine two #dance',
+        }),
+      });
+      expect(editRes.status).toBe(200);
+      const edited = await editRes.json() as { publishCopy?: string; publishCopyEn?: string };
+      expect(edited.publishCopy).toBe('第一行正文\n第二行补充 #街舞');
+      expect(edited.publishCopyEn).toBe('Line one\nLine two #dance');
+
+      // 详情读取包含已保存中英文文案
+      const detailRes = await fetch(`${base}/api/dance-clone/${created.id}`);
+      expect(detailRes.status).toBe(200);
+      const detail = await detailRes.json() as { project: { publishCopy?: string; publishCopyEn?: string } };
+      expect(detail.project.publishCopy).toBe('第一行正文\n第二行补充 #街舞');
+      expect(detail.project.publishCopyEn).toBe('Line one\nLine two #dance');
+
+      // PUT 清空中英文文案
+      const clearCopyRes = await fetch(`${base}/api/dance-clone/${created.id}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ publishCopy: '', publishCopyEn: '' }),
+      });
+      expect(clearCopyRes.status).toBe(200);
+      const cleared = await clearCopyRes.json() as { publishCopy?: string; publishCopyEn?: string };
+      expect(cleared.publishCopy).toBeUndefined();
+      expect(cleared.publishCopyEn).toBeUndefined();
+
+      // track_a.mp4 下载带 dance-clone.mp4 附件名
+      const trackDownload = await fetch(`${base}/api/dance-clone/${created.id}/media/track_a.mp4?download=1`);
+      expect(trackDownload.status).toBe(200);
+      expect(trackDownload.headers.get('content-disposition')).toContain('dance-clone.mp4');
+      expect(Buffer.from(await trackDownload.arrayBuffer())).toEqual(fakeMp4);
+
+      const audioDownload = await fetch(`${base}/api/dance-clone/${created.id}/media/reference_audio.m4a`);
+      expect(audioDownload.status).toBe(200);
+      expect(audioDownload.headers.get('content-type')).toBe('audio/mp4');
+      expect(await audioDownload.text()).toBe('reference audio fixture');
+    } finally {
+      mockFetch.mockRestore();
+      models.remove('local', textProfileId);
+    }
+
+    // 演示模式下回退生成中英文默认文案
+    const prevDemo = process.env.LLM_DEMO_MODE;
+    process.env.LLM_DEMO_MODE = '1';
+    try {
+      const demoRes = await fetch(`${base}/api/dance-clone/${created.id}/publish-copy`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      expect(demoRes.status).toBe(201);
+      const demoBody = await demoRes.json() as {
+        publishCopy: string;
+        publishCopyEn: string;
+        project: { publishCopy?: string; publishCopyEn?: string };
+      };
+      expect(demoBody.publishCopy).toContain('开灯关灯霹雳舞');
+      expect(demoBody.publishCopy).toContain('姜玲');
+      expect(demoBody.publishCopy).toContain('#今日份跳舞');
+      expect(demoBody.publishCopyEn).toContain('开灯关灯霹雳舞');
+      expect(demoBody.publishCopyEn).toContain('#danceclip');
+      expect(demoBody.project.publishCopy).toBe(demoBody.publishCopy);
+      expect(demoBody.project.publishCopyEn).toBe(demoBody.publishCopyEn);
+    } finally {
+      if (prevDemo === undefined) delete process.env.LLM_DEMO_MODE;
+      else process.env.LLM_DEMO_MODE = prevDemo;
       await fetch(`${base}/api/dance-clone/${created.id}`, { method: 'DELETE' });
     }
   });

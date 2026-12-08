@@ -32,18 +32,22 @@ export class LlmService {
   }
 
   streamVlog(messages: ChatMessage[], signal: AbortSignal, owner = 'local'): AsyncGenerator<string> | null {
+    return this.streamText(messages, signal, owner, 0.5);
+  }
+
+  streamText(messages: ChatMessage[], signal: AbortSignal, owner = 'local', temperature = 0.7): AsyncGenerator<string> | null {
     const endpoint = this.endpoint(owner);
-    if (endpoint) return this.streamChat(messages, { temperature: 0.5 }, signal, endpoint);
+    if (endpoint) return this.streamChat(messages, { temperature }, signal, endpoint);
     if (this.models) return null;
     const baseUrl = this.config.get<string>('VLOG_LLM_BASE_URL')?.trim();
     if (baseUrl) {
       const model = this.config.get<string>('VLOG_LLM_MODEL')?.trim();
       if (!model) throw new UpstreamError(503);
-      return this.streamChat(messages, { temperature: 0.5 }, signal, {
+      return this.streamChat(messages, { temperature }, signal, {
         baseUrl, model, apiKey: this.config.get<string>('VLOG_LLM_API_KEY'),
       });
     }
-    return this.hasKey ? this.streamChat(messages, { temperature: 0.5 }, signal) : null;
+    return this.hasKey ? this.streamChat(messages, { temperature }, signal) : null;
   }
 
   private endpoint(owner: string) {

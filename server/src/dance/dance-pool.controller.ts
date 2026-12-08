@@ -8,6 +8,7 @@ import {
   NotFoundException,
   Param,
   Post,
+  Put,
   Query,
   Req,
   Res,
@@ -24,16 +25,8 @@ import { record, scopeOf, text } from '../vlog/vlog-prompt';
 import { ROLE_ID } from '../vlog/vlog.store';
 import { DANCE_MOTION_MODELS, DEFAULT_FRAME_PROMPT_A } from './dance-clone.controller';
 import { DanceCloneStore } from './dance-clone.store';
-import { DancePoolStore, type DancePoolItem, type DancePoolMetrics } from './dance-pool.store';
+import { dancePoolPlatformForHost, DancePoolStore, type DancePoolItem, type DancePoolMetrics } from './dance-pool.store';
 
-const ALLOWED_SOURCE_HOSTS = new Set([
-  'instagram.com',
-  'www.instagram.com',
-  'm.instagram.com',
-  'tiktok.com',
-  'www.tiktok.com',
-  'vm.tiktok.com',
-]);
 const IG_PATH_RE = /^\/(?:[A-Za-z0-9._]+\/)?(?:reel|reels|p)\/[A-Za-z0-9_-]+\/?$/;
 const STRIP_QUERY_PREFIXES = ['utm_', 'igsh', 'fbclid', 'gclid', '_r', 'is_from_webapp', 'sender_device'];
 
@@ -47,7 +40,7 @@ function isFailedUrlImport(item: DancePoolItem) {
   return item.sourceType === 'url' && item.status === 'failed' && !item.promotedProjectId;
 }
 
-export function canonicalizePoolUrl(raw: string): string {
+export function canonicalizePoolUrl(raw: string, includeDouyin = false): string {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 512) {
     throw new BadRequestException('视频链接格式无效或过长');
@@ -62,10 +55,21 @@ export function canonicalizePoolUrl(raw: string): string {
     throw new BadRequestException('仅支持标准 HTTPS 公开链接');
   }
   const host = url.hostname.toLowerCase();
-  if (!ALLOWED_SOURCE_HOSTS.has(host)) {
-    throw new BadRequestException('仅支持 Instagram 或 TikTok 公开视频链接');
+  const platform = dancePoolPlatformForHost(host);
+  if (!platform || (platform === 'douyin' && !includeDouyin)) {
+    throw new BadRequestException(includeDouyin
+      ? '作品链接须来自抖音、TikTok 或 Instagram'
+      : '仅支持 Instagram 或 TikTok 公开视频链接');
   }
-  if (host.includes('instagram.com')) {
+  if (platform === 'douyin') {
+    const video = /^\/(?:share\/)?video\/(\d+)\/?$/.exec(url.pathname);
+    if (video && host !== 'v.douyin.com') return `https://www.douyin.com/video/${video[1]}`;
+    if (host === 'v.douyin.com' && /^\/[A-Za-z0-9_-]+\/?$/.test(url.pathname)) {
+      return `https://${host}${url.pathname.replace(/\/+$/, '')}`;
+    }
+    throw new BadRequestException('请输入抖音单条作品链接');
+  }
+  if (platform === 'instagram') {
     if (!IG_PATH_RE.test(url.pathname)) {
       throw new BadRequestException('请输入有效的 Instagram Reel/帖子链接（/reel/... 或 /p/...）');
     }
@@ -208,25 +212,45 @@ export class DancePoolController {
 
   @Post('upload')
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
-  async upload(@Req() req: StudioRequest, @Body() body: unknown, @Query('title') rawTitle?: string) {
+  async upload(
+    @Req() req: StudioRequest,
+    @Body() body: unknown,
+    @Query('title') rawTitle?: string,
+    @Query('sourceUrl') rawSourceUrl?: unknown,
+  ) {
     const owner = scopeOf(req);
     if (!Buffer.isBuffer(body) || !body.length) {
       throw new BadRequestException('请上传有效的 MP4、MOV 或 WebM 视频');
     }
     const mime = (req.headers['content-type'] || 'video/mp4').split(';', 1)[0].trim().toLowerCase();
     const title = rawTitle ? text(rawTitle, 80) : '本地参考素材';
+    if (rawSourceUrl !== undefined && typeof rawSourceUrl !== 'string') {
+      throw new BadRequestException('请输入一个作品链接');
+    }
+    const sourceUrl = rawSourceUrl?.trim() ? canonicalizePoolUrl(rawSourceUrl, true) : undefined;
     const id = randomUUID();
     const analysis = await this.engine.uploadDancePoolVideo(owner, id, body, mime, title);
     return this.store.create(owner, {
       id,
       title: analysis.title || title,
       sourceType: 'upload',
+      ...(sourceUrl && { sourceUrl }),
       status: 'ready',
       verdict: analysis.verdict,
       score: analysis.score,
       warnings: analysis.warnings,
       metrics: analysis.metrics as unknown as DancePoolMetrics,
     });
+  }
+
+  @Put(':id/vlog')
+  setVlog(@Req() req: StudioRequest, @Param('id') id: string, @Body() body: unknown) {
+    const { isVlog } = record(body);
+    if (typeof isVlog !== 'boolean') throw new BadRequestException('请选择是否标为 Vlog');
+    const owner = scopeOf(req);
+    const item = this.store.get(owner, id);
+    if (Boolean(item.isVlog) === isVlog) return item;
+    return this.store.save(owner, { ...item, isVlog });
   }
 
   @Post(':id/promote')

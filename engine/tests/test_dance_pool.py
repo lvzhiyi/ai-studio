@@ -43,7 +43,7 @@ class DancePoolTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 dance_pool.validate_source_url(bad)
 
-    def test_ingest_vertical_pass_and_promote_strips_audio(self):
+    def test_ingest_and_promote_preserve_audio_separately(self):
         with tempfile.TemporaryDirectory() as tmp:
             fake_root = Path(tmp)
             item_id = str(uuid.uuid4())
@@ -70,13 +70,26 @@ class DancePoolTest(unittest.TestCase):
                 self.assertTrue((pool_dir / 'contact.png').is_file())
                 # Compliant normalization strips audio
                 self.assertFalse(dance_clone._probe_video(norm)['hasAudio'])
+                pool_audio = pool_dir / dance_pool.POOL_AUDIO_FILENAME
+                streams = subprocess.check_output([
+                    'ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type',
+                    '-of', 'csv=p=0', str(pool_audio),
+                ], text=True).splitlines()
+                self.assertEqual(streams, ['audio'])
 
                 promoted = dance_pool.copy_to_dance_project('local', item_id, proj_id)
-                self.assertFalse(promoted['hasAudio'])
+                self.assertTrue(promoted['hasAudio'])
                 dst_dir = dance_clone.folder('local', proj_id)
-                self.assertTrue((dst_dir / 'reference.mp4').is_file())
+                self.assertFalse(dance_clone._probe_video(dst_dir / 'reference.mp4')['hasAudio'])
                 self.assertTrue((dst_dir / 'reference_first.png').is_file())
-                self.assertFalse((dst_dir / 'reference_audio.m4a').exists())
+                project_audio = dst_dir / dance_clone.REFERENCE_AUDIO_FILENAME
+                self.assertEqual(project_audio.read_bytes(), pool_audio.read_bytes())
+
+                # Older pool items can report original audio even when only the silent copy remains.
+                pool_audio.unlink()
+                promoted = dance_pool.copy_to_dance_project('local', item_id, proj_id)
+                self.assertFalse(promoted['hasAudio'])
+                self.assertFalse(project_audio.exists())
 
     def test_reject_horizontal_and_multicut_dark_flash(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -120,7 +133,7 @@ class DancePoolTest(unittest.TestCase):
                     mock.patch.object(dance_clone.C, 'ROOT', fake_root), \
                     mock.patch.object(dance_pool.face, 'MODEL_DIR', fake_root / 'missing_models'):
                 sample = fake_root / 'reel1.mp4'
-                self._make_clip(sample, '720x1280', '0xdddddd', 4.0)
+                self._make_clip(sample, '720x1280', '0xdddddd', 4.0, with_audio=True)
 
                 def fake_download(url, dst_dir, **_kwargs):
                     if 'Reel1' in url:
@@ -141,6 +154,7 @@ class DancePoolTest(unittest.TestCase):
                 batch = dance_pool.read_url_import_batch('local', batch_id)
                 self.assertEqual(batch['items'][0]['status'], 'ready')
                 self.assertEqual(batch['items'][0]['analysis']['verdict'], 'pass')
+                self.assertTrue((dance_pool.pool_folder('local', id1) / dance_pool.POOL_AUDIO_FILENAME).is_file())
                 self.assertEqual(batch['items'][1]['status'], 'failed')
                 self.assertEqual(batch['items'][2]['status'], 'failed')
                 self.assertIn('中止本批剩余下载', batch['items'][2]['error'])

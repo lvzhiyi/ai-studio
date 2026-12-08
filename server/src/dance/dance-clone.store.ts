@@ -40,6 +40,8 @@ export interface DanceProject {
   motionPrompt: string;
   coverTitle: string;
   coverSubtitle: string;
+  publishCopy?: string;
+  publishCopyEn?: string;
   reference?: DanceReferenceInfo;
   jobs: {
     frameA?: string;
@@ -90,6 +92,12 @@ function normalizeProject(raw: DanceProject & Record<string, unknown>): DancePro
     motionPrompt: raw.motionPrompt,
     coverTitle: raw.coverTitle,
     coverSubtitle: raw.coverSubtitle,
+    ...(typeof raw.publishCopy === 'string' && raw.publishCopy.trim() && {
+      publishCopy: raw.publishCopy.replace(/\r\n/g, '\n').trim().slice(0, 2000),
+    }),
+    ...(typeof raw.publishCopyEn === 'string' && raw.publishCopyEn.trim() && {
+      publishCopyEn: raw.publishCopyEn.replace(/\r\n/g, '\n').trim().slice(0, 2000),
+    }),
     ...(reference && { reference }),
     jobs: {
       ...(jobs.frameA && { frameA: jobs.frameA }),

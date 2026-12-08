@@ -313,6 +313,7 @@ async def dance_compose(request: Request):
 
 DANCE_MEDIA_ASSETS = {
     'reference.mp4': 'video/mp4',
+    D.REFERENCE_AUDIO_FILENAME: 'audio/mp4',
     'reference_first.png': 'image/png',
     'frame_a.png': 'image/png',
     'track_a.mp4': 'video/mp4',

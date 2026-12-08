@@ -218,16 +218,32 @@ describe('动作选材池（Dance Pool）与一键转入复刻', () => {
     expect(dupBody.skipped).toHaveLength(1);
     expect(dupBody.job).toBeNull();
 
-    // 4. List reconciles batch status from engine to ready
+    const itemId = imported.created[0].id;
+    const updateVlog = (isVlog: unknown) => fetch(`${base}/api/dance-pool/${itemId}/vlog`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ isVlog }),
+    });
+    expect((await updateVlog('true')).status).toBe(400);
+    const marked = await updateVlog(true);
+    expect(marked.status).toBe(200);
+    expect(await marked.json()).toMatchObject({ id: itemId, isVlog: true });
+
+    // 4. List reconciles batch status from engine to ready and keeps the Vlog label.
     const listRes = await fetch(`${base}/api/dance-pool`);
     expect(listRes.status).toBe(200);
     const items = await listRes.json() as Array<{ id: string; status: string; verdict?: string; score?: number }>;
     expect(batchPolls).toBeGreaterThanOrEqual(1);
-    const itemId = imported.created[0].id;
     const readyItem = items.find((i) => i.id === itemId)!;
+    expect(readyItem).toMatchObject({ isVlog: true, sourcePlatform: 'instagram' });
     expect(readyItem.status).toBe('ready');
     expect(readyItem.verdict).toBe('pass');
     expect(readyItem.score).toBe(95);
+    const unmarked = await updateVlog(false);
+    expect(unmarked.status).toBe(200);
+    expect(await unmarked.json()).toMatchObject({ verdict: 'pass', score: 95 });
+    const reloaded = await (await fetch(`${base}/api/dance-pool`)).json() as Array<{ id: string }>;
+    expect(reloaded.find((i) => i.id === itemId)).not.toHaveProperty('isVlog');
 
     // 5. Promote ready item into new dance-clone project with empty body (defaults to first role)
     const promoRes = await fetch(`${base}/api/dance-pool/${itemId}/promote`, {
@@ -267,6 +283,7 @@ describe('动作选材池（Dance Pool）与一键转入复刻', () => {
     });
     expect(upRes.status).toBe(201);
     const uploaded = await upRes.json() as { id: string; verdict: string; score: number };
+    expect(uploaded).toMatchObject({ sourcePlatform: 'local' });
     expect(uploaded.verdict).toBe('warn');
     expect(uploaded.score).toBe(85);
 
@@ -287,6 +304,38 @@ describe('动作选材池（Dance Pool）与一键转入复刻', () => {
     const delRes = await fetch(`${base}/api/dance-pool/${itemId}`, { method: 'DELETE' });
     expect(delRes.status).toBe(200);
     expect(deletedPoolIds).toContain(itemId);
+  });
+
+  it('通过上传记录抖音原帖来源，同时沿用旧素材的作品链接识别平台', async () => {
+    const store = app.get(DancePoolStore);
+    const tiktok = store.create('local', {
+      title: '已有的 TikTok 素材',
+      sourceType: 'url',
+      sourceUrl: 'https://vm.tiktok.com/example',
+      status: 'ready',
+    });
+    const upload = (sourceUrl: string) => fetch(
+      `${base}/api/dance-pool/upload?sourceUrl=${encodeURIComponent(sourceUrl)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'video/mp4' },
+        body: fakeMp4,
+      },
+    );
+
+    expect((await upload('https://douyin.com.example.com/video/123456')).status).toBe(400);
+    const response = await upload('https://v.douyin.com/Example12/?share_token=example');
+    expect(response.status).toBe(201);
+    const item = await response.json() as { id: string };
+    expect(item).toMatchObject({
+      sourceType: 'upload',
+      sourcePlatform: 'douyin',
+      sourceUrl: 'https://v.douyin.com/Example12',
+    });
+    const list = await (await fetch(`${base}/api/dance-pool`)).json() as unknown[];
+    expect(list).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: item.id, sourcePlatform: 'douyin' }),
+      expect.objectContaining({ id: tiktok.id, sourcePlatform: 'tiktok' }),
+    ]));
   });
 
   it('清理新旧拉取失败的记录与媒体目录，保留同批成功的素材', async () => {

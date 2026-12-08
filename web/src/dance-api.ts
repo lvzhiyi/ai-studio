@@ -63,6 +63,8 @@ export interface DanceProject {
   motionPrompt: string;
   coverTitle: string;
   coverSubtitle: string;
+  publishCopy?: string;
+  publishCopyEn?: string;
   reference?: DanceReferenceInfo;
   jobs: {
     frameA?: string;
@@ -141,7 +143,7 @@ export const danceApi = {
   detail: (id: string) => req<DanceDetail>(`/${encodeURIComponent(id)}`),
   update: (id: string, patch: Partial<Pick<DanceProject,
     'title' | 'characterId' | 'sceneId' | 'motionModel' | 'characterOrientation' | 'keepAudio' |
-    'framePromptA' | 'frameOutfitId' | 'frameOptions' | 'motionPrompt' | 'coverTitle' | 'coverSubtitle'
+    'framePromptA' | 'frameOutfitId' | 'frameOptions' | 'motionPrompt' | 'coverTitle' | 'coverSubtitle' | 'publishCopy' | 'publishCopyEn'
   >>) => req<DanceProject>(`/${encodeURIComponent(id)}`, 'PUT', patch),
   remove: (id: string) => req<{ deleted: boolean }>(`/${encodeURIComponent(id)}`, 'DELETE'),
   uploadReference: async (id: string, file: File): Promise<DanceProject> => {
@@ -214,6 +216,8 @@ export const danceApi = {
       coverSubtitle: string;
     },
   ) => req<{ project: DanceProject; job: DanceJobState }>(`/${encodeURIComponent(id)}/compose`, 'POST', input),
+  generatePublishCopy: (id: string, input?: { hint?: string }) =>
+    req<{ project: DanceProject; publishCopy: string; publishCopyEn: string }>(`/${encodeURIComponent(id)}/publish-copy`, 'POST', input ?? {}),
   mediaUrl: (id: string, asset: string, bust?: string | number) =>
     `${AGENT_BASE}/api/dance-clone/${encodeURIComponent(id)}/media/${encodeURIComponent(asset)}${bust !== undefined ? `?v=${encodeURIComponent(String(bust))}` : ''}`,
   downloadUrl: (id: string, asset: string) =>
@@ -223,6 +227,16 @@ export const danceApi = {
 export type DancePoolVerdict = 'pass' | 'warn' | 'reject';
 export type DancePoolStatus = 'pending' | 'downloading' | 'ready' | 'failed';
 export type DancePoolSourceType = 'url' | 'upload';
+
+export const DANCE_POOL_PLATFORM_LABEL = {
+  douyin: '抖音',
+  tiktok: 'TikTok',
+  instagram: 'Instagram',
+  local: '本地上传',
+  unknown: '来源未知',
+} as const;
+export type DancePoolSourcePlatform = keyof typeof DANCE_POOL_PLATFORM_LABEL;
+export type DancePoolPlatformFilterValue = 'all' | DancePoolSourcePlatform;
 
 export interface DancePoolMetrics {
   durationSec: number;
@@ -245,8 +259,10 @@ export interface DancePoolItem {
   id: string;
   title: string;
   sourceType: DancePoolSourceType;
+  sourcePlatform: DancePoolSourcePlatform;
   sourceUrl?: string;
   batchId?: string;
+  isVlog?: boolean;
   status: DancePoolStatus;
   verdict?: DancePoolVerdict;
   score?: number;
@@ -277,19 +293,23 @@ async function poolReq<T>(path = '', method = 'GET', body?: unknown): Promise<T>
 
 export const dancePoolApi = {
   list: () => poolReq<DancePoolItem[]>(),
+  setVlog: (id: string, isVlog: boolean) =>
+    poolReq<DancePoolItem>(`/${encodeURIComponent(id)}/vlog`, 'PUT', { isVlog }),
   importUrls: (urls: string[]) =>
     poolReq<{ created: DancePoolItem[]; skipped: Array<{ url: string; reason: string }>; job: DanceJobState | null }>(
       '/import-urls',
       'POST',
       { urls },
     ),
-  upload: async (file: File): Promise<DancePoolItem> => {
+  upload: async (file: File, sourceUrl?: string): Promise<DancePoolItem> => {
     if (!file.size || file.size > 30 * 1024 * 1024) {
       throw new Error(`${file.name} 超过 30 MB 上限`);
     }
     const baseTitle = file.name.replace(/\.[^.]+$/, '').slice(0, 80) || '本地参考素材';
     const contentType = file.type || 'video/mp4';
-    const response = await fetch(`${AGENT_BASE}/api/dance-pool/upload?title=${encodeURIComponent(baseTitle)}`, {
+    const query = new URLSearchParams({ title: baseTitle });
+    if (sourceUrl) query.set('sourceUrl', sourceUrl);
+    const response = await fetch(`${AGENT_BASE}/api/dance-pool/upload?${query}`, {
       method: 'POST',
       headers: { 'Content-Type': contentType },
       body: file,

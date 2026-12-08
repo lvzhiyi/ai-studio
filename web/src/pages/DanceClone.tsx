@@ -1,4 +1,4 @@
-import { Alert, Modal } from 'antd';
+import { Alert, Modal, Popover } from 'antd';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { API_BASE, api, type CharacterProfile, type SceneAsset } from '../api';
 import { CardDelete } from '../components/CardDelete';
@@ -7,16 +7,18 @@ import { useAsync, useToast } from '../hooks';
 import { vlogApi } from '../vlog-api';
 import {
   DANCE_MOTION_MODELS,
+  DANCE_POOL_PLATFORM_LABEL,
   danceApi,
   dancePoolApi,
-  type DanceAudioMode,
   type DanceDetail,
   type DanceOrientation,
   type DanceOutfitList,
   type DancePoolItem,
+  type DancePoolPlatformFilterValue,
   type DanceProject,
 } from '../dance-api';
-import { DancePoolPanel } from './DancePoolPanel';
+import { buildDancePublishPackage } from '../dance-export';
+import { DancePoolPanel, DancePoolPlatformFilter, DancePoolTypeFilter } from './DancePoolPanel';
 
 type DanceView =
   | { kind: 'list' }
@@ -28,7 +30,7 @@ const VIEW_DESCRIPTIONS: Record<DanceView['kind'], string> = {
   list: '管理动作复刻项目，可按名称、角色、场景或参考视频状态筛选；点击新增复刻开始制作。',
   new: '填写项目名称、出镜角色与常驻场景，并从素材选材池挑选参考视频或本地上传。',
   pool: '批量导入公开 Reels 或本地视频，自动筛选一镜亮灯竖屏动作并剥离原声，合格后一键转入复刻。',
-  workspace: '上传或从素材池选用一段全程亮灯的一镜跳舞视频，用角色首帧 + fal Motion Control 精准复刻动作并合成成片。',
+  workspace: '上传或从素材池选用一段全程亮灯的一镜跳舞视频，用角色首帧 + fal Motion Control 精准复刻动作，生成发布文案并一键导出。',
 };
 
 function fmtIsoTime(iso?: string): string {
@@ -304,8 +306,8 @@ function DanceProjectList({
                       <span className={`step ${item.jobs.motionA ? 'done' : ''}`}>
                         {item.jobs.motionA ? '✓ 动作' : '○ 动作'}
                       </span>
-                      <span className={`step ${item.jobs.compose ? 'done' : ''}`}>
-                        {item.jobs.compose ? '✓ 成片' : '○ 成片'}
+                      <span className={`step ${item.publishCopy?.trim() || item.publishCopyEn?.trim() ? 'done' : ''}`}>
+                        {item.publishCopy?.trim() || item.publishCopyEn?.trim() ? '✓ 文案' : '○ 文案'}
                       </span>
                     </div>
                     <div className="muted small">更新于 {fmtIsoTime(item.updatedAt)}</div>
@@ -345,6 +347,10 @@ function PoolVideoPicker({
   onRetry: () => void;
   onGoPool: () => void;
 }) {
+  const [vlogOnly, setVlogOnly] = useState(false);
+  const [platform, setPlatform] = useState<DancePoolPlatformFilterValue>('all');
+  const [previewId, setPreviewId] = useState<string | null>(null);
+
   if (loading && items.length === 0) return <Loading text="读取素材选材池…" />;
   if (error) return <ErrorBox error={error} onRetry={onRetry} />;
   if (items.length === 0) {
@@ -360,34 +366,101 @@ function PoolVideoPicker({
     );
   }
 
+  const visibleItems = items.filter((item) =>
+    (!vlogOnly || item.isVlog) && (platform === 'all' || item.sourcePlatform === platform),
+  );
+
+  function setPreview(id: string, open: boolean) {
+    setPreviewId((current) => {
+      if (open) return id;
+      return current === id ? null : current;
+    });
+  }
+
   return (
-    <div className="dance-picker-grid">
-      {items.map((item) => {
-        const badge = verdictText(item.verdict);
-        const isSelected = item.id === selectedId;
-        return (
-          <button
-            key={item.id}
-            type="button"
-            className={`dance-picker-card ${isSelected ? 'on' : ''}`}
-            onClick={() => onSelect(item.id)}
-          >
-            <img
-              className="dance-picker-thumb"
-              src={dancePoolApi.mediaUrl(item.id, 'contact.png', item.updatedAt)}
-              alt={item.title}
-              loading="lazy"
-            />
-            <div className="dance-picker-meta">
-              <div className="dance-picker-title" title={item.title}>{item.title}</div>
-              <div className="row wrap muted small" style={{ justifyContent: 'space-between', width: '100%' }}>
-                <span>{item.metrics?.durationSec ?? 0}s · {item.score ?? 0} 分</span>
-                <span className={`step ${badge.cls === 'ok' ? 'done' : ''}`}>{badge.label}</span>
-              </div>
-            </div>
-          </button>
-        );
-      })}
+    <div className="stack">
+      <div className="row wrap">
+        <DancePoolTypeFilter vlogOnly={vlogOnly} onChange={(vlog) => {
+          setPreviewId(null);
+          setVlogOnly(vlog);
+        }} />
+        <DancePoolPlatformFilter value={platform} onChange={(next) => {
+          setPreviewId(null);
+          setPlatform(next);
+        }} />
+        <span className="muted small">悬停预览，点击选择</span>
+      </div>
+      {visibleItems.length === 0 ? (
+        <Empty title="素材池暂无匹配的视频" />
+      ) : (
+        <div className="dance-picker-grid">
+          {visibleItems.map((item) => {
+            const badge = verdictText(item.verdict);
+            const isSelected = item.id === selectedId;
+            const previewOpen = previewId === item.id;
+            return (
+              <Popover
+                key={item.id}
+                trigger="hover"
+                placement="right"
+                mouseEnterDelay={0.18}
+                mouseLeaveDelay={0}
+                destroyOnHidden
+                fresh
+                open={previewOpen}
+                onOpenChange={(open) => setPreview(item.id, open)}
+                styles={{ root: { pointerEvents: 'none' } }}
+                content={(
+                  <div>
+                    {previewOpen && (
+                      <video
+                        className="dance-picker-preview"
+                        src={dancePoolApi.mediaUrl(item.id, 'normalized.mp4')}
+                        poster={dancePoolApi.mediaUrl(item.id, 'preview.png')}
+                        aria-label={`预览 ${item.title}`}
+                        autoPlay
+                        muted
+                        loop
+                        playsInline
+                      />
+                    )}
+                  </div>
+                )}
+              >
+                <button
+                  type="button"
+                  className={`dance-picker-card ${isSelected ? 'on' : ''}`}
+                  aria-pressed={isSelected}
+                  onClick={() => onSelect(item.id)}
+                  onFocus={(event) => {
+                    if (event.currentTarget.matches(':focus-visible')) setPreview(item.id, true);
+                  }}
+                  onBlur={() => setPreview(item.id, false)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Escape') setPreview(item.id, false);
+                  }}
+                >
+                  <img
+                    className="dance-picker-thumb"
+                    src={dancePoolApi.mediaUrl(item.id, 'contact.png', item.updatedAt)}
+                    alt=""
+                    loading="lazy"
+                  />
+                  <div className="dance-picker-meta">
+                    <div className="dance-picker-title" title={item.title}>{item.title}</div>
+                    <div className="row wrap muted small" style={{ justifyContent: 'space-between', width: '100%' }}>
+                      <span>{item.metrics?.durationSec ?? 0}s · {item.score ?? 0} 分</span>
+                      <span className="badge pool-source-badge">{DANCE_POOL_PLATFORM_LABEL[item.sourcePlatform]}</span>
+                      {item.isVlog && <span className="badge">Vlog</span>}
+                      <span className={`step ${badge.cls === 'ok' ? 'done' : ''}`}>{badge.label}</span>
+                    </div>
+                  </div>
+                </button>
+              </Popover>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
@@ -603,11 +676,11 @@ function DanceWorkspace({
     ref: 0,
     frame: 0,
     motion: 0,
-    compose: 0,
   });
   const hasInitializedJobs = useRef(false);
-  const seenSucceededJobs = useRef<{ frameA?: string; motionA?: string; compose?: string }>({});
+  const seenSucceededJobs = useRef<{ frameA?: string; motionA?: string }>({});
   const [outputDuration, setOutputDuration] = useState<number | null>(null);
+  const [hasMotionVideo, setHasMotionVideo] = useState(false);
 
   const [title, setTitle] = useState('');
   const [characterId, setCharacterId] = useState('');
@@ -616,7 +689,6 @@ function DanceWorkspace({
   const [selectedPoolId, setSelectedPoolId] = useState('');
   const [motionModel, setMotionModel] = useState<string>(DANCE_MOTION_MODELS[0].id);
   const [orientation, setOrientation] = useState<DanceOrientation>('video');
-  const [keepAudio, setKeepAudio] = useState<DanceAudioMode>('none');
   const [framePromptA, setFramePromptA] = useState('');
   const [loadedFrameUrl, setLoadedFrameUrl] = useState<string | null>(null);
   const [framePreviewOpen, setFramePreviewOpen] = useState(false);
@@ -629,8 +701,9 @@ function DanceWorkspace({
   const userTouchedRefs = useRef(false);
 
   const [motionPrompt, setMotionPrompt] = useState('');
-  const [coverTitle, setCoverTitle] = useState('');
-  const [coverSubtitle, setCoverSubtitle] = useState('');
+  const [publishHint, setPublishHint] = useState('');
+  const [publishCopy, setPublishCopy] = useState('');
+  const [publishCopyEn, setPublishCopyEn] = useState('');
 
   const [uploadingRef, setUploadingRef] = useState(false);
   const [busyOp, setBusyOp] = useState<string | null>(null);
@@ -678,12 +751,10 @@ function DanceWorkspace({
         seenSucceededJobs.current = {
           ...(jobStatuses.frameA?.status === 'succeeded' && { frameA: jobStatuses.frameA.id }),
           ...(jobStatuses.motionA?.status === 'succeeded' && { motionA: jobStatuses.motionA.id }),
-          ...(jobStatuses.compose?.status === 'succeeded' && { compose: jobStatuses.compose.id }),
         };
       } else {
         let nextFrame = false;
         let nextMotion = false;
-        let nextCompose = false;
         if (jobStatuses.frameA?.status === 'succeeded' && jobStatuses.frameA.id !== seenSucceededJobs.current.frameA) {
           seenSucceededJobs.current.frameA = jobStatuses.frameA.id;
           nextFrame = true;
@@ -692,19 +763,15 @@ function DanceWorkspace({
           seenSucceededJobs.current.motionA = jobStatuses.motionA.id;
           nextMotion = true;
         }
-        if (jobStatuses.compose?.status === 'succeeded' && jobStatuses.compose.id !== seenSucceededJobs.current.compose) {
-          seenSucceededJobs.current.compose = jobStatuses.compose.id;
-          nextCompose = true;
-        }
         if (nextMotion) {
           setOutputDuration(null);
+          setHasMotionVideo(false);
         }
-        if (nextFrame || nextMotion || nextCompose) {
+        if (nextFrame || nextMotion) {
           setMediaVersions((prev) => ({
             ...prev,
             frame: prev.frame + (nextFrame ? 1 : 0),
             motion: prev.motion + (nextMotion ? 1 : 0),
-            compose: prev.compose + (nextCompose ? 1 : 0),
           }));
         }
       }
@@ -715,11 +782,10 @@ function DanceWorkspace({
         setSceneId(p.sceneId ?? '');
         setMotionModel(p.motionModel);
         setOrientation(p.characterOrientation);
-        setKeepAudio(p.keepAudio);
         setFramePromptA(p.framePromptA);
         setMotionPrompt(p.motionPrompt);
-        setCoverTitle(p.coverTitle);
-        setCoverSubtitle(p.coverSubtitle);
+        setPublishCopy(p.publishCopy ?? '');
+        setPublishCopyEn(p.publishCopyEn ?? '');
         if (p.frameOptions) {
           userTouchedRefs.current = true;
           setUseReferenceFirst(p.frameOptions.useReferenceFirst);
@@ -742,6 +808,8 @@ function DanceWorkspace({
     hasInitializedJobs.current = false;
     seenSucceededJobs.current = {};
     setOutputDuration(null);
+    setHasMotionVideo(false);
+    setPublishHint('');
     void load(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
@@ -767,7 +835,12 @@ function DanceWorkspace({
   const frameVersion = `${initTs}-${mediaVersions.frame}`;
   const frameUrl = danceApi.mediaUrl(id, 'frame_a.png', frameVersion);
   const motionVersion = `${initTs}-${mediaVersions.motion}`;
-  const composeVersion = `${initTs}-${mediaVersions.compose}`;
+  const copyDirty =
+    publishCopy.trim() !== (project.publishCopy ?? '').trim() ||
+    publishCopyEn.trim() !== (project.publishCopyEn ?? '').trim();
+  const hasZhCopy = Boolean(publishCopy.trim());
+  const hasEnCopy = Boolean(publishCopyEn.trim());
+  const hasPublishCopy = hasZhCopy || hasEnCopy;
   const durationMismatch = Boolean(
     outputDuration !== null &&
     project.reference &&
@@ -853,7 +926,6 @@ function DanceWorkspace({
         sceneId,
         motionModel,
         characterOrientation: orientation,
-        keepAudio,
         framePromptA,
         frameOutfitId: outfitId,
         frameOptions: {
@@ -863,8 +935,8 @@ function DanceWorkspace({
           useOutfit: effectiveUseOutfit,
         },
         motionPrompt,
-        coverTitle,
-        coverSubtitle,
+        publishCopy,
+        publishCopyEn,
       });
       await load(true);
       onUpdated();
@@ -921,7 +993,6 @@ function DanceWorkspace({
         sceneId,
         motionModel,
         characterOrientation: orientation,
-        keepAudio,
         framePromptA,
         frameOutfitId: outfitId,
         frameOptions: {
@@ -931,8 +1002,8 @@ function DanceWorkspace({
           useOutfit: effectiveUseOutfit,
         },
         motionPrompt,
-        coverTitle,
-        coverSubtitle,
+        publishCopy,
+        publishCopyEn,
       });
       const brief = await danceApi.frameBrief(id);
       await load(false);
@@ -994,12 +1065,74 @@ function DanceWorkspace({
     }
   }
 
-  async function handleCompose() {
-    setBusyOp('compose');
+  async function handleGeneratePublishCopy() {
+    setBusyOp('gen-copy');
     try {
-      await danceApi.compose(id, { keepAudio, coverTitle, coverSubtitle });
-      await load(false);
-      toast('已提交成片合成任务', 'info');
+      const res = await danceApi.generatePublishCopy(id, { hint: publishHint.trim() });
+      setPublishCopy(res.publishCopy);
+      setPublishCopyEn(res.publishCopyEn);
+      setDetail((cur) => (cur ? { ...cur, project: res.project } : cur));
+      onUpdated();
+      toast('中英文发布文案已生成并保存', 'ok');
+    } catch (err) {
+      toast((err as Error).message, 'fail');
+    } finally {
+      setBusyOp(null);
+    }
+  }
+
+  async function handleSavePublishCopy() {
+    setBusyOp('save-copy');
+    try {
+      const updated = await danceApi.update(id, { publishCopy, publishCopyEn });
+      setPublishCopy(updated.publishCopy ?? '');
+      setPublishCopyEn(updated.publishCopyEn ?? '');
+      setDetail((cur) => (cur ? { ...cur, project: updated } : cur));
+      onUpdated();
+      toast(updated.publishCopy || updated.publishCopyEn ? '发布文案已保存' : '发布文案已清空', 'ok');
+    } catch (err) {
+      toast((err as Error).message, 'fail');
+    } finally {
+      setBusyOp(null);
+    }
+  }
+
+  async function handleCopyPublishCopy(content: string, label: string) {
+    if (!content.trim()) return;
+    try {
+      await navigator.clipboard.writeText(content.trim());
+      toast(`${label}已复制到剪贴板`, 'ok');
+    } catch {
+      toast('浏览器未允许写入剪贴板，请手动全选复制', 'info');
+    }
+  }
+
+  async function handleExportBundle() {
+    if (!publishCopy.trim() && !publishCopyEn.trim()) {
+      toast('请先生成或填写发布文案', 'fail');
+      return;
+    }
+    setBusyOp('export');
+    try {
+      if (copyDirty) {
+        const updated = await danceApi.update(id, { publishCopy, publishCopyEn });
+        setDetail((cur) => (cur ? { ...cur, project: updated } : cur));
+        onUpdated();
+      }
+      const { bytes, filename } = await buildDancePublishPackage({
+        title: title.trim() || project.title,
+        videoUrl: danceApi.downloadUrl(id, 'track_a.mp4'),
+        audioUrl: project.reference?.hasAudio ? danceApi.mediaUrl(id, 'reference_audio.m4a') : undefined,
+        publishCopy,
+        publishCopyEn,
+      });
+      const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: 'application/zip' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      toast(project.reference?.hasAudio ? '视频、发布文案与关联音频已打包导出' : '视频与发布文案已打包导出', 'ok');
     } catch (err) {
       toast((err as Error).message, 'fail');
     } finally {
@@ -1156,7 +1289,7 @@ function DanceWorkspace({
             />
             <div className="muted small">
               时长：{project.reference.durationSec}s · {project.reference.width}×{project.reference.height} · {project.reference.fps}fps ·{' '}
-              {project.reference.hasAudio ? '含原声轨' : '无音轨'}
+              {project.reference.hasAudio ? '已保存独立音轨' : '无关联音频'}
             </div>
           </div>
         )}
@@ -1554,53 +1687,103 @@ function DanceWorkspace({
           src={danceApi.mediaUrl(id, 'track_a.mp4', motionVersion)}
           controls
           playsInline
-          onLoadedMetadata={(e) => setOutputDuration(e.currentTarget.duration)}
+          onLoadedMetadata={(e) => {
+            setOutputDuration(e.currentTarget.duration);
+            setHasMotionVideo(true);
+          }}
+          onError={() => setHasMotionVideo(false)}
           style={{ width: 200, borderRadius: 8, background: '#000' }}
         />
       </div>
 
-      {/* Step 4: 音频合轨与封面导出 */}
+      {/* Step 4: 发布文案与一键导出 */}
       <div className="card stack">
-        <div className="row wrap" style={{ justifyContent: 'space-between' }}>
-          <h3>4. 成片合成与封面导出</h3>
-          {jobStatuses.compose && <JobBadge status={jobStatuses.compose.status} />}
+        <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+          <div>
+            <h3>4. 发布文案与一键导出</h3>
+            <p className="muted small">生成中英文发布文案与话题标签。参考视频有音轨时，导出包会附上独立音频文件。</p>
+          </div>
+          <div className="row wrap">
+            <span className={`step ${hasMotionVideo ? 'done' : ''}`}>
+              {hasMotionVideo ? '✓ 动作视频已就绪' : '○ 待生成动作视频'}
+            </span>
+            <span className={`step ${hasPublishCopy ? 'done' : ''}`}>
+              {hasPublishCopy ? '✓ 发布文案已就绪' : '○ 待生成发布文案'}
+            </span>
+          </div>
         </div>
-        <div className="row wrap">
-          <Field label="成片音频">
-            <select value={keepAudio} onChange={(e) => setKeepAudio(e.target.value as DanceAudioMode)}>
-              <option value="none">无声导出（方便发布抖音时挂载官方热歌）</option>
-              <option value="reference">混入参考视频原声轨</option>
-            </select>
+
+        <Field label="文案补充要求（选填）" hint="可指定口吻、平台风格或想带的话题方向">
+          <input
+            value={publishHint}
+            maxLength={300}
+            placeholder="例如：偏日常随拍口吻，带一条互动提问"
+            onChange={(e) => setPublishHint(e.target.value)}
+          />
+        </Field>
+
+        <div className="grid2">
+          <Field label="中文发布文案（抖音 / 小红书）" hint="导出时写入「发布文案-中文.txt」">
+            <textarea
+              rows={5}
+              maxLength={2000}
+              value={publishCopy}
+              placeholder="点击下方「生成中英文文案」，或输入中文正文与 #话题标签…"
+              onChange={(e) => setPublishCopy(e.target.value)}
+            />
           </Field>
-          <Field label="封面主标题">
-            <input value={coverTitle} maxLength={60} onChange={(e) => setCoverTitle(e.target.value)} />
-          </Field>
-          <Field label="封面副标题">
-            <input value={coverSubtitle} maxLength={40} onChange={(e) => setCoverSubtitle(e.target.value)} />
+          <Field label="英文发布文案（TikTok / Reels）" hint="导出时写入「发布文案-英文.txt」">
+            <textarea
+              rows={5}
+              maxLength={2000}
+              value={publishCopyEn}
+              placeholder="Click generate below or enter English caption & #hashtags..."
+              onChange={(e) => setPublishCopyEn(e.target.value)}
+            />
           </Field>
         </div>
+
         <div className="row wrap">
-          <button type="button" className="btn primary" disabled={busyOp === 'compose'} onClick={() => void handleCompose()}>
-            {busyOp === 'compose' ? '提交中…' : '合成成片与封面'}
+          <button
+            type="button"
+            className="btn"
+            disabled={busyOp !== null}
+            onClick={() => void handleGeneratePublishCopy()}
+          >
+            {busyOp === 'gen-copy' ? '生成中…' : (hasPublishCopy ? '重新生成中英文文案' : '生成中英文文案')}
           </button>
-          <a className="btn" href={danceApi.downloadUrl(id, 'final.mp4')} download="dance-clone.mp4">下载成片 MP4</a>
-          <a className="btn" href={danceApi.downloadUrl(id, 'cover.png')} download="dance-cover.png">下载竖屏封面</a>
-        </div>
-        <div className="row wrap" style={{ gap: '16px', alignItems: 'flex-start' }}>
-          <video
-            key={`final-${composeVersion}`}
-            src={danceApi.mediaUrl(id, 'final.mp4', composeVersion)}
-            controls
-            playsInline
-            style={{ width: 220, borderRadius: 8, background: '#000' }}
-          />
-          <img
-            src={danceApi.mediaUrl(id, 'cover.png', composeVersion)}
-            alt="竖屏封面"
-            onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
-            onLoad={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'block'; }}
-            style={{ width: 160, borderRadius: 8 }}
-          />
+          <button
+            type="button"
+            className="btn"
+            disabled={busyOp !== null || !copyDirty}
+            onClick={() => void handleSavePublishCopy()}
+          >
+            {busyOp === 'save-copy' ? '保存中…' : '保存文案'}
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={!hasZhCopy}
+            onClick={() => void handleCopyPublishCopy(publishCopy, '中文发布文案')}
+          >
+            复制中文
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={!hasEnCopy}
+            onClick={() => void handleCopyPublishCopy(publishCopyEn, '英文发布文案')}
+          >
+            复制英文
+          </button>
+          <button
+            type="button"
+            className="btn primary"
+            disabled={busyOp !== null || !hasMotionVideo || !hasPublishCopy}
+            onClick={() => void handleExportBundle()}
+          >
+            {busyOp === 'export' ? '打包导出中…' : project.reference?.hasAudio ? '一键导出（视频 + 文案 + 音频）' : '一键导出（视频 + 中英文文案）'}
+          </button>
         </div>
       </div>
     </div>

@@ -1,10 +1,12 @@
 import { Alert } from 'antd';
 import { useEffect, useState, type FormEvent } from 'react';
 import { useConfirmAction } from '../components/WorkspaceTheme';
-import { Empty, ErrorBox, Loading } from '../components/ui';
+import { Empty, ErrorBox, Field, Loading } from '../components/ui';
 import {
+  DANCE_POOL_PLATFORM_LABEL,
   dancePoolApi,
   type DancePoolItem,
+  type DancePoolPlatformFilterValue,
   type DancePoolVerdict,
   type DanceProject,
 } from '../dance-api';
@@ -21,6 +23,41 @@ const VERDICT_LABEL: Record<DancePoolVerdict, { text: string; cls: string }> = {
   reject: { text: '不推荐', cls: 'fail' },
 };
 
+export function DancePoolTypeFilter({ vlogOnly, onChange }: {
+  vlogOnly: boolean;
+  onChange: (vlogOnly: boolean) => void;
+}) {
+  return (
+    <div className="seg" role="group" aria-label="素材类型">
+      <button type="button" className={!vlogOnly ? 'on' : ''} aria-pressed={!vlogOnly} onClick={() => onChange(false)}>
+        全部类型
+      </button>
+      <button type="button" className={vlogOnly ? 'on' : ''} aria-pressed={vlogOnly} onClick={() => onChange(true)}>
+        Vlog
+      </button>
+    </div>
+  );
+}
+
+export function DancePoolPlatformFilter({ value, onChange }: {
+  value: DancePoolPlatformFilterValue;
+  onChange: (platform: DancePoolPlatformFilterValue) => void;
+}) {
+  return (
+    <select
+      className="pool-platform-filter"
+      aria-label="来源平台"
+      value={value}
+      onChange={(e) => onChange(e.target.value as DancePoolPlatformFilterValue)}
+    >
+      <option value="all">全部平台</option>
+      {Object.entries(DANCE_POOL_PLATFORM_LABEL).map(([platform, label]) => (
+        <option key={platform} value={platform}>{label}</option>
+      ))}
+    </select>
+  );
+}
+
 export function DancePoolPanel({ onPromoted, onOpenProject }: DancePoolPanelProps) {
   const toast = useToast();
   const confirmAction = useConfirmAction();
@@ -28,7 +65,12 @@ export function DancePoolPanel({ onPromoted, onOpenProject }: DancePoolPanelProp
   const [urlsText, setUrlsText] = useState('');
   const [importingUrls, setImportingUrls] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<string | null>(null);
+  const [uploadSourceUrl, setUploadSourceUrl] = useState('');
+  const sourceUrl = uploadSourceUrl.trim();
+  const [platform, setPlatform] = useState<DancePoolPlatformFilterValue>('all');
   const [filter, setFilter] = useState<'all' | DancePoolVerdict>('all');
+  const [vlogOnly, setVlogOnly] = useState(false);
+  const [markingId, setMarkingId] = useState<string | null>(null);
   const [promotingId, setPromotingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [playingId, setPlayingId] = useState<string | null>(null);
@@ -75,19 +117,26 @@ export function DancePoolPanel({ onPromoted, onOpenProject }: DancePoolPanelProp
   async function handleFilesUpload(fileList: FileList | null) {
     if (!fileList?.length) return;
     const files = Array.from(fileList);
+    if (sourceUrl && files.length > 1) {
+      toast('填写原帖链接时，请一次上传一条对应的视频', 'fail');
+      return;
+    }
     let success = 0;
     try {
       for (let i = 0; i < files.length; i += 1) {
         setUploadProgress(`正在分析 ${i + 1}/${files.length}…`);
         try {
-          await dancePoolApi.upload(files[i]);
+          await dancePoolApi.upload(files[i], sourceUrl);
           success += 1;
         } catch (err) {
           toast(`${files[i].name}：${(err as Error).message}`, 'fail');
         }
       }
       await pool.reload();
-      if (success) toast(`已完成 ${success} 个本地视频的筛选入池`, 'ok');
+      if (success) {
+        setUploadSourceUrl('');
+        toast(`已完成 ${success} 个本地视频的筛选入池`, 'ok');
+      }
     } finally {
       setUploadProgress(null);
     }
@@ -124,7 +173,21 @@ export function DancePoolPanel({ onPromoted, onOpenProject }: DancePoolPanelProp
     }
   }
 
+  async function handleSetVlog(item: DancePoolItem) {
+    setMarkingId(item.id);
+    try {
+      await dancePoolApi.setVlog(item.id, !item.isVlog);
+      await pool.reload();
+    } catch (err) {
+      toast((err as Error).message, 'fail');
+    } finally {
+      setMarkingId(null);
+    }
+  }
+
   const items = (pool.data ?? []).filter((item) => {
+    if (vlogOnly && !item.isVlog) return false;
+    if (platform !== 'all' && item.sourcePlatform !== platform) return false;
     if (filter === 'all') return true;
     return item.status === 'ready' && item.verdict === filter;
   });
@@ -155,12 +218,22 @@ export function DancePoolPanel({ onPromoted, onOpenProject }: DancePoolPanelProp
           <p className="muted small">
             支持多选 MP4 / MOV / WebM（单个 ≤ 30 MB）。自动检测竖屏比例、切镜次数、暗帧闪切和人脸清晰度。
           </p>
+          <Field label="原帖链接（选填）">
+            <input
+              type="url"
+              placeholder="贴入抖音、TikTok 或 Instagram 作品链接，记录来源平台"
+              maxLength={512}
+              value={uploadSourceUrl}
+              disabled={Boolean(uploadProgress)}
+              onChange={(e) => setUploadSourceUrl(e.target.value)}
+            />
+          </Field>
           <div className="row wrap">
             <label className="btn">
-              {uploadProgress ?? '选择本地视频（可多选）'}
+              {uploadProgress ?? (sourceUrl ? '选择对应视频' : '选择本地视频（可多选）')}
               <input
                 type="file"
-                multiple
+                multiple={!sourceUrl}
                 accept="video/mp4,video/quicktime,video/webm"
                 hidden
                 disabled={Boolean(uploadProgress)}
@@ -188,11 +261,14 @@ export function DancePoolPanel({ onPromoted, onOpenProject }: DancePoolPanelProp
             key={key}
             type="button"
             className={`btn small ${filter === key ? 'primary' : ''}`}
+            aria-pressed={filter === key}
             onClick={() => setFilter(key)}
           >
             {label}
           </button>
         ))}
+        <DancePoolTypeFilter vlogOnly={vlogOnly} onChange={setVlogOnly} />
+        <DancePoolPlatformFilter value={platform} onChange={setPlatform} />
       </div>
 
       {pool.error && <ErrorBox error={pool.error} onRetry={pool.reload} />}
@@ -214,6 +290,8 @@ export function DancePoolPanel({ onPromoted, onOpenProject }: DancePoolPanelProp
                   <div className="stack" style={{ gap: 2 }}>
                     <div className="row wrap" style={{ alignItems: 'center', gap: 8 }}>
                       <strong>{item.title}</strong>
+                      <span className="badge pool-source-badge">{DANCE_POOL_PLATFORM_LABEL[item.sourcePlatform]}</span>
+                      {item.isVlog && <span className="badge">Vlog</span>}
                       {item.status === 'ready' && verdict && (
                         <span className={`badge ${verdict.cls}`}>
                           {verdict.text} · {item.score ?? 0}分
@@ -270,7 +348,7 @@ export function DancePoolPanel({ onPromoted, onOpenProject }: DancePoolPanelProp
                         <span>
                           人脸：{m.faceChecked ? `覆盖 ${Math.round((m.faceCoverage ?? 0) * 100)}% / 最多 ${m.maxFaces ?? 0} 人` : '未本地检测'}
                         </span>
-                        <span>音轨：{m.sourceHasAudio ? '已自动剥离原声' : '无音轨'}</span>
+                        <span>原片音轨：{m.sourceHasAudio ? '有' : '无'}</span>
                       </div>
                     )}
 
@@ -291,6 +369,14 @@ export function DancePoolPanel({ onPromoted, onOpenProject }: DancePoolPanelProp
                           onClick={() => setPlayingId((cur) => (cur === item.id ? null : item.id))}
                         >
                           {playingId === item.id ? '查看 4 帧条带' : '播放标准化片段'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn small"
+                          disabled={markingId !== null}
+                          onClick={() => void handleSetVlog(item)}
+                        >
+                          {item.isVlog ? '取消 Vlog 标记' : '标为 Vlog'}
                         </button>
                         {item.promotedProjectId && (
                           <button

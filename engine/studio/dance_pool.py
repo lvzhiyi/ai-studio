@@ -31,6 +31,7 @@ MAX_BATCH_ITEMS = 10
 MIN_DURATION_SEC = 3.0
 MAX_DURATION_SEC = 30.0
 MIN_SHORT_SIDE = 540
+POOL_AUDIO_FILENAME = 'source_audio.m4a'
 POOL_MEDIA_ASSETS = {
     'normalized.mp4': 'video/mp4',
     'preview.png': 'image/png',
@@ -280,6 +281,12 @@ def analyze_and_ingest_file(
     face_info = _check_faces_optional(norm_mp4, norm_dur)
     verdict, score, warnings = evaluate_screening(orig_meta, scene_cuts, dark_warnings, face_info)
 
+    source_audio = work / POOL_AUDIO_FILENAME
+    if orig_meta['hasAudio']:
+        DC.save_reference_audio(raw_path, source_audio)
+    else:
+        source_audio.unlink(missing_ok=True)
+
     result = {
         'id': ident,
         'title': (title or '').strip()[:80] or '动作参考素材',
@@ -353,7 +360,7 @@ def download_reel_video(
         '--no-simulate',
         '--socket-timeout', '20',
         '--max-filesize', str(max_bytes),
-        '-f', 'mp4[height<=1280]/best[ext=mp4]/best',
+        '-f', 'b[ext=mp4][height<=1280]/bv*[height<=1280]+ba/b[ext=mp4]/bv*+ba/b/bv*',
         '--merge-output-format', 'mp4',
         '--print', 'after_move:title',
         '-o', str(dst_dir / 'video.%(ext)s'),
@@ -453,7 +460,7 @@ def run_url_import_batch(scope: str, batch_id: str, *, delay_sec: float = 3.0) -
 
 
 def copy_to_dance_project(scope: str, item_id: str, project_id: str) -> dict:
-    """Promote a screened pool item into a dance-clone project as a silent compliant reference."""
+    """Copy the silent motion reference and its separate audio into the project."""
     src_dir = pool_folder(scope, item_id)
     src_mp4 = src_dir / 'normalized.mp4'
     src_preview = src_dir / 'preview.png'
@@ -470,7 +477,14 @@ def copy_to_dance_project(scope: str, item_id: str, project_id: str) -> dict:
     if src_preview.is_file():
         with artifact_path(dst_dir / 'reference_first.png') as temp_png:
             shutil.copyfile(src_preview, temp_png)
-    (dst_dir / 'reference_audio.m4a').unlink(missing_ok=True)
+    src_audio = src_dir / POOL_AUDIO_FILENAME
+    dst_audio = dst_dir / DC.REFERENCE_AUDIO_FILENAME
+    has_audio = src_audio.is_file() and not src_audio.is_symlink()
+    if has_audio:
+        with artifact_path(dst_audio) as temp_audio:
+            shutil.copyfile(src_audio, temp_audio)
+    else:
+        dst_audio.unlink(missing_ok=True)
 
     metrics = meta.get('metrics') or {}
     analysis = {
@@ -478,7 +492,7 @@ def copy_to_dance_project(scope: str, item_id: str, project_id: str) -> dict:
         'width': metrics.get('width', 720),
         'height': metrics.get('height', 1280),
         'fps': 30,
-        'hasAudio': False,
+        'hasAudio': has_audio,
         'warnings': meta.get('warnings') or [],
     }
     with artifact_path(dst_dir / 'analysis.json') as temp_json:

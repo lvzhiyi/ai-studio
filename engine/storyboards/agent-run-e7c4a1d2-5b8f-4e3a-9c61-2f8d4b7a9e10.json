@@ -1,0 +1,40 @@
+{
+  "title": "傍晚银杏步道随手拍",
+  "defaults": {
+    "voice": "Serena",
+    "language": "zh"
+  },
+  "packaging": {
+    "hard_subtitles": true,
+    "safe_zone": "universal",
+    "subtitle_style": "pill",
+    "bgm_preset": "warm_lofi",
+    "bgm_volume": 0.18,
+    "bgm_ducking": true,
+    "generate_cover": true,
+    "cover_title": "傍晚银杏步道随手拍",
+    "cover_subtitle": ""
+  },
+  "characters": {
+    "host": {
+      "name": "林霞",
+      "look": "长相与气质　林霞一头长发，身形偏瘦，腰细，胸部丰满，身材纤细。她的眼睛偏长，笑起来左脸有个浅窝。上班前，她喜欢把头发梳顺，拢到一边，露出一只小银圈耳环。卸了妆，眉尾淡下来，脸颊还带一点圆。她挺喜欢自己素颜的样子，尤其刚洗完头那会儿，睡衣都换上了，经过镜子还会倒回来多看两眼。",
+      "subject_type": "human",
+      "ref": "output/_characters/local/d12d152911684d029e992533caab44ff/portrait.png"
+    }
+  },
+  "shots": [
+    {
+      "id": 1,
+      "duration": 10,
+      "transition": "cut",
+      "characters": [
+        "host"
+      ],
+      "image": "Vertical smartphone front-camera selfie of {host}, natural expression. 傍晚的林荫步道，身后是泛黄银杏树与亮起暖黄灯光的教学楼、路灯，9:16 竖屏手持手机自拍视角。. 严格沿用首帧中林霞的长发、小银圈耳环、灰棕花呢方领短裙、同色毛绒流苏围巾与毛绒链条包，不换装、不改变发型与环境。. 从首帧伸手调整镜头的姿态自然延续，林霞放下右手，迎着微风慢慢向前散步，镜头随步伐轻微手持晃动。她看着手机镜头轻轻笑了一下，边走边轻松自然地对镜头说话，说完后微微偏头看了一眼旁边的银杏树，保持微笑闭嘴停顿。",
+      "motion": "像本人用手机随手举着自拍记录傍晚散步。保留傍晚微冷天空与暖黄路灯的真实光影、自然肤质和围巾衣料质感；手持轻微晃动，说话自然松弛，不添加字幕或背景音乐。 从首帧伸手调整镜头的姿态自然延续，林霞放下右手，迎着微风慢慢向前散步，镜头随步伐轻微手持晃动。她看着手机镜头轻轻笑了一下，边走边轻松自然地对镜头说话，说完后微微偏头看了一眼旁边的银杏树，保持微笑闭嘴停顿。. Ambient sound: 清晰的近距离自然人声，背景只有轻微户外晚风和缓慢脚步声，无背景音乐。",
+      "line": "傍晚风虽然有点凉，但这片路灯配着银杏，真的忍不住想拍一段。",
+      "emotion": ""
+    }
+  ]
+}
