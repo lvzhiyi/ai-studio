@@ -110,6 +110,16 @@ def save_reference_audio(source: Path, target: Path) -> None:
             raise ValueError('无法提取参考视频音轨，请检查原视频后重试')
 
 
+def save_video_first_frame(source: Path, target: Path) -> None:
+    with artifact_path(target) as temp_png:
+        result = subprocess.run(
+            ['ffmpeg', '-v', 'error', '-y', '-i', str(source), '-frames:v', '1', str(temp_png)],
+            capture_output=True,
+        )
+        if result.returncode != 0 or not temp_png.is_file() or temp_png.stat().st_size == 0:
+            raise ValueError('无法抽取视频首帧')
+
+
 def save_and_analyze_reference(scope: str, ident: str, data: bytes, media_type: str) -> dict:
     mime = (media_type or '').split(';', 1)[0].strip().lower()
     ext = VIDEO_EXT_BY_MIME.get(mime)
@@ -141,15 +151,7 @@ def save_and_analyze_reference(scope: str, ident: str, data: bytes, media_type: 
             res = subprocess.run(cmd, capture_output=True, text=True)
             if res.returncode != 0 or not temp_mp4.is_file():
                 raise ValueError('参考视频转码失败，请换一个 MP4 视频重试')
-
-        with artifact_path(ref_first) as temp_png:
-            res = subprocess.run(
-                ['ffmpeg', '-v', 'error', '-y', '-i', str(ref_mp4), '-frames:v', '1', str(temp_png)],
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode != 0 or not temp_png.is_file():
-                raise ValueError('无法抽取参考视频首帧')
+            save_video_first_frame(temp_mp4, ref_first)
 
         if staged_audio.is_file():
             staged_audio.replace(ref_audio)

@@ -22,6 +22,9 @@ async function bootstrap(): Promise<void> {
 
   const port = Number(process.env.PORT ?? 3000);
   await app.listen(port, process.env.HOST ?? '127.0.0.1');
+  const httpServer = app.getHttpServer();
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
   const mode = process.env.LLM_DEMO_MODE === '1' ? '演示模式' : '使用本地或账号选定模型';
   new Logger('Bootstrap').log(`ai-studio 后端已启动：http://localhost:${port}（${mode}）`);
 }

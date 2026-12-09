@@ -250,15 +250,7 @@ def analyze_and_ingest_file(
     norm_meta = DC._probe_video(norm_mp4)
     norm_dur = float(norm_meta['durationSec'])
 
-    preview_ts = round(min(0.5, max(0.0, norm_dur * 0.2)), 2)
-    with artifact_path(preview_png) as temp_preview:
-        res = subprocess.run(
-            ['ffmpeg', '-v', 'error', '-y', '-ss', str(preview_ts), '-i', str(norm_mp4), '-frames:v', '1', str(temp_preview)],
-            capture_output=True,
-            text=True,
-        )
-        if res.returncode != 0 or not temp_preview.is_file():
-            raise ValueError('无法抽取视频预览帧')
+    DC.save_video_first_frame(norm_mp4, preview_png)
 
     total_frames = max(4, int(round(norm_dur * 30)))
     indices = [min(total_frames - 1, int(total_frames * f)) for f in (0.05, 0.35, 0.65, 0.90)]
@@ -463,7 +455,6 @@ def copy_to_dance_project(scope: str, item_id: str, project_id: str) -> dict:
     """Copy the silent motion reference and its separate audio into the project."""
     src_dir = pool_folder(scope, item_id)
     src_mp4 = src_dir / 'normalized.mp4'
-    src_preview = src_dir / 'preview.png'
     meta_path = src_dir / 'meta.json'
     if not src_mp4.is_file() or not meta_path.is_file():
         raise FileNotFoundError('选材视频尚未就绪或不存在')
@@ -474,9 +465,7 @@ def copy_to_dance_project(scope: str, item_id: str, project_id: str) -> dict:
 
     with artifact_path(dst_dir / 'reference.mp4') as temp_mp4:
         shutil.copyfile(src_mp4, temp_mp4)
-    if src_preview.is_file():
-        with artifact_path(dst_dir / 'reference_first.png') as temp_png:
-            shutil.copyfile(src_preview, temp_png)
+        DC.save_video_first_frame(temp_mp4, dst_dir / 'reference_first.png')
     src_audio = src_dir / POOL_AUDIO_FILENAME
     dst_audio = dst_dir / DC.REFERENCE_AUDIO_FILENAME
     has_audio = src_audio.is_file() and not src_audio.is_symlink()

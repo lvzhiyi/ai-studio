@@ -113,8 +113,19 @@ export interface DanceFrameBrief {
   agentPrompt: string;
 }
 
+async function fetchDance(url: string, init?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw error;
+    }
+    throw new Error('无法连接后端服务，请确认 server（3000 端口）运行正常后重试');
+  }
+}
+
 async function req<T>(path = '', method = 'GET', body?: unknown): Promise<T> {
-  const response = await fetch(`${AGENT_BASE}/api/dance-clone${path}`, {
+  const response = await fetchDance(`${AGENT_BASE}/api/dance-clone${path}`, {
     cache: 'no-store',
     method,
     ...(body !== undefined && {
@@ -151,7 +162,7 @@ export const danceApi = {
       throw new Error('请上传不超过 30 MB 的 MP4、MOV 或 WebM 视频');
     }
     const contentType = file.type || 'video/mp4';
-    const response = await fetch(`${AGENT_BASE}/api/dance-clone/${encodeURIComponent(id)}/reference`, {
+    const response = await fetchDance(`${AGENT_BASE}/api/dance-clone/${encodeURIComponent(id)}/reference`, {
       method: 'PUT',
       headers: { 'Content-Type': contentType },
       body: file,
@@ -167,7 +178,7 @@ export const danceApi = {
     if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 5 * 1024 * 1024) {
       throw new Error('请上传 5 MB 以内的 PNG、JPEG 或 WebP 图片');
     }
-    const response = await fetch(`${AGENT_BASE}/api/dance-clone/${encodeURIComponent(id)}/frame/a`, {
+    const response = await fetchDance(`${AGENT_BASE}/api/dance-clone/${encodeURIComponent(id)}/frame/a`, {
       method: 'PUT',
       headers: { 'Content-Type': file.type },
       body: file,
@@ -275,7 +286,7 @@ export interface DancePoolItem {
 }
 
 async function poolReq<T>(path = '', method = 'GET', body?: unknown): Promise<T> {
-  const response = await fetch(`${AGENT_BASE}/api/dance-pool${path}`, {
+  const response = await fetchDance(`${AGENT_BASE}/api/dance-pool${path}`, {
     cache: 'no-store',
     method,
     ...(body !== undefined && {
@@ -309,7 +320,7 @@ export const dancePoolApi = {
     const contentType = file.type || 'video/mp4';
     const query = new URLSearchParams({ title: baseTitle });
     if (sourceUrl) query.set('sourceUrl', sourceUrl);
-    const response = await fetch(`${AGENT_BASE}/api/dance-pool/upload?${query}`, {
+    const response = await fetchDance(`${AGENT_BASE}/api/dance-pool/upload?${query}`, {
       method: 'POST',
       headers: { 'Content-Type': contentType },
       body: file,

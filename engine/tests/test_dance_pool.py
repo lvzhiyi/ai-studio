@@ -91,6 +91,41 @@ class DancePoolTest(unittest.TestCase):
                 self.assertFalse(promoted['hasAudio'])
                 self.assertFalse(project_audio.exists())
 
+    def test_pool_preview_and_project_reference_use_the_opening_frame(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.object(dance_pool, 'ROOT', root), \
+                    mock.patch.object(dance_clone, 'ROOT', root), \
+                    mock.patch.object(dance_pool.C, 'ROOT', root), \
+                    mock.patch.object(dance_pool.face, 'MODEL_DIR', root / 'missing_models'):
+                source = root / 'moving.mp4'
+                subprocess.run([
+                    'ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc=duration=3:size=180x320:rate=30',
+                    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(source),
+                ], check=True, capture_output=True)
+                item_id, project_id = str(uuid.uuid4()), str(uuid.uuid4())
+                dance_pool.analyze_and_ingest_file('local', item_id, source)
+                pool = dance_pool.pool_folder('local', item_id)
+                video = pool / 'normalized.mp4'
+                preview = pool / 'preview.png'
+                opening = subprocess.check_output([
+                    'ffmpeg', '-v', 'error', '-i', str(video), '-frames:v', '1',
+                    '-f', 'image2pipe', '-c:v', 'png', '-',
+                ])
+                legacy_preview = subprocess.check_output([
+                    'ffmpeg', '-v', 'error', '-ss', '0.5', '-i', str(video), '-frames:v', '1',
+                    '-f', 'image2pipe', '-c:v', 'png', '-',
+                ])
+                self.assertNotEqual(opening, legacy_preview)
+                with self.subTest(step='pool preview'):
+                    self.assertTrue(preview.read_bytes() == opening, '预览图必须是视频开头的画面')
+
+                preview.write_bytes(legacy_preview)
+                dance_pool.copy_to_dance_project('local', item_id, project_id)
+                reference = dance_clone.folder('local', project_id) / 'reference_first.png'
+                with self.subTest(step='promoting an old pool item'):
+                    self.assertTrue(reference.read_bytes() == opening, '项目首帧必须匹配视频开头')
+
     def test_reject_horizontal_and_multicut_dark_flash(self):
         with tempfile.TemporaryDirectory() as tmp:
             fake_root = Path(tmp)

@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { API_BASE, api, type CharacterProfile, type SceneAsset } from '../api';
 import { CardDelete } from '../components/CardDelete';
 import { Empty, ErrorBox, Field, JobBadge, Loading } from '../components/ui';
-import { useAsync, useToast } from '../hooks';
+import { useAsync, useJobs, useToast } from '../hooks';
 import { vlogApi } from '../vlog-api';
 import {
   DANCE_MOTION_MODELS,
@@ -668,9 +668,15 @@ function DanceWorkspace({
   onGoPool: () => void;
 }) {
   const toast = useToast();
+  const { jobs: globalJobs, onFinish: onJobFinish, refresh: refreshGlobalJobs } = useJobs();
   const pool = useAsync(dancePoolApi.list, []);
   const [detail, setDetail] = useState<DanceDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [pollWarning, setPollWarning] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const hasDetailRef = useRef(false);
+  const inFlightRef = useRef(false);
+  const pollFailuresRef = useRef(0);
   const [initTs] = useState<number>(() => Date.now());
   const [mediaVersions, setMediaVersions] = useState({
     ref: 0,
@@ -740,11 +746,24 @@ function DanceWorkspace({
     }
   }, [detail, hasRefFirst, hasPortrait, hasSceneImg]);
 
-  async function load(syncForm = false) {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  async function load(syncForm = false, options?: { background?: boolean }) {
+    if (options?.background && inFlightRef.current) return;
+    inFlightRef.current = true;
     try {
       const res = await danceApi.detail(id);
+      if (!mountedRef.current) return;
       setDetail(res);
+      hasDetailRef.current = true;
       setError(null);
+      setPollWarning(null);
+      pollFailuresRef.current = 0;
       const { jobStatuses } = res;
       if (!hasInitializedJobs.current) {
         hasInitializedJobs.current = true;
@@ -800,13 +819,27 @@ function DanceWorkspace({
         }
       }
     } catch (err) {
-      setError((err as Error).message);
+      if (!mountedRef.current) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (options?.background || hasDetailRef.current) {
+        pollFailuresRef.current += 1;
+        if (pollFailuresRef.current >= 3) {
+          setPollWarning(`状态刷新暂时中断（${msg}），后台任务仍在运行，将自动重试…`);
+        }
+      } else {
+        setError(msg);
+      }
+    } finally {
+      inFlightRef.current = false;
     }
   }
 
   useEffect(() => {
     hasInitializedJobs.current = false;
     seenSucceededJobs.current = {};
+    hasDetailRef.current = false;
+    pollFailuresRef.current = 0;
+    setPollWarning(null);
     setOutputDuration(null);
     setHasMotionVideo(false);
     setPublishHint('');
@@ -814,21 +847,50 @@ function DanceWorkspace({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
+  const trackedJobIds = useMemo(
+    () => new Set(Object.values(detail?.project.jobs ?? {}).filter((jobId): jobId is string => Boolean(jobId))),
+    [detail?.project.jobs.frameA, detail?.project.jobs.motionA, detail?.project.jobs.compose],
+  );
+  const trackedJobIdsRef = useRef(trackedJobIds);
+  trackedJobIdsRef.current = trackedJobIds;
+
   const hasActiveJob = Boolean(
-    detail && Object.values(detail.jobStatuses).some((j) => j && (j.status === 'queued' || j.status === 'running')),
+    detail && (
+      Object.values(detail.jobStatuses).some((j) => j && (j.status === 'queued' || j.status === 'running')) ||
+      globalJobs.some((j) => trackedJobIds.has(j.id) && (j.status === 'queued' || j.status === 'running'))
+    ),
   );
 
   useEffect(() => {
     if (!hasActiveJob) return;
-    const timer = setInterval(() => {
-      void load(false);
-    }, 3000);
-    return () => clearInterval(timer);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const delay = pollFailuresRef.current > 0 ? 5000 : 3000;
+      timer = setTimeout(async () => {
+        await load(false, { background: true });
+        scheduleNext();
+      }, delay);
+    };
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasActiveJob, id]);
 
-  if (error) return <ErrorBox error={error} onRetry={() => void load(true)} />;
-  if (!detail) return <Loading />;
+  useEffect(() => {
+    return onJobFinish((finishedJob) => {
+      if (trackedJobIdsRef.current.has(finishedJob.id)) {
+        void load(false, { background: true });
+      }
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onJobFinish, id]);
+
+  if (!detail) return error ? <ErrorBox error={error} onRetry={() => void load(true)} /> : <Loading />;
 
   const { project, jobStatuses } = detail;
   const refVersion = `${project.reference?.uploadedAt ?? initTs}-${mediaVersions.ref}`;
@@ -1033,7 +1095,7 @@ function DanceWorkspace({
     }
     setBusyOp('gen-frame');
     try {
-      await danceApi.generateFrame(id, {
+      const res = await danceApi.generateFrame(id, {
         prompt: framePromptA,
         useReferenceFirst: effectiveUseRefFirst,
         usePortrait: effectiveUsePortrait,
@@ -1043,7 +1105,11 @@ function DanceWorkspace({
         characterId,
         sceneId,
       });
-      await load(false);
+      setDetail((cur) => (cur
+        ? { ...cur, project: res.project, jobStatuses: { ...cur.jobStatuses, frameA: res.job } }
+        : cur));
+      refreshGlobalJobs();
+      void load(false, { background: true });
       toast('已提交多图合成首帧任务', 'info');
     } catch (err) {
       toast((err as Error).message, 'fail');
@@ -1055,8 +1121,12 @@ function DanceWorkspace({
   async function handleRenderTrack() {
     setBusyOp('motion');
     try {
-      await danceApi.renderTrack(id, { motionModel, characterOrientation: orientation, motionPrompt });
-      await load(false);
+      const res = await danceApi.renderTrack(id, { motionModel, characterOrientation: orientation, motionPrompt });
+      setDetail((cur) => (cur
+        ? { ...cur, project: res.project, jobStatuses: { ...cur.jobStatuses, motionA: res.job } }
+        : cur));
+      refreshGlobalJobs();
+      void load(false, { background: true });
       toast('已提交 fal 动作驱动任务', 'info');
     } catch (err) {
       toast((err as Error).message, 'fail');
@@ -1142,6 +1212,18 @@ function DanceWorkspace({
 
   return (
     <div className="stack">
+      {pollWarning && (
+        <Alert
+          type="warning"
+          showIcon
+          title={pollWarning}
+          action={(
+            <button type="button" className="btn small" onClick={() => void load(false)}>
+              立即刷新
+            </button>
+          )}
+        />
+      )}
       <div className="card stack">
         <div className="row wrap" style={{ justifyContent: 'space-between' }}>
           <div>

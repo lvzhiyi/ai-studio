@@ -1,5 +1,5 @@
 import { Alert } from 'antd';
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useConfirmAction } from '../components/WorkspaceTheme';
 import { Empty, ErrorBox, Field, Loading } from '../components/ui';
 import {
@@ -74,17 +74,63 @@ export function DancePoolPanel({ onPromoted, onOpenProject }: DancePoolPanelProp
   const [promotingId, setPromotingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [playingId, setPlayingId] = useState<string | null>(null);
+  const [pollWarning, setPollWarning] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const inFlightRef = useRef(false);
+  const pollFailuresRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const hasActiveImports = Boolean(
     pool.data?.some((item) => item.status === 'pending' || item.status === 'downloading'),
   );
 
   useEffect(() => {
-    if (!hasActiveImports) return;
-    const timer = setInterval(() => {
-      void pool.reload();
-    }, 3000);
-    return () => clearInterval(timer);
+    if (!hasActiveImports) {
+      pollFailuresRef.current = 0;
+      setPollWarning(null);
+      return;
+    }
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const delay = pollFailuresRef.current > 0 ? 5000 : 3000;
+      timer = setTimeout(async () => {
+        if (!inFlightRef.current) {
+          inFlightRef.current = true;
+          try {
+            const items = await dancePoolApi.list();
+            if (!cancelled && mountedRef.current) {
+              pool.setData(items);
+              pollFailuresRef.current = 0;
+              setPollWarning(null);
+            }
+          } catch (err) {
+            if (!cancelled && mountedRef.current) {
+              pollFailuresRef.current += 1;
+              if (pollFailuresRef.current >= 3) {
+                const msg = err instanceof Error ? err.message : String(err);
+                setPollWarning(`导入状态刷新暂时中断（${msg}），后台仍在处理，将自动重试…`);
+              }
+            }
+          } finally {
+            inFlightRef.current = false;
+          }
+        }
+        scheduleNext();
+      }, delay);
+    };
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasActiveImports]);
 
@@ -272,6 +318,7 @@ export function DancePoolPanel({ onPromoted, onOpenProject }: DancePoolPanelProp
       </div>
 
       {pool.error && <ErrorBox error={pool.error} onRetry={pool.reload} />}
+      {pollWarning && <Alert type="warning" showIcon title={pollWarning} />}
 
       {!pool.data ? (
         <Loading />
