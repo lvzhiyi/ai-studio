@@ -75,8 +75,8 @@ function Create({ storageKey }: { storageKey: string }) {
 
   return <form className="card stack" onSubmit={start}>
     {last && <a href={href("agent", last)}>回到最近一次运行</a>}
-    <Field label="项目标题"><input maxLength={40} value={title} onChange={(e) => { requestId.current = null; setTitle(e.target.value); }} disabled={busy} /></Field>
-    <Field label="故事" hint={`${story.length}/3000 字；建议先试一个 3–5 镜头的小故事`}>
+    <Field size="md" label="项目标题"><input maxLength={40} value={title} onChange={(e) => { requestId.current = null; setTitle(e.target.value); }} disabled={busy} /></Field>
+    <Field size="full" label="故事" hint={`${story.length}/3000 字；建议先试一个 3–5 镜头的小故事`}>
       <textarea required minLength={10} maxLength={3000} rows={8} value={story} onChange={(e) => { requestId.current = null; setStory(e.target.value); }} disabled={busy} />
     </Field>
     <div className="row"><button className="btn primary" disabled={busy || story.trim().length < 10}>生成分镜</button>

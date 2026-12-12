@@ -197,7 +197,7 @@ function CharacterForm({
       <button className="btn small" disabled={locked} onClick={() => generate('portrait', view)}>
         {btnPrefix}{url ? '重画' : '生成'}{label}
       </button>
-      <Field label={`${url ? '更换' : '直接上传'}${label}`}>
+      <Field size="full" label={`${url ? '更换' : '直接上传'}${label}`}>
         <input type="file" accept="image/png,image/jpeg,image/webp" disabled={locked} onChange={(event) => {
           const file = event.currentTarget.files?.[0];
           event.currentTarget.value = '';
@@ -229,18 +229,18 @@ function CharacterForm({
         onSaved(saved.id);
       });
     }}>
-      <div className="row wrap">
-        <Field label="角色名称"><input required maxLength={80} value={fields.name} onChange={(e) => change('name', e.target.value)} /></Field>
-        <Field label="主体类型" hint="非人主体在质检时自动跳过人脸识别，改走看图主体一致性比对">
+      <div className="form-row">
+        <Field size="md" label="角色名称"><input required maxLength={80} value={fields.name} onChange={(e) => change('name', e.target.value)} /></Field>
+        <Field size="sm" label="主体类型" hint="非人主体在质检时自动跳过人脸识别，改走看图主体一致性比对">
           <select value={subjectType} onChange={(e) => change('subject_type', e.target.value)}>
             {SUBJECT_TYPES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
           </select>
         </Field>
       </div>
-      <Field label="背景设定（选填）" hint="复制即梦提示词和 Vlog 创作时会参考。建议用两三句话写性格、身份或生活习惯。"><textarea rows={3} maxLength={1000} value={fields.background ?? ''} onChange={(e) => change('background', e.target.value)} /></Field>
-      <Field label="外貌描述" hint={subjectType === 'animal' ? '用于生成定妆照和镜头；建议英文描述品种、毛色花纹、瞳色与配饰' : subjectType === 'object' ? '用于生成定妆照和镜头；建议英文描述造型、材质、颜色与标志细节' : '用于生成定妆照和镜头；建议写英文'}><textarea required rows={3} maxLength={2000} value={fields.look} onChange={(e) => change('look', e.target.value)} /></Field>
-      <div className="row wrap">
-        <Field label="音色" hint="可选内置音色，或资产库里创建的克隆/捏音色">
+      <Field size="full" label="背景设定（选填）" hint="复制即梦提示词和 Vlog 创作时会参考。建议用两三句话写性格、身份或生活习惯。"><textarea rows={3} maxLength={1000} value={fields.background ?? ''} onChange={(e) => change('background', e.target.value)} /></Field>
+      <Field size="full" label="外貌描述" hint={subjectType === 'animal' ? '用于生成定妆照和镜头；建议英文描述品种、毛色花纹、瞳色与配饰' : subjectType === 'object' ? '用于生成定妆照和镜头；建议英文描述造型、材质、颜色与标志细节' : '用于生成定妆照和镜头；建议写英文'}><textarea required rows={3} maxLength={2000} value={fields.look} onChange={(e) => change('look', e.target.value)} /></Field>
+      <div className="form-row">
+        <Field size="md" label="音色" hint="可选内置音色，或资产库里创建的克隆/捏音色">
           <select value={fields.voice_id ? `asset:${fields.voice_id}` : fields.voice} onChange={(e) => {
             const val = e.target.value;
             if (val.startsWith('asset:')) {
@@ -273,11 +273,11 @@ function CharacterForm({
             </optgroup>
           </select>
         </Field>
-        <a href={href('assets', 'voices')} style={{ alignSelf: 'center' }}>管理音色库</a>
+        <a className="btn small ghost" href={href('assets', 'voices')}>管理音色库</a>
         {(() => {
           const boundAsset = fields.voice_id ? voiceLibrary.data?.find((v) => v.id === fields.voice_id) : undefined;
           const isClone = boundAsset?.mode === 'clone' || (!!fields.voice_id && !boundAsset && profile?.voice_mode === 'clone');
-          return <Field label="语气" hint={isClone ? '克隆音色由参考干声决定语气' : undefined}>
+          return <Field size="md" label="语气" hint={isClone ? '克隆音色由参考干声决定语气' : undefined}>
             <input maxLength={300} disabled={isClone} value={fields.emotion} placeholder={isClone ? '由参考干声决定' : '例如：平静、放慢语速'} onChange={(e) => change('emotion', e.target.value)} />
           </Field>;
         })()}
@@ -391,7 +391,7 @@ function CharacterForm({
         {portraitCard('close', '面部特写')}
       </details>}
       <h3>旁白测试</h3>
-      <Field label="试听文本"><textarea rows={2} maxLength={500} value={line} onChange={(e) => setLine(e.target.value)} /></Field>
+      <Field size="lg" label="试听文本"><textarea rows={2} maxLength={500} value={line} onChange={(e) => setLine(e.target.value)} /></Field>
       <div><button className="btn" disabled={!profile || dirty || busy || !!activeJob || !line.trim()} onClick={() => generate('sample')}>生成试听</button></div>
       {profile?.sample && <div className="stack tight"><span className="muted small">上一次生成的试听</span><audio controls src={API_BASE + profile.sample} /></div>}
       {dirty && <p className="muted small">保存后可以用当前音色和语气生成试听。</p>}
@@ -509,9 +509,9 @@ function CharacterRefPickerModal({
             ))}
           </div>
           <input
+            className="ctrl-sm"
             value={query}
             placeholder="搜索文件名编号…"
-            style={{ width: 200 }}
             onChange={(e) => {
               setQuery(e.target.value);
               setOffset(0);

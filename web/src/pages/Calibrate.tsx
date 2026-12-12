@@ -24,13 +24,13 @@ export function Calibrate() {
           <li>到这个项目的「人工标注」里，判断每两张图像不像同一个人 —— 这是"正确答案"。</li>
           <li>运行校准：再生成几个"不同的人"作对照组，对比人工判断，算出不同阈值下的误拒率和误收率。</li>
         </ol>
-        <div className="row wrap">
-          <Field label="分镜表">
+        <div className="form-row">
+          <Field size="md" label="分镜表">
             <select value={file} onChange={(e) => setFile(e.target.value)}>
               {(sbs.data ?? []).map((s) => <option key={s.file} value={s.file}>{s.title}（{s.file}）</option>)}
             </select>
           </Field>
-          <Field label="对照组人数" hint="每人约 1 分钟"><input type="number" min={2} max={8} value={people} onChange={(e) => setPeople(+e.target.value)} /></Field>
+          <Field size="xs" label="对照组人数" hint="每人约 1 分钟"><input type="number" min={2} max={8} value={people} onChange={(e) => setPeople(+e.target.value)} /></Field>
           <button className="btn" onClick={() => submit("run", file, { only: "images", no_qa: true })}>① 出图（关质检）</button>
           <a className="btn" href={href("p", file, "label")}>② 人工标注</a>
           <button className="btn primary" onClick={() => submit("calibrate", file, { people })}>③ 运行校准</button>

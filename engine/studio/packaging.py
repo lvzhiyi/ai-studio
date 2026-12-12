@@ -1,6 +1,9 @@
-"""成片后期包装：安全区硬字幕、BGM 混音与人声闪避（Ducking）、竖屏封面合成。"""
+"""成片后期包装：安全区硬字幕、BGM 混音与人声闪避（Ducking）、多比例封面合成与规格检查转码。"""
 from __future__ import annotations
 
+import json
+import mimetypes
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -12,6 +15,16 @@ from . import storyboard as sbmod
 from . import video
 from .artifacts import artifact_path
 from .config import ROOT
+
+COVER_RATIOS: dict[str, tuple[int, int]] = {
+    "6:7": (1080, 1260),
+    "3:4": (1080, 1440),
+    "16:9": (1920, 1080),
+    "4:3": (1200, 900),
+    "9:16": (1080, 1920),
+}
+VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".mkv", ".m4v"}
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 
 SAFE_ZONES: dict[str, tuple[float, float, float]] = {
     "universal": (0.06, 0.17, 0.24),
@@ -461,6 +474,52 @@ def apply_video_packaging(
         return out_video
 
 
+def resolve_output_rel(
+    rel_path: str,
+    *,
+    allow_prefixes: tuple[str, ...] | None = None,
+    output_root: Path | None = None,
+) -> Path:
+    """将相对 output/ 的路径解析为安全绝对路径，拦截越权遍历与符号链接。"""
+    if not isinstance(rel_path, str):
+        raise ValueError("路径必须是字符串")
+    clean = rel_path.strip().replace("\\", "/")
+    if not clean or clean.startswith("/") or "\0" in clean:
+        raise ValueError("无效的相对路径")
+    parts = [p for p in clean.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise ValueError("路径不允许包含 . 或 ..")
+    normalized = "/".join(parts)
+    if allow_prefixes and not any(normalized.startswith(prefix) for prefix in allow_prefixes):
+        raise ValueError("目标路径不在允许的子目录内")
+
+    base = (output_root or (ROOT / "output")).resolve()
+    target = (base / normalized).resolve()
+    try:
+        target.relative_to(base)
+    except ValueError as exc:
+        raise ValueError("路径越界") from exc
+
+    cur = base
+    for part in parts:
+        cur = cur / part
+        if cur.exists() and cur.is_symlink():
+            raise ValueError("不允许访问符号链接路径")
+    return target
+
+
+def _extract_frame_from_video(clip: Path, out_png: Path) -> Path | None:
+    for ts in ("0.3", "0"):
+        r = subprocess.run(
+            ["ffmpeg", "-y", "-ss", ts, "-i", str(clip), "-frames:v", "1", str(out_png)],
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode == 0 and out_png.is_file() and out_png.stat().st_size > 0:
+            return out_png
+    return None
+
+
 def _pick_cover_base(out_dir: Path, sb: dict, temp_dir: Path) -> Path | None:
     opening = out_dir / "opening" / "selected.png"
     if opening.is_file():
@@ -471,15 +530,181 @@ def _pick_cover_base(out_dir: Path, sb: dict, temp_dir: Path) -> Path | None:
         return img
     clip = out_dir / "clips" / f"{first}.mp4"
     if clip.is_file():
-        extracted = temp_dir / "frame.png"
-        r = subprocess.run(
-            ["ffmpeg", "-y", "-ss", "0.3", "-i", str(clip), "-frames:v", "1", str(extracted)],
-            capture_output=True,
-            text=True,
-        )
-        if r.returncode == 0 and extracted.is_file():
-            return extracted
+        return _extract_frame_from_video(clip, temp_dir / "frame.png")
     return None
+
+
+def _fit_cover_typography(
+    draw: ImageDraw.ImageDraw,
+    *,
+    width: int,
+    height: int,
+    ratio_key: str,
+    title: str,
+    subtitle: str,
+    language: str,
+) -> dict:
+    """在安全区内自适应字号与折行，保证五种比例下标题与角标均不溢出。"""
+    safe_x = max(48, int(width * 0.078))
+    safe_w = max(120, width - safe_x * 2)
+    safe_top = max(36, int(height * (0.14 if ratio_key == "9:16" else 0.09)))
+    block_bottom = int(
+        height * (0.77 if ratio_key == "9:16" else 0.85 if ratio_key in ("3:4", "6:7") else 0.88)
+    )
+    avail_h = max(100, block_bottom - safe_top)
+
+    if (width, height) == (1080, 1920):
+        init_size = 76 if language == "en" else 88
+    else:
+        init_size = max(44, min(88, int(min(width, height) * (0.070 if language == "en" else 0.080))))
+
+    best: dict | None = None
+    for title_size in range(init_size, 26, -6):
+        title_font = find_font(title_size, bold=True, language=language)
+        stroke_w = max(2, min(5, round(title_size / 18)))
+        text_max_w = max(80, safe_w - 44)
+        title_lines = wrap_lines(draw, title, title_font, text_max_w, language=language, max_lines=2) or [title[:12]]
+        title_metrics = [draw.textbbox((0, 0), ln, font=title_font, stroke_width=stroke_w) for ln in title_lines]
+        line_gap = max(8, int(title_size * 0.20))
+        title_heights = [max(title_size, m[3] - m[1]) for m in title_metrics]
+        total_title_h = sum(title_heights) + line_gap * max(0, len(title_lines) - 1)
+
+        sub_block = None
+        sub_block_h = 0
+        if subtitle:
+            sub_size = max(20, int(title_size * 0.45))
+            sub_font = find_font(sub_size, bold=True, language=language)
+            sub_text = subtitle
+            while sub_size > 16:
+                sm = draw.textbbox((0, 0), sub_text, font=sub_font)
+                if (sm[2] - sm[0]) + 44 <= safe_w - 16:
+                    break
+                sub_size -= 3
+                sub_font = find_font(sub_size, bold=True, language=language)
+            sm = draw.textbbox((0, 0), sub_text, font=sub_font)
+            if (sm[2] - sm[0]) + 44 > safe_w - 16:
+                lines_sub = wrap_lines(draw, sub_text, sub_font, max(60, safe_w - 60), language=language, max_lines=1)
+                sub_text = lines_sub[0] if lines_sub else sub_text[:12]
+                sm = draw.textbbox((0, 0), sub_text, font=sub_font)
+            sw = min(safe_w - 16, (sm[2] - sm[0]) + 40)
+            sh = max(36, (sm[3] - sm[1]) + 22)
+            sub_gap = max(14, int(title_size * 0.26))
+            sub_block_h = sh + sub_gap
+            sub_block = {"text": sub_text, "font": sub_font, "metrics": sm, "w": sw, "h": sh, "gap": sub_gap}
+
+        best = {
+            "safe_x": safe_x,
+            "safe_w": safe_w,
+            "safe_top": safe_top,
+            "block_bottom": block_bottom,
+            "title_font": title_font,
+            "stroke_w": stroke_w,
+            "title_lines": title_lines,
+            "title_metrics": title_metrics,
+            "title_heights": title_heights,
+            "line_gap": line_gap,
+            "total_title_h": total_title_h,
+            "sub_block": sub_block,
+            "sub_block_h": sub_block_h,
+        }
+        if total_title_h + sub_block_h <= avail_h:
+            break
+
+    assert best is not None
+    return best
+
+
+def _render_cover_canvas(
+    base_path: Path,
+    out_path: Path,
+    *,
+    width: int,
+    height: int,
+    ratio_key: str,
+    cover_title: str,
+    cover_subtitle: str,
+    language: str = "zh",
+    fit: str = "cover",
+) -> Path:
+    with Image.open(base_path) as raw_img:
+        rgba = raw_img.convert("RGBA")
+        if str(fit).lower() == "contain":
+            bg = ImageOps.pad(rgba, (width, height), method=Image.Resampling.LANCZOS, color=(14, 16, 22, 255))
+        else:
+            bg = ImageOps.fit(rgba, (width, height), method=Image.Resampling.LANCZOS)
+
+    # 顶部轻微暗角（0%-22%）+ 中下部渐强遮罩（50%-100%）
+    grad = np.zeros((height, 1, 4), dtype=np.uint8)
+    top_end = int(height * 0.22)
+    grad[:top_end, 0, 3] = np.linspace(110, 0, top_end, dtype=np.uint8)
+    bot_start = int(height * 0.50)
+    grad[bot_start:, 0, 3] = np.linspace(0, 210, height - bot_start, dtype=np.uint8)
+    overlay_rgba = np.broadcast_to(grad, (height, width, 4)).copy()
+    bg = Image.alpha_composite(bg, Image.fromarray(overlay_rgba, mode="RGBA"))
+
+    draw = ImageDraw.Draw(bg)
+    title = cover_title.strip()[:60] or "Vlog"
+    subtitle = cover_subtitle.strip()[:40]
+
+    layout = _fit_cover_typography(
+        draw,
+        width=width,
+        height=height,
+        ratio_key=ratio_key,
+        title=title,
+        subtitle=subtitle,
+        language=language,
+    )
+    safe_x = layout["safe_x"]
+    safe_top = layout["safe_top"]
+    block_bottom = layout["block_bottom"]
+    total_title_h = layout["total_title_h"]
+    sub_block = layout["sub_block"]
+    sub_block_h = layout["sub_block_h"]
+
+    min_title_top = max(safe_top + sub_block_h, int(height * (0.58 if ratio_key == "9:16" else 0.52)))
+    title_top = max(safe_top + sub_block_h, min(min_title_top, block_bottom - total_title_h))
+    if title_top + total_title_h > block_bottom:
+        title_top = max(safe_top + sub_block_h, block_bottom - total_title_h)
+
+    if sub_block is not None:
+        sm = sub_block["metrics"]
+        sw = sub_block["w"]
+        sh = sub_block["h"]
+        pill_y = max(safe_top, title_top - sh - sub_block["gap"])
+        draw.rounded_rectangle(
+            [(safe_x, pill_y), (safe_x + sw, pill_y + sh)],
+            radius=sh // 2,
+            fill=(255, 210, 63, 235),
+        )
+        draw.text(
+            (safe_x + 20 - sm[0], pill_y + (sh - (sm[3] - sm[1])) // 2 - sm[1]),
+            sub_block["text"],
+            font=sub_block["font"],
+            fill=(20, 22, 28, 255),
+        )
+
+    bar_w = max(8, min(12, round(width * 0.011)))
+    draw.rounded_rectangle(
+        [(safe_x, title_top + 4), (safe_x + bar_w, title_top + max(18, total_title_h - 4))],
+        radius=max(3, bar_w // 2),
+        fill=(255, 210, 63, 255),
+    )
+
+    cur_y = title_top
+    stroke_w = layout["stroke_w"]
+    title_font = layout["title_font"]
+    for ln, lh, m in zip(layout["title_lines"], layout["title_heights"], layout["title_metrics"]):
+        tx = safe_x + bar_w + 18 - m[0]
+        ty = cur_y - m[1]
+        draw.text((tx, ty + 4), ln, font=title_font, fill=(0, 0, 0, 165), stroke_width=stroke_w, stroke_fill=(0, 0, 0, 165))
+        draw.text((tx, ty), ln, font=title_font, fill=(255, 255, 255, 255), stroke_width=stroke_w, stroke_fill=(14, 16, 22, 245))
+        cur_y += lh + layout["line_gap"]
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with artifact_path(out_path) as temp:
+        bg.convert("RGB").save(temp, format="PNG")
+    return out_path
 
 
 def generate_cover(
@@ -496,74 +721,388 @@ def generate_cover(
         base_path = _pick_cover_base(out_dir, sb, Path(tmp))
         if base_path is None:
             return None
-
-        w, h = 1080, 1920
-        with Image.open(base_path) as raw_img:
-            bg = ImageOps.fit(raw_img.convert("RGBA"), (w, h), method=Image.Resampling.LANCZOS)
-
-        # 顶部轻微暗角（0%-22%）+ 中下部渐强遮罩（52%-100%）
-        grad = np.zeros((h, 1, 4), dtype=np.uint8)
-        top_end = int(h * 0.22)
-        grad[:top_end, 0, 3] = np.linspace(110, 0, top_end, dtype=np.uint8)
-        bot_start = int(h * 0.52)
-        grad[bot_start:, 0, 3] = np.linspace(0, 210, h - bot_start, dtype=np.uint8)
-        overlay_rgba = np.broadcast_to(grad, (h, w, 4)).copy()
-        bg = Image.alpha_composite(bg, Image.fromarray(overlay_rgba, mode="RGBA"))
-
-        draw = ImageDraw.Draw(bg)
-        safe_x = 84
-        safe_w = w - safe_x * 2
-
         title = pack["cover_title"] or str(sb.get("title", "")).strip() or "Vlog"
-        subtitle = pack["cover_subtitle"]
-
-        title_size = 76 if language == "en" else 88
-        title_font = find_font(title_size, bold=True, language=language)
-        sub_font = find_font(36 if language == "en" else 40, bold=True, language=language)
-
-        title_lines = wrap_lines(draw, title, title_font, safe_w - 28, language=language, max_lines=2)
-        title_metrics = [draw.textbbox((0, 0), ln, font=title_font, stroke_width=5) for ln in title_lines]
-        line_gap = 18
-        title_heights = [max(title_size, m[3] - m[1]) for m in title_metrics]
-        total_title_h = sum(title_heights) + line_gap * max(0, len(title_lines) - 1)
-
-        # 置于兼容 9:16 播放与 3:4 信息流裁切的安全位置
-        block_bottom = int(h * 0.77)
-        title_top = max(int(h * 0.58), block_bottom - total_title_h)
-
-        if subtitle:
-            sm = draw.textbbox((0, 0), subtitle, font=sub_font)
-            sw = min(safe_w - 32, (sm[2] - sm[0]) + 40)
-            sh = max(52, (sm[3] - sm[1]) + 24)
-            pill_y = title_top - sh - 24
-            draw.rounded_rectangle(
-                [(safe_x, pill_y), (safe_x + sw, pill_y + sh)],
-                radius=sh // 2,
-                fill=(255, 210, 63, 235),
-            )
-            draw.text(
-                (safe_x + 20 - sm[0], pill_y + (sh - (sm[3] - sm[1])) // 2 - sm[1]),
-                subtitle,
-                font=sub_font,
-                fill=(20, 22, 28, 255),
-            )
-
-        # 左侧强调竖条
-        draw.rounded_rectangle(
-            [(safe_x, title_top + 6), (safe_x + 12, title_top + total_title_h - 4)],
-            radius=6,
-            fill=(255, 210, 63, 255),
+        return _render_cover_canvas(
+            base_path,
+            out_path,
+            width=1080,
+            height=1920,
+            ratio_key="9:16",
+            cover_title=title,
+            cover_subtitle=pack["cover_subtitle"],
+            language=language,
         )
 
-        cur_y = title_top
-        for ln, lh, m in zip(title_lines, title_heights, title_metrics):
-            tx = safe_x + 30 - m[0]
-            ty = cur_y - m[1]
-            draw.text((tx, ty + 4), ln, font=title_font, fill=(0, 0, 0, 165), stroke_width=5, stroke_fill=(0, 0, 0, 165))
-            draw.text((tx, ty), ln, font=title_font, fill=(255, 255, 255, 255), stroke_width=5, stroke_fill=(14, 16, 22, 245))
-            cur_y += lh + line_gap
 
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        with artifact_path(out_path) as temp:
-            bg.convert("RGB").save(temp, format="PNG")
-    return out_path
+def adapt_cover(
+    source_path: Path,
+    out_path: Path,
+    *,
+    ratio: str = "9:16",
+    width: int | None = None,
+    height: int | None = None,
+    cover_title: str = "",
+    cover_subtitle: str = "",
+    language: str = "zh",
+    fit: str = "cover",
+) -> dict:
+    """按目标比例生成平台适配封面，支持从图片或视频首帧衍生。"""
+    if width is not None and height is not None:
+        w = int(width)
+        h = int(height)
+        if not (240 <= w <= 4096 and 240 <= h <= 4096):
+            raise ValueError("封面尺寸须在 240~4096 像素之间")
+        ratio_key = next((k for k, v in COVER_RATIOS.items() if v == (w, h)), f"{w}x{h}")
+    else:
+        if ratio not in COVER_RATIOS:
+            raise ValueError(f"不支持的封面比例：{ratio}（支持 {', '.join(COVER_RATIOS)}）")
+        ratio_key = ratio
+        w, h = COVER_RATIOS[ratio]
+
+    if not source_path.is_file():
+        raise FileNotFoundError(f"封面源文件不存在：{source_path.name}")
+
+    lang = "en" if language == "en" else "zh"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out_path.parent) as tmp:
+        base = source_path
+        if source_path.suffix.lower() in VIDEO_SUFFIXES:
+            extracted = _extract_frame_from_video(source_path, Path(tmp) / "extracted.png")
+            if extracted is None:
+                raise ValueError("无法从源视频提取封面帧")
+            base = extracted
+        _render_cover_canvas(
+            base,
+            out_path,
+            width=w,
+            height=h,
+            ratio_key=ratio_key,
+            cover_title=cover_title,
+            cover_subtitle=cover_subtitle,
+            language=lang,
+            fit=fit,
+        )
+
+    return {
+        "ratio": ratio_key,
+        "width": w,
+        "height": h,
+        "sizeBytes": out_path.stat().st_size,
+    }
+
+
+def probe_media(path: Path) -> dict:
+    """探测图片、视频或音频文件的纯技术参数。"""
+    if not path.is_file():
+        raise FileNotFoundError(f"媒体文件不存在：{path.name}")
+    size_bytes = path.stat().st_size
+    suffix = path.suffix.lower()
+
+    if suffix in IMAGE_SUFFIXES:
+        with Image.open(path) as im:
+            w, h = im.size
+            fmt = (im.format or suffix.lstrip(".")).lower()
+        return {
+            "kind": "image",
+            "width": w,
+            "height": h,
+            "sizeBytes": size_bytes,
+            "format": fmt,
+            "hasAudio": False,
+        }
+
+    r = subprocess.run(
+        [
+            "ffprobe", "-v", "error",
+            "-show_entries",
+            "format=duration,size,bit_rate,format_name:stream=codec_type,codec_name,width,height,r_frame_rate,bit_rate,sample_rate",
+            "-of", "json", str(path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        raise ValueError("无法解析媒体文件技术规格")
+    info = json.loads(r.stdout or "{}")
+    streams = info.get("streams") or []
+    fmt_info = info.get("format") or {}
+    v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+
+    duration = float(fmt_info.get("duration") or 0.0)
+    raw_br = fmt_info.get("bit_rate") or (v_stream or {}).get("bit_rate")
+    bitrate_kbps = round(float(raw_br) / 1000.0, 1) if raw_br else (round(size_bytes * 8 / max(0.1, duration) / 1000.0, 1) if duration > 0 else 0.0)
+
+    if v_stream is None and a_stream is not None:
+        return {
+            "kind": "audio",
+            "durationSec": round(duration, 2),
+            "bitrateKbps": bitrate_kbps,
+            "audioCodec": a_stream.get("codec_name"),
+            "audioSampleRate": int(a_stream["sample_rate"]) if a_stream.get("sample_rate") else None,
+            "hasAudio": True,
+            "sizeBytes": size_bytes,
+            "format": str(fmt_info.get("format_name") or suffix.lstrip(".")),
+        }
+
+    if v_stream is None:
+        raise ValueError("媒体文件中没有检测到视频或音频流")
+
+    rate_raw = str(v_stream.get("r_frame_rate") or "30/1")
+    num, _, den = rate_raw.partition("/")
+    fps = round(float(num) / max(1.0, float(den or 1.0)), 2) if num else 30.0
+    return {
+        "kind": "video",
+        "width": int(v_stream.get("width") or 0),
+        "height": int(v_stream.get("height") or 0),
+        "durationSec": round(duration, 2),
+        "fps": fps,
+        "bitrateKbps": bitrate_kbps,
+        "videoCodec": v_stream.get("codec_name"),
+        "audioCodec": a_stream.get("codec_name") if a_stream else None,
+        "audioSampleRate": int(a_stream["sample_rate"]) if (a_stream and a_stream.get("sample_rate")) else None,
+        "hasAudio": a_stream is not None,
+        "sizeBytes": size_bytes,
+        "format": str(fmt_info.get("format_name") or suffix.lstrip(".")),
+    }
+
+
+def check_video_spec(path: Path, spec: dict | None = None) -> dict:
+    """检查视频是否符合给定技术参数，判断是否需要转码。"""
+    rules = spec if isinstance(spec, dict) else {}
+    metrics = probe_media(path)
+    if metrics.get("kind") != "video":
+        raise ValueError("目标文件不是视频")
+
+    issues: list[str] = []
+    warnings: list[str] = []
+    needs_transcode = False
+
+    w = int(metrics.get("width") or 0)
+    h = int(metrics.get("height") or 0)
+    fps = float(metrics.get("fps") or 0.0)
+    duration = float(metrics.get("durationSec") or 0.0)
+    bitrate = float(metrics.get("bitrateKbps") or 0.0)
+    size_bytes = int(metrics.get("sizeBytes") or 0)
+    codec = str(metrics.get("videoCodec") or "").lower()
+
+    target_w = rules.get("width")
+    target_h = rules.get("height")
+    if isinstance(target_w, (int, float)) and isinstance(target_h, (int, float)) and target_w > 0 and target_h > 0:
+        if w != int(target_w) or h != int(target_h):
+            needs_transcode = True
+            warnings.append(f"当前分辨率 {w}×{h}，目标规格 {int(target_w)}×{int(target_h)}")
+
+    min_w = rules.get("minWidth")
+    min_h = rules.get("minHeight")
+    if isinstance(min_w, (int, float)) and w < int(min_w):
+        issues.append(f"视频宽度 {w}px 低于最低要求 {int(min_w)}px")
+        needs_transcode = True
+    if isinstance(min_h, (int, float)) and h < int(min_h):
+        issues.append(f"视频高度 {h}px 低于最低要求 {int(min_h)}px")
+        needs_transcode = True
+
+    min_dur = rules.get("minDurationSec")
+    max_dur = rules.get("maxDurationSec")
+    rec_min_dur = rules.get("recommendedMinDurationSec")
+    if isinstance(min_dur, (int, float)) and duration < float(min_dur):
+        issues.append(f"视频时长 {duration}s 低于最短限制 {float(min_dur)}s")
+    elif isinstance(rec_min_dur, (int, float)) and duration < float(rec_min_dur):
+        warnings.append(f"视频时长 {duration}s 低于建议时长 {float(rec_min_dur)}s")
+    if isinstance(max_dur, (int, float)) and duration > float(max_dur):
+        issues.append(f"视频时长 {duration}s 超过上限 {float(max_dur)}s")
+
+    max_br = rules.get("maxBitrateKbps")
+    if isinstance(max_br, (int, float)) and bitrate > float(max_br):
+        warnings.append(f"视频码率 {bitrate}kbps 超过上限 {float(max_br)}kbps")
+        needs_transcode = True
+
+    max_size = rules.get("maxSizeBytes")
+    if isinstance(max_size, (int, float)) and size_bytes > int(max_size):
+        issues.append(f"文件体积 {size_bytes}B 超过上限 {int(max_size)}B")
+        needs_transcode = True
+
+    max_fps = rules.get("maxFps")
+    if isinstance(max_fps, (int, float)) and fps > float(max_fps) + 0.5:
+        warnings.append(f"帧率 {fps}fps 超过上限 {float(max_fps)}fps")
+        needs_transcode = True
+
+    allowed_codecs = rules.get("allowedCodecs")
+    if isinstance(allowed_codecs, list) and allowed_codecs:
+        allowed_lower = {str(c).lower() for c in allowed_codecs}
+        if codec not in allowed_lower:
+            issues.append(f"视频编码 {codec or 'unknown'} 不在允许范围内")
+            needs_transcode = True
+
+    return {
+        "passed": len(issues) == 0,
+        "needsTranscode": needs_transcode,
+        "issues": issues,
+        "warnings": warnings,
+        "metrics": metrics,
+    }
+
+
+def transcode_video_spec(src_video: Path, out_video: Path, spec: dict | None = None) -> dict:
+    """使用 FFmpeg 按纯技术参数转码视频（分辨率/帧率/码率上限/音频采样率）。"""
+    rules = spec if isinstance(spec, dict) else {}
+    metrics = probe_media(src_video)
+    if metrics.get("kind") != "video":
+        raise ValueError("仅支持对视频文件执行转码")
+
+    src_w = max(2, int(metrics.get("width") or 720))
+    src_h = max(2, int(metrics.get("height") or 1280))
+    w = int(rules.get("width") or src_w)
+    h = int(rules.get("height") or src_h)
+    w = w if w % 2 == 0 else w - 1
+    h = h if h % 2 == 0 else h - 1
+    if not (240 <= w <= 3840 and 240 <= h <= 3840):
+        raise ValueError("目标分辨率须在 240~3840 像素之间")
+
+    fps = float(rules.get("fps") or metrics.get("fps") or 30.0)
+    fps = max(15.0, min(60.0, fps))
+    sample_rate = int(rules.get("audioSampleRate") or 48000)
+    if sample_rate not in (32000, 44100, 48000):
+        sample_rate = 48000
+
+    fit = str(rules.get("fit") or "contain").lower()
+    src_ratio = src_w / src_h
+    dst_ratio = w / h
+    if fit == "cover" or abs(src_ratio - dst_ratio) <= 0.03:
+        vf = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,fps={fps:g},format=yuv420p"
+    else:
+        vf = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps={fps:g},format=yuv420p"
+
+    out_video.parent.mkdir(parents=True, exist_ok=True)
+    with artifact_path(out_video) as temp_mp4:
+        cmd: list[str] = [
+            "ffmpeg", "-v", "error", "-y",
+            "-i", str(src_video),
+            "-vf", vf,
+            "-map", "0:v:0",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+        ]
+        max_br = rules.get("maxBitrateKbps")
+        if isinstance(max_br, (int, float)) and int(max_br) >= 200:
+            br = int(max_br)
+            cmd += ["-maxrate", f"{br}k", "-bufsize", f"{br * 2}k"]
+
+        if metrics.get("hasAudio"):
+            cmd += ["-map", "0:a:0", "-c:a", "aac", "-ar", str(sample_rate), "-b:a", "128k"]
+        else:
+            cmd += ["-an"]
+
+        cmd += ["-movflags", "+faststart", str(temp_mp4)]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0 or not temp_mp4.is_file():
+            raise RuntimeError("FFmpeg 规格转码失败：" + r.stderr[-800:])
+
+    return probe_media(out_video)
+
+
+def build_publish_bundle_dir(
+    out_dir: Path,
+    spec: dict,
+    *,
+    output_root: Path | None = None,
+) -> dict:
+    """在 output/_publish 下生成标准化成品包目录（含 manifest、文案与媒体文件）。"""
+    base = (output_root or (ROOT / "output")).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    manifest = spec.get("manifest")
+    if isinstance(manifest, dict):
+        with artifact_path(out_dir / "manifest.json") as temp:
+            temp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    master_video_rel = spec.get("masterVideoRelPath")
+    if isinstance(master_video_rel, str) and master_video_rel.strip():
+        src = resolve_output_rel(master_video_rel, output_root=base)
+        if src.is_file():
+            ext = src.suffix.lower() or ".mp4"
+            with artifact_path(out_dir / f"00-母版视频{ext}") as temp:
+                shutil.copyfile(src, temp)
+
+    master_audio_rel = spec.get("masterAudioRelPath")
+    if isinstance(master_audio_rel, str) and master_audio_rel.strip():
+        src = resolve_output_rel(master_audio_rel, output_root=base)
+        if src.is_file():
+            ext = src.suffix.lower() or ".m4a"
+            with artifact_path(out_dir / f"00-关联音频{ext}") as temp:
+                shutil.copyfile(src, temp)
+
+    master_cover_rel = spec.get("masterCoverRelPath")
+    if isinstance(master_cover_rel, str) and master_cover_rel.strip():
+        src = resolve_output_rel(master_cover_rel, output_root=base)
+        if src.is_file():
+            ext = src.suffix.lower() or ".png"
+            with artifact_path(out_dir / f"00-母版封面{ext}") as temp:
+                shutil.copyfile(src, temp)
+
+    targets = spec.get("targets") if isinstance(spec.get("targets"), list) else []
+    for item in targets:
+        if not isinstance(item, dict):
+            continue
+        dir_name = str(item.get("dirName") or "").strip()
+        if not dir_name or "/" in dir_name or "\\" in dir_name or dir_name in (".", ".."):
+            raise ValueError("无效的目录名称")
+        sub = out_dir / dir_name
+        sub.mkdir(parents=True, exist_ok=True)
+
+        copy_text = item.get("copyText")
+        if isinstance(copy_text, str):
+            with artifact_path(sub / "发布文案.txt") as temp:
+                temp.write_text(copy_text, encoding="utf-8")
+
+        cover_rel = item.get("coverRelPath")
+        cover_name = str(item.get("coverFileName") or "封面.png").strip()
+        if "/" in cover_name or "\\" in cover_name or cover_name in (".", ".."):
+            raise ValueError("无效的封面文件名")
+        if isinstance(cover_rel, str) and cover_rel.strip():
+            src = resolve_output_rel(cover_rel, output_root=base)
+            if src.is_file():
+                with artifact_path(sub / cover_name) as temp:
+                    shutil.copyfile(src, temp)
+        elif isinstance(item.get("coverSpec"), dict):
+            cs = item["coverSpec"]
+            src_rel = cs.get("sourceRelPath")
+            if isinstance(src_rel, str) and src_rel.strip():
+                src = resolve_output_rel(src_rel, output_root=base)
+                if src.is_file():
+                    adapt_cover(
+                        src,
+                        sub / cover_name,
+                        ratio=str(cs.get("ratio") or "9:16"),
+                        cover_title=str(cs.get("coverTitle") or ""),
+                        cover_subtitle=str(cs.get("coverSubtitle") or ""),
+                        language=str(cs.get("language") or "zh"),
+                    )
+
+        video_rel = item.get("videoRelPath")
+        video_name = str(item.get("videoFileName") or "视频.mp4").strip()
+        if "/" in video_name or "\\" in video_name or video_name in (".", ".."):
+            raise ValueError("无效的视频文件名")
+        if isinstance(video_rel, str) and video_rel.strip():
+            src = resolve_output_rel(video_rel, output_root=base)
+            if src.is_file():
+                with artifact_path(sub / video_name) as temp:
+                    shutil.copyfile(src, temp)
+
+    files: list[dict] = []
+    for p in sorted(out_dir.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        arc_path = p.relative_to(out_dir).as_posix()
+        rel_path = p.relative_to(base).as_posix()
+        mime, _ = mimetypes.guess_type(p.name)
+        files.append({
+            "arcPath": arc_path,
+            "relPath": rel_path,
+            "sizeBytes": p.stat().st_size,
+            "mimeType": mime or "application/octet-stream",
+        })
+
+    return {
+        "bundleRelDir": out_dir.relative_to(base).as_posix(),
+        "files": files,
+    }

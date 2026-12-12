@@ -98,11 +98,11 @@ export function StoryboardEditor({ file, onSaved, reviewAction }: {
           {scenes.error && <ErrorBox error={`场景库：${scenes.error}`} onRetry={scenes.reload} />}
           {voices.error && <ErrorBox error={`音色库：${voices.error}`} onRetry={voices.reload} />}
           <section className="card">
-            <div className="row wrap">
-              <Field label="标题" hint={reviewAction ? "改标题不影响本次运行的素材目录" : "旧项目的输出目录按标题命名；Agent 运行按文件名保存"}>
+            <div className="form-row">
+              <Field size="md" label="标题" hint={reviewAction ? "改标题不影响本次运行的素材目录" : "旧项目的输出目录按标题命名；Agent 运行按文件名保存"}>
                 <input value={sb.title} onChange={(e) => update({ ...sb, title: e.target.value })} />
               </Field>
-              <Field label="默认音色">
+              <Field size="md" label="默认音色">
                 <select value={sb.defaults?.voice ?? ""} onChange={(e) => update({ ...sb, defaults: { ...sb.defaults, voice: e.target.value } })}>
                   <option value="">（配置里的默认）</option>
                   {sb.defaults?.voice && !VOICES.includes(sb.defaults.voice) && <option value={sb.defaults.voice}>{sb.defaults.voice}</option>}
@@ -119,7 +119,7 @@ export function StoryboardEditor({ file, onSaved, reviewAction }: {
               <Modal title="新增角色" open={newId !== null} centered onCancel={() => setNewId(null)} okText="添加" cancelText="取消"
                 okButtonProps={{ disabled: !newId || !/^[A-Za-z_][\w-]*$/.test(newId) || Object.prototype.hasOwnProperty.call(chars, newId) }}
                 onOk={() => { if (newId) { update({ ...sb, characters: { ...chars, [newId]: { name: newId, look: '' } } }); setNewId(null); } }}>
-                <label>角色 ID<Input value={newId ?? ''} onChange={e => setNewId(e.target.value)} placeholder="例如 linxia" /></label>
+                <Field size="md" label="角色 ID"><Input value={newId ?? ''} onChange={e => setNewId(e.target.value)} placeholder="例如 linxia" /></Field>
                 <p className="muted">以字母或下划线开头，可用数字和连字符。在镜头描述中用 {'{id}'} 引用。</p>
                 {newId && Object.prototype.hasOwnProperty.call(chars, newId) && <p role="alert">这个 ID 已被使用</p>}
               </Modal>
@@ -129,8 +129,8 @@ export function StoryboardEditor({ file, onSaved, reviewAction }: {
             ) : (
               <div key={cid} className="char-row">
                 <div className="char-id"><code>{`{${cid}}`}</code></div>
-                <Field label="名字"><input value={c.name ?? ""} onChange={(e) => update({ ...sb, characters: { ...chars, [cid]: { ...c, name: e.target.value } } })} /></Field>
-                <Field label="外貌（英文）" hint="年龄、脸型、发型、服装">
+                <Field size="full" label="名字"><input value={c.name ?? ""} onChange={(e) => update({ ...sb, characters: { ...chars, [cid]: { ...c, name: e.target.value } } })} /></Field>
+                <Field size="full" label="外貌（英文）" hint="年龄、脸型、发型、服装">
                   <textarea rows={2} value={c.look} onChange={(e) => update({ ...sb, characters: { ...chars, [cid]: { ...c, look: e.target.value } } })} />
                 </Field>
                 <button className="btn small ghost danger" title="删除角色" onClick={async () => {
@@ -153,18 +153,18 @@ export function StoryboardEditor({ file, onSaved, reviewAction }: {
                   <button className="btn small ghost danger" onClick={async () => await confirmAction(`删除镜头 ${s.id}？`) && update({ ...sb, shots: sb.shots.filter((_, k) => k !== i) })}>删除</button>
                 </div>
               </div>
-              <Field label="画面描述（英文，给出图模型）">
+              <Field size="full" label="画面描述（英文，给出图模型）">
                 <textarea rows={3} value={s.image} onChange={(e) => setShot(i, { image: e.target.value })} />
               </Field>
-              <div className="row wrap">
-                <Field label="场景" hint="场景描述会随镜头画面描述一起送给出图模型">
+              <div className="form-row">
+                <Field size="md" label="场景" hint="场景描述会随镜头画面描述一起送给出图模型">
                   <select value={s.scene_id ?? ""} disabled={!scenes.data} onChange={(e) => setShot(i, { scene_id: e.target.value || undefined })}>
                     <option value="">不使用场景资产</option>
                     {s.scene_id && !scenes.data?.some((scene) => scene.id === s.scene_id) && <option value={s.scene_id}>当前绑定的场景</option>}
                     {scenes.data?.map((scene) => <option key={scene.id} value={scene.id}>{scene.name}</option>)}
                   </select>
                 </Field>
-                <a href={href('assets', 'scenes')}>管理场景</a>
+                <a className="btn small ghost" href={href('assets', 'scenes')}>管理场景</a>
               </div>
               {Object.keys(chars).length ? (
                 <div className="row wrap small">
@@ -178,17 +178,17 @@ export function StoryboardEditor({ file, onSaved, reviewAction }: {
                 {library.error ? <ErrorBox error={library.error} onRetry={library.reload} /> : !library.data ? <Loading /> :
                   <div className="row wrap">{library.data.map((role) => {
                     const key = `role_${role.id}`;
-                    return <label key={role.id}><input type="checkbox" checked={s.image.includes(`{${key}}`) || !!s.characters?.includes(key)}
+                    return <label key={role.id} className="check-opt"><input type="checkbox" checked={s.image.includes(`{${key}}`) || !!s.characters?.includes(key)}
                       onChange={(e) => bind(i, role, 'cast', e.target.checked)} /> {role.name}</label>;
                   })}{!library.data.length && <span className="muted small">角色库还没有角色。</span>}</div>}
               </div>
-              <Field label="动作描述（英文，给图生视频）" hint="写画面里能看到的变化：动作、表情、镜头运动">
+              <Field size="full" label="动作描述（英文，给图生视频）" hint="写画面里能看到的变化：动作、表情、镜头运动">
                 <textarea rows={2} value={s.motion ?? ""} onChange={(e) => setShot(i, { motion: e.target.value })}
                   placeholder="{linxia} slowly turns her head and glances back, camera pushes in slightly" />
               </Field>
-              <div className="row wrap">
-                <Field label="台词 / 旁白"><input className="wide" value={s.line ?? ""} onChange={(e) => setShot(i, { line: e.target.value })} /></Field>
-                <Field label="配音角色"><select value={s.speaker ?? ""} disabled={!library.data} onChange={(e) => {
+              <div className="form-row">
+                <Field size="lg" label="台词 / 旁白"><input value={s.line ?? ""} onChange={(e) => setShot(i, { line: e.target.value })} /></Field>
+                <Field size="sm" label="配音角色"><select value={s.speaker ?? ""} disabled={!library.data} onChange={(e) => {
                   const role = library.data?.find((item) => `role_${item.id}` === e.target.value);
                   if (role) bind(i, role, 'speaker');
                   else setShot(i, { speaker: undefined, voice: undefined, emotion: undefined });
@@ -196,7 +196,7 @@ export function StoryboardEditor({ file, onSaved, reviewAction }: {
                   {s.speaker && !library.data?.some((role) => `role_${role.id}` === s.speaker) && <option value={s.speaker}>当前绑定的角色</option>}
                   {library.data?.map((role) => <option key={role.id} value={`role_${role.id}`}>{role.name}</option>)}
                 </select></Field>
-                <Field label="资产库音色" hint="选择后使用预设的音色和语气">
+                <Field size="md" label="资产库音色" hint="选择后使用预设的音色和语气">
                   <select value={s.voice_id ?? ""} disabled={!voices.data} onChange={(e) => setShot(i, {
                     voice_id: e.target.value || undefined, speaker: undefined, voice: undefined, emotion: undefined,
                   })}>
@@ -205,17 +205,17 @@ export function StoryboardEditor({ file, onSaved, reviewAction }: {
                     {voices.data?.map((voice) => <option key={voice.id} value={voice.id}>{voice.name}{voice.mode === 'clone' ? '（克隆）' : ''}</option>)}
                   </select>
                 </Field>
-                <a href={href('assets', 'voices')}>管理音色</a>
-                <Field label="音色">
+                <a className="btn small ghost" href={href('assets', 'voices')}>管理音色</a>
+                <Field size="sm" label="音色">
                   <select value={s.voice ?? ""} disabled={!!s.speaker || !!s.voice_id} onChange={(e) => setShot(i, { voice: e.target.value || undefined })}>
                     <option value="">（默认）</option>
                     {s.voice && !VOICES.includes(s.voice) && <option value={s.voice}>{s.voice}</option>}
                     {VOICE_OPTIONS.map((v) => <option key={v.id} value={v.id}>{v.label}</option>)}
                   </select>
                 </Field>
-                <Field label="语气"><input value={s.emotion ?? ""} disabled={!!s.speaker || !!s.voice_id} onChange={(e) => setShot(i, { emotion: e.target.value })} placeholder="紧张，压低声音" /></Field>
-                <Field label="时长（秒）" hint="空 = 按配音"><input type="number" step="0.1" min="0.5" value={s.duration ?? ""} onChange={(e) => setShot(i, { duration: e.target.value ? +e.target.value : undefined })} /></Field>
-                <Field label="seed" hint="空 = 随机"><input type="number" value={s.seed ?? ""} onChange={(e) => setShot(i, { seed: e.target.value ? +e.target.value : undefined })} /></Field>
+                <Field size="md" label="语气"><input value={s.emotion ?? ""} disabled={!!s.speaker || !!s.voice_id} onChange={(e) => setShot(i, { emotion: e.target.value })} placeholder="紧张，压低声音" /></Field>
+                <Field size="xs" label="时长（秒）" hint="空 = 按配音"><input type="number" step="0.1" min="0.5" value={s.duration ?? ""} onChange={(e) => setShot(i, { duration: e.target.value ? +e.target.value : undefined })} /></Field>
+                <Field size="sm" label="seed" hint="空 = 随机"><input type="number" value={s.seed ?? ""} onChange={(e) => setShot(i, { seed: e.target.value ? +e.target.value : undefined })} /></Field>
               </div>
             </section>
           ))}

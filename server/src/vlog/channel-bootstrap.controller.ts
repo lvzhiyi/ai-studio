@@ -1,10 +1,11 @@
-import { BadGatewayException, BadRequestException, Body, Controller, Get, Headers, HttpCode, Param, Post, Req, UseGuards } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, Body, Controller, Get, Headers, HttpCode, Param, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { StudioEngineAdapter } from '../agent/studio-engine.adapter';
 import { SessionGuard, type StudioRequest } from '../auth/session';
 import { LlmService, UpstreamError } from '../llm/llm.service';
 import { ModelSettings } from '../llm/model-settings';
 import { AutopilotService, validateWebhookUrl } from './autopilot.service';
+import { ChannelMatrixService } from './channel-matrix.service';
 import { extractIdempotencyKey, IdempotencyStore } from './idempotency.store';
 import {
   analyzeTrendsSystemPrompt,
@@ -49,6 +50,7 @@ export class ChannelBootstrapController {
     private readonly idempotency: IdempotencyStore,
     private readonly autopilot: AutopilotService,
     private readonly models: ModelSettings,
+    private readonly matrix: ChannelMatrixService,
   ) {}
 
   @Get('schema')
@@ -144,8 +146,19 @@ export class ChannelBootstrapController {
         },
         {
           method: 'GET',
+          path: '/api/channels/matrix',
+          summary: 'Aggregate channel matrix overview, completed film stock, cadence days, overdue/due_soon alerts, and quick produce context.',
+        },
+        {
+          method: 'GET',
           path: '/api/channels/autopilot/:taskId',
           summary: 'Poll autopilot progress (waiting_portrait -> rendering_shots -> exporting -> succeeded/failed), downloadPath, and coverDownloadPath.',
+        },
+        {
+          method: 'POST',
+          path: '/api/channels/autopilot/:taskId/retry',
+          summary: 'Retry a failed autopilot task, preserving succeeded shots and re-running only failed shots or export.',
+          body: { webhookUrl: 'http/https URL (optional)' },
         },
         {
           method: 'GET',
@@ -165,9 +178,27 @@ export class ChannelBootstrapController {
     };
   }
 
+  @Get('matrix')
+  @Throttle({ default: { limit: 120, ttl: 60_000 } })
+  matrixOverview(
+    @Req() req: StudioRequest,
+    @Query('platform') platform?: string,
+    @Query('status') status?: string,
+    @Query('alertLevel') alertLevel?: string,
+  ) {
+    return this.matrix.overview(scopeOf(req), { platform, status, alertLevel });
+  }
+
   @Get('autopilot/:taskId')
   autopilotStatus(@Req() req: StudioRequest, @Param('taskId') taskId: string) {
     return this.autopilot.get(scopeOf(req), taskId);
+  }
+
+  @Post('autopilot/:taskId/retry')
+  retryAutopilot(@Req() req: StudioRequest, @Param('taskId') taskId: string, @Body() body: unknown) {
+    const fields = body === undefined ? {} : record(body);
+    const webhookUrl = fields.webhookUrl === undefined ? undefined : validateWebhookUrl(fields.webhookUrl);
+    return this.autopilot.retryFailed(scopeOf(req), taskId, webhookUrl !== undefined ? { webhookUrl } : undefined);
   }
 
   @Post('analyze-trends')

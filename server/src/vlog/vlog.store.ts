@@ -28,7 +28,15 @@ function normalizeDiary(data: Diary | LegacyDiary = { version: 0, entries: [] })
 }
 
 export type SubjectType = 'human' | 'animal' | 'object';
-export type TargetPlatform = 'douyin' | 'tiktok' | 'instagram';
+export type TargetPlatform =
+  | 'channels_video'
+  | 'douyin'
+  | 'xiaohongshu'
+  | 'kuaishou'
+  | 'bilibili'
+  | 'tiktok'
+  | 'youtube_shorts'
+  | 'instagram';
 export type ChannelLanguage = 'zh' | 'en';
 export type ChannelStatus = 'incubating' | 'active' | 'paused';
 export type SafeZonePreset = 'universal' | 'douyin' | 'tiktok' | 'instagram';
@@ -155,7 +163,15 @@ export interface Episode {
   render?: { shots: Record<number, RenderTask>; export?: RenderTask };
 }
 
-export interface RenderTask { requestId: string; jobId?: string; redo?: boolean; rejected?: boolean; memorySettled?: boolean }
+export interface RenderTask {
+  requestId: string;
+  jobId?: string;
+  redo?: boolean;
+  rejected?: boolean;
+  memorySettled?: boolean;
+  succeeded?: boolean;
+  settledAt?: string;
+}
 
 export interface VlogProject {
   id: string;
@@ -186,6 +202,10 @@ export class VlogStore {
       return { ...project, episodeCount: episodes.length, episodeIds: episodes.map(e => e.id),
         shotCount: episodes.reduce((sum, e) => sum + e.beats.length, 0) };
     });
+  }
+
+  listProjects(scope: string): VlogProject[] {
+    return this.projects(scope);
   }
 
   private projects(scope: string) {
@@ -427,6 +447,8 @@ export class VlogStore {
     }
     // A restart between writes is safe: the diary entry is deduplicated by episode.
     task.memorySettled = true;
+    task.succeeded = succeeded;
+    task.settledAt = new Date().toISOString();
     this.save(scope, project);
   }
 

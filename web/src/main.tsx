@@ -1,8 +1,10 @@
-import { useEffect } from "react";
+import {Intelligence} from './pages/Intelligence';
+import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles.css";
 import { WorkspaceTheme } from "./components/WorkspaceTheme";
 import { Providers, href, useAsync, useJobs, useRoute } from "./hooks";
+import { publishApi } from "./publish-api";
 import { vlogApi } from "./vlog-api";
 import { Progress, jobElapsed } from "./components/ui";
 import { Dashboard } from "./pages/Dashboard";
@@ -15,14 +17,17 @@ import { Quick } from "./pages/Quick";
 import { Agent } from "./pages/Agent";
 import { Assets } from "./pages/Assets";
 import { VlogCreate, VlogDetail, VlogList } from "./pages/Vlog";
-import { ChannelIncubator } from "./pages/ChannelIncubator";
+import { Batches } from "./pages/Batches";
+import { PublishCenter } from "./pages/Publish";
 import { DanceClone } from "./pages/DanceClone";
 import { Models } from "./pages/Models";
 import { MANAGED, SessionGate } from "./session";
 
 const NAV: [string, string, string][] = [
   ["", "总览", "◎"],
-  ["incubate", "热点起号", "✧"],
+  ["intelligence","情报中心","◉"],
+  ["batches", "批量生产", "⊞"],
+  ["publish", "发布中心", "↗"],
   ["dance", "动作复刻", "♫"],
   ["vlog", "Vlog", "▤"],
   ["drama", "短剧", "✦"],
@@ -61,28 +66,49 @@ function JobBar() {
   );
 }
 
-const MANAGED_PAGES = new Set(["incubate", "dance", "drama", "agent", "projects", "p", "jobs", "assets", "vlog", "models"]);
+const MANAGED_PAGES = new Set(["", "intelligence", "batches", "publish", "dance", "drama", "agent", "projects", "p", "jobs", "assets", "vlog", "models"]);
 
 function App({ user, logout }: { user?: string; logout?: () => void }) {
   const route = useRoute();
+  const [publishBadge, setPublishBadge] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    const readBadge = () => {
+      void publishApi.reminderSummary()
+        .then((sum) => { if (alive) setPublishBadge(sum.badgeCount ?? 0); })
+        .catch(() => {});
+    };
+    readBadge();
+    const timer = window.setInterval(readBadge, 30_000);
+    window.addEventListener("studio-publish-updated", readBadge);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      window.removeEventListener("studio-publish-updated", readBadge);
+    };
+  }, []);
   const [page, ...rest] = route;
+  const oldIncubatorLink = page === "incubate";
   const oldScriptLink = page === "scripts";
   const oldCharacterLink = page === "characters";
   const oldProjectsLink = page === "projects";
   useEffect(() => {
+    if (oldIncubatorLink) window.location.replace(href("intelligence"));
     if (oldScriptLink) window.location.replace(href("agent"));
     if (oldCharacterLink) window.location.replace(href("assets", "characters"));
     if (oldProjectsLink) window.location.replace(href("drama"));
-  }, [oldScriptLink, oldCharacterLink, oldProjectsLink]);
+  }, [oldIncubatorLink, oldScriptLink, oldCharacterLink, oldProjectsLink]);
   let body;
-  const selected = oldScriptLink ? "agent" : oldCharacterLink ? "assets" : oldProjectsLink ? "drama" : MANAGED && !page ? "drama" : page ?? "";
+  const selected = oldIncubatorLink ? "intelligence" : oldScriptLink ? "agent" : oldCharacterLink ? "assets" : oldProjectsLink ? "drama" : page ?? "";
   switch (selected) {
     case "": body = <Dashboard />; break;
-    case "incubate": body = <ChannelIncubator />; break;
+    case "intelligence": body = <Intelligence />; break;
+    case "batches": body = <Batches route={rest} />; break;
+    case "publish": body = <PublishCenter route={rest} />; break;
     case "dance": body = <DanceClone />; break;
     case "drama": body = <Projects user={user} />; break;
     case "agent": body = <Agent id={oldScriptLink ? undefined : rest[0]} user={user} />; break;
-    case "vlog": body = !rest[0] ? <VlogList /> : rest[0] === "new" ? <VlogCreate /> : <VlogDetail key={rest.join('/')} id={rest[0]} episodeId={rest[1] === 'story' ? rest[2] : undefined} />; break;
+    case "vlog": body = !rest[0] ? <VlogList /> : rest[0] === "new" ? <VlogCreate idea={rest[1]==="idea"?rest[2]:undefined} /> : <VlogDetail idea={rest[1]==="idea"?rest[2]:undefined} key={rest.join('/')} id={rest[0]} episodeId={rest[1] === 'story' ? rest[2] : undefined} />; break;
     case "assets": body = <Assets tab={rest[0]} />; break;
     case "models": body = <Models />; break;
     case "p": body = <ProjectPage file={rest[0]} tab={rest[1] || "shots"} />; break;
@@ -101,7 +127,9 @@ function App({ user, logout }: { user?: string; logout?: () => void }) {
         <nav>
           {NAV.filter(([key]) => !MANAGED || MANAGED_PAGES.has(key)).map(([k, label, icon]) => (
             <a key={k} href={href(...(k ? [k] : []))} aria-current={active === k ? "page" : undefined} className={active === k ? "on" : ""}>
-              <span className="icon" aria-hidden>{icon}</span>{label}
+              <span className="icon" aria-hidden>{icon}</span>
+              <span className="grow">{label}</span>
+              {k === "publish" && publishBadge > 0 && <span className="nav-badge" title="待处理发布提醒与断更账号">{publishBadge}</span>}
             </a>
           ))}
         </nav>

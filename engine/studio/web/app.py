@@ -51,6 +51,7 @@ from .. import character_refs as CR
 from .. import dance_clone as D
 from .. import dance_outfits as DO
 from .. import dance_pool as DP
+from .. import packaging as PKG
 from .jobs import JobManager, ProjectBusy
 from .. import prompt_trace
 
@@ -985,6 +986,118 @@ async def download_quick_image(request: Request):
     return FileResponse(path, filename=name, media_type='image/png')
 
 
+@handle
+async def media_probe(request: Request):
+    body = await request.json()
+    rel = body.get('sourceRelPath') if isinstance(body, dict) else None
+    src = PKG.resolve_output_rel(rel, output_root=P.OUTPUT)
+    try:
+        info = await asyncio.to_thread(PKG.probe_media, src)
+    except FileNotFoundError as exc:
+        raise P.NotFound(str(exc)) from exc
+    return ok({**info, 'relPath': src.relative_to(P.OUTPUT.resolve()).as_posix()})
+
+
+@handle
+async def media_check_spec(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise ValueError('请求体格式不正确')
+    src = PKG.resolve_output_rel(body.get('sourceRelPath'), output_root=P.OUTPUT)
+    try:
+        result = await asyncio.to_thread(PKG.check_video_spec, src, body.get('spec'))
+    except FileNotFoundError as exc:
+        raise P.NotFound(str(exc)) from exc
+    return ok(result)
+
+
+@handle
+async def media_adapt_cover(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise ValueError('请求体格式不正确')
+    src = PKG.resolve_output_rel(body.get('sourceRelPath'), output_root=P.OUTPUT)
+    out = PKG.resolve_output_rel(body.get('outputRelPath'), allow_prefixes=('_publish/',), output_root=P.OUTPUT)
+    try:
+        info = await asyncio.to_thread(
+            PKG.adapt_cover,
+            src,
+            out,
+            ratio=str(body.get('ratio') or '9:16'),
+            width=body.get('width'),
+            height=body.get('height'),
+            cover_title=str(body.get('coverTitle') or ''),
+            cover_subtitle=str(body.get('coverSubtitle') or ''),
+            language=str(body.get('language') or 'zh'),
+            fit=str(body.get('fit') or 'cover'),
+        )
+    except FileNotFoundError as exc:
+        raise P.NotFound(str(exc)) from exc
+    rel_out = out.relative_to(P.OUTPUT.resolve()).as_posix()
+    return ok({**info, 'relPath': rel_out, 'url': f'/files/{rel_out}'})
+
+
+@handle
+async def media_transcode_spec(request: Request):
+    import uuid as _uuid
+
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise ValueError('请求体格式不正确')
+    src = PKG.resolve_output_rel(body.get('sourceRelPath'), output_root=P.OUTPUT)
+    if not src.is_file():
+        raise P.NotFound('源视频文件不存在')
+    out = PKG.resolve_output_rel(body.get('outputRelPath'), allow_prefixes=('_publish/',), output_root=P.OUTPUT)
+    spec = body.get('spec') if isinstance(body.get('spec'), dict) else {}
+    request_id = body.get('request_id')
+    if request_id is not None:
+        if not isinstance(request_id, str) or _uuid.UUID(request_id).version != 4:
+            raise ValueError('无效的任务提交凭据')
+        request_id = str(_uuid.UUID(request_id))
+
+    token = _uuid.uuid4().hex
+    spec_rel = f'_publish/_jobs/{token}.json'
+    spec_path = PKG.resolve_output_rel(spec_rel, allow_prefixes=('_publish/',), output_root=P.OUTPUT)
+    spec_path.parent.mkdir(parents=True, exist_ok=True)
+    spec_payload = {
+        'sourceRelPath': src.relative_to(P.OUTPUT.resolve()).as_posix(),
+        'outputRelPath': out.relative_to(P.OUTPUT.resolve()).as_posix(),
+        'spec': spec,
+    }
+    spec_path.write_text(json.dumps(spec_payload, ensure_ascii=False), encoding='utf-8')
+    job = manager().submit(
+        'media-transcode',
+        ['transcode-spec', spec_rel],
+        f'发布适配 · 规格转码 {out.name}',
+        f'media:{out.relative_to(P.OUTPUT.resolve()).as_posix()}',
+        request_id,
+    )
+    return ok({
+        'id': job.id,
+        'status': job.status,
+        'stage': job.stage,
+        'progress': job.progress,
+        'outputRelPath': spec_payload['outputRelPath'],
+    }, 201)
+
+
+@handle
+async def media_bundle(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise ValueError('请求体格式不正确')
+    bundle_dir = PKG.resolve_output_rel(
+        body.get('bundleRelDir'),
+        allow_prefixes=('_publish/',),
+        output_root=P.OUTPUT,
+    )
+    try:
+        result = await asyncio.to_thread(PKG.build_publish_bundle_dir, bundle_dir, body, output_root=P.OUTPUT)
+    except FileNotFoundError as exc:
+        raise P.NotFound(str(exc)) from exc
+    return ok(result)
+
+
 def create_app() -> Starlette:
     (ROOT / "output").mkdir(exist_ok=True)
     api = [
@@ -1035,6 +1148,11 @@ def create_app() -> Starlette:
         Route('/dance-pool/{scope}/{ident}/media/{asset}', dance_pool_media),
         Route('/dance-pool/{scope}/{ident}', dance_pool_delete, methods=['DELETE']),
         Route("/calibrations", calibrations),
+        Route('/media/probe', media_probe, methods=['POST']),
+        Route('/media/check-spec', media_check_spec, methods=['POST']),
+        Route('/media/adapt-cover', media_adapt_cover, methods=['POST']),
+        Route('/media/transcode-spec', media_transcode_spec, methods=['POST']),
+        Route('/media/bundle', media_bundle, methods=['POST']),
         Route("/jobs", jobs_root, methods=["GET", "POST"]),
         Route("/jobs/{id}", job_detail), Route("/jobs/{id}/cancel", job_cancel, methods=["POST"]),
         Route("/jobs/{id}/events", job_events),

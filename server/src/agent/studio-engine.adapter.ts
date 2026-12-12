@@ -1,5 +1,5 @@
 import { BadGatewayException, BadRequestException, ConflictException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
-import { ModelSettings } from '../llm/model-settings';
+import { ModelSettings, type GrantContext } from '../llm/model-settings';
 import { ConfigService } from '@nestjs/config';
 import type { ChannelLanguage, Character, PackagingConfig, SceneReference, SubjectType } from '../vlog/vlog.store';
 import {
@@ -25,6 +25,41 @@ export interface EnginePreviewJob {
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
   stage: string | null;
   progress: [number, number] | null;
+  retryable?: boolean;
+  errorKind?: string | null;
+}
+
+export interface EngineMediaProbe {
+  kind: 'video' | 'image' | 'audio';
+  relPath?: string;
+  width?: number;
+  height?: number;
+  durationSec?: number;
+  fps?: number;
+  bitrateKbps?: number;
+  videoCodec?: string | null;
+  audioCodec?: string | null;
+  audioSampleRate?: number | null;
+  hasAudio: boolean;
+  sizeBytes: number;
+  format?: string;
+}
+
+export interface EngineSpecCheckResult {
+  passed: boolean;
+  needsTranscode: boolean;
+  issues: string[];
+  warnings: string[];
+  metrics: EngineMediaProbe;
+}
+
+export interface EngineAdaptedCover {
+  relPath: string;
+  url: string;
+  ratio: string;
+  width: number;
+  height: number;
+  sizeBytes: number;
 }
 
 /**
@@ -72,18 +107,24 @@ export class StudioEngineAdapter implements EngineAdapter {
     return this.parseJson<Character>(result.text, '创建角色返回格式不正确');
   }
 
-  async generatePortrait(scope: string, roleId: string, view: string, owner: string): Promise<{ id: string; status: string }> {
+  async generatePortrait(scope: string, roleId: string, view: string, owner: string, costContext?: GrantContext): Promise<{ id: string; status: string }> {
     const result = await this.send('POST', `/api/characters/${scope}/${roleId}/portrait?view=${encodeURIComponent(view)}`,
-      AbortSignal.timeout(10_000), {}, this.mediaHeaders(owner, 'image'));
+      AbortSignal.timeout(10_000), {}, this.mediaHeadersWithContext(owner, costContext, 'image'));
     if (!result.ok) this.fail('提交定妆照任务', result);
     return this.parseJson<{ id: string; status: string }>(result.text, '定妆照任务返回格式不正确');
   }
 
-  async characterJobStatus(scope: string, roleId: string, jobId: string): Promise<{ id: string; status: string } | null> {
+  async characterJobStatus(scope: string, roleId: string, jobId: string): Promise<{ id: string; status: string; retryable?: boolean; errorKind?: string | null } | null> {
     const result = await this.send('GET', `/api/characters/${scope}/${roleId}/jobs/${encodeURIComponent(jobId)}`, AbortSignal.timeout(10_000));
     if (result.status === 404) return null;
     if (!result.ok) this.fail('查询角色任务', result);
-    return this.parseJson<{ id: string; status: string }>(result.text, '角色任务状态返回格式不正确');
+    const parsed = this.parseJson<{ id: string; status: string; retryable?: boolean; error_kind?: string | null }>(result.text, '角色任务状态返回格式不正确');
+    return {
+      id: parsed.id,
+      status: parsed.status,
+      ...(typeof parsed.retryable === 'boolean' && { retryable: parsed.retryable }),
+      ...(parsed.error_kind !== undefined && { errorKind: parsed.error_kind }),
+    };
   }
 
   async createScene(scope: string, body: { name: string; description: string }): Promise<SceneReference> {
@@ -92,9 +133,9 @@ export class StudioEngineAdapter implements EngineAdapter {
     return this.parseJson<SceneReference>(result.text, '创建场景返回格式不正确');
   }
 
-  async generateSceneImage(scope: string, sceneId: string, owner: string): Promise<{ id: string; status: string }> {
+  async generateSceneImage(scope: string, sceneId: string, owner: string, costContext?: GrantContext): Promise<{ id: string; status: string }> {
     const result = await this.send('POST', `/api/assets/${scope}/scenes/${sceneId}/image/generate`,
-      AbortSignal.timeout(10_000), undefined, this.mediaHeaders(owner, 'image'));
+      AbortSignal.timeout(10_000), undefined, this.mediaHeadersWithContext(owner, costContext, 'image'));
     if (!result.ok) this.fail('提交场景图任务', result);
     return this.parseJson<{ id: string; status: string }>(result.text, '场景图任务返回格式不正确');
   }
@@ -170,10 +211,21 @@ export class StudioEngineAdapter implements EngineAdapter {
     return this.previewJob(result);
   }
 
-  async submitVlog(file: string, requestId: string, shot: number | null, redo: boolean, signal: AbortSignal, owner = 'local', prompt?: string) {
+  async submitVlog(
+    file: string,
+    requestId: string,
+    shot: number | null,
+    redo: boolean,
+    signal: AbortSignal,
+    owner = 'local',
+    prompt?: string,
+    costContext?: GrantContext,
+  ) {
     const result = await this.send('POST', '/api/jobs', signal, {
       kind: shot === null ? 'vlog-export' : 'vlog-shot', file, request_id: requestId, options: { shot, redo, prompt },
-    }, shot === null ? this.mediaHeaders(owner, 'video') : this.mediaHeaders(owner, 'image', 'video', 'text'));
+    }, shot === null
+      ? this.mediaHeadersWithContext(owner, costContext, 'video')
+      : this.mediaHeadersWithContext(owner, costContext, 'image', 'video', 'text'));
     if (!result.ok) this.fail('提交 Vlog', result);
     return this.previewJob(result);
   }
@@ -232,8 +284,20 @@ export class StudioEngineAdapter implements EngineAdapter {
       // A malformed success response still may mean the job was queued.
       throw new EngineError('engine_unavailable');
     }
-    const { stage, progress } = JSON.parse(result.text);
-    return { id: parsed.id, status: parsed.status as EnginePreviewJob['status'], stage, progress };
+    const { stage, progress, retryable, error_kind } = JSON.parse(result.text) as {
+      stage: string | null;
+      progress: [number, number] | null;
+      retryable?: boolean;
+      error_kind?: string | null;
+    };
+    return {
+      id: parsed.id,
+      status: parsed.status as EnginePreviewJob['status'],
+      stage: stage ?? null,
+      progress: progress ?? null,
+      ...(typeof retryable === 'boolean' && { retryable }),
+      ...(error_kind !== undefined && { errorKind: error_kind }),
+    };
   }
 
   private async submit(file: string, step: EngineStep, signal: AbortSignal, requestId: string | undefined, owner: string): Promise<EngineJobRef> {
@@ -247,7 +311,7 @@ export class StudioEngineAdapter implements EngineAdapter {
 
   private fail(action: string, result: HttpResult): never {
     if (result.status > 0) this.logger.warn(`引擎${action}失败：${result.status}`);
-    throw new EngineError(result.status === 0 || result.status >= 500 ? 'engine_unavailable' : 'engine_rejected');
+    throw new EngineError(result.status === 0 || result.status === 429 || result.status >= 500 ? 'engine_unavailable' : 'engine_rejected');
   }
 
   private get baseUrl(): string {
@@ -260,8 +324,10 @@ export class StudioEngineAdapter implements EngineAdapter {
     return Number.isFinite(raw) && raw > 0 ? raw : 10_000;
   }
 
-  falMediaHeaders(owner: string, preferProvider?: string) {
-    const grant = this.models?.falGrant(owner, preferProvider);
+  falMediaHeaders(owner: string, preferProvider?: string, costContext?: GrantContext) {
+    const grant = costContext
+      ? this.models?.falGrant(owner, preferProvider, costContext)
+      : this.models?.falGrant(owner, preferProvider);
     return grant ? { 'x-studio-video-grant': grant } : {};
   }
 
@@ -313,13 +379,14 @@ export class StudioEngineAdapter implements EngineAdapter {
       outfitId?: string;
     },
     signal = AbortSignal.timeout(15_000),
+    costContext?: GrantContext,
   ): Promise<EnginePreviewJob> {
     const result = await this.send(
       'POST',
       `/api/dance/${scope}/${encodeURIComponent(id)}/frame/${track}/generate`,
       signal,
       payload,
-      this.mediaHeaders(scope, 'image'),
+      this.mediaHeadersWithContext(scope, costContext, 'image'),
     );
     if (result.status === 409) throw new ConflictException('当前有首帧生成任务正在执行');
     if (result.status === 400) {
@@ -406,8 +473,9 @@ export class StudioEngineAdapter implements EngineAdapter {
     track: 'a',
     payload: { model: string; characterOrientation: 'video' | 'image'; keepOriginalSound: boolean; prompt: string },
     signal = AbortSignal.timeout(15_000),
+    costContext?: GrantContext,
   ): Promise<EnginePreviewJob> {
-    const headers = this.falMediaHeaders(scope, 'kling');
+    const headers = this.falMediaHeaders(scope, 'kling', costContext);
     if (!headers['x-studio-video-grant']) {
       throw new BadRequestException('请先在左侧「模型管理」添加并保存一个 fal 视频模型（填写 fal API Key）');
     }
@@ -556,10 +624,110 @@ export class StudioEngineAdapter implements EngineAdapter {
     if (!result.ok && result.status !== 404) this.fail('清理选材目录', result);
   }
 
+  async probeMedia(sourceRelPath: string, signal = AbortSignal.timeout(10_000)): Promise<EngineMediaProbe | null> {
+    const result = await this.send('POST', '/api/media/probe', signal, { sourceRelPath });
+    if (result.status === 404) return null;
+    if (!result.ok) this.fail('探测媒体规格', result);
+    return this.parseJson<EngineMediaProbe>(result.text, '媒体探测返回格式不正确');
+  }
+
+  async checkMediaSpec(
+    sourceRelPath: string,
+    spec: Record<string, unknown>,
+    signal = AbortSignal.timeout(10_000),
+  ): Promise<EngineSpecCheckResult> {
+    const result = await this.send('POST', '/api/media/check-spec', signal, { sourceRelPath, spec });
+    if (result.status === 404) throw new NotFoundException('媒体源文件不存在');
+    if (!result.ok) this.fail('校验媒体规格', result);
+    return this.parseJson<EngineSpecCheckResult>(result.text, '媒体规格校验返回格式不正确');
+  }
+
+  async adaptMediaCover(
+    payload: {
+      sourceRelPath: string;
+      outputRelPath: string;
+      ratio?: string;
+      width?: number;
+      height?: number;
+      coverTitle?: string;
+      coverSubtitle?: string;
+      language?: string;
+      fit?: 'contain' | 'cover';
+    },
+    signal = AbortSignal.timeout(20_000),
+  ): Promise<EngineAdaptedCover> {
+    const result = await this.send('POST', '/api/media/adapt-cover', signal, payload);
+    if (result.status === 404) throw new NotFoundException('封面源文件不存在');
+    if (result.status === 400) {
+      const msg = (() => { try { return (JSON.parse(result.text) as { error?: string }).error; } catch { return undefined; } })();
+      throw new BadRequestException(msg || '封面比例参数无效');
+    }
+    if (!result.ok) this.fail('生成平台封面', result);
+    return this.parseJson<EngineAdaptedCover>(result.text, '平台封面生成返回格式不正确');
+  }
+
+  async transcodeMediaSpec(
+    payload: {
+      sourceRelPath: string;
+      outputRelPath: string;
+      spec: Record<string, unknown>;
+      requestId?: string;
+    },
+    signal = AbortSignal.timeout(15_000),
+  ): Promise<EnginePreviewJob & { outputRelPath: string }> {
+    const result = await this.send('POST', '/api/media/transcode-spec', signal, {
+      sourceRelPath: payload.sourceRelPath,
+      outputRelPath: payload.outputRelPath,
+      spec: payload.spec,
+      ...(payload.requestId && { request_id: payload.requestId }),
+    });
+    if (result.status === 404) throw new NotFoundException('源视频文件不存在');
+    if (result.status === 400) {
+      const msg = (() => { try { return (JSON.parse(result.text) as { error?: string }).error; } catch { return undefined; } })();
+      throw new BadRequestException(msg || '视频转码规格参数无效');
+    }
+    if (!result.ok) this.fail('提交视频规格转码', result);
+    const job = this.previewJob(result);
+    const parsed = this.parseJson<{ outputRelPath?: string }>(result.text, '转码任务返回格式不正确');
+    return { ...job, outputRelPath: parsed.outputRelPath || payload.outputRelPath };
+  }
+
+  async buildMediaBundle(
+    payload: Record<string, unknown>,
+    signal = AbortSignal.timeout(30_000),
+  ) {
+    const result = await this.send('POST', '/api/media/bundle', signal, payload);
+    if (result.status === 404) throw new NotFoundException('打包源文件不存在');
+    if (!result.ok) this.fail('生成标准化发布目录', result);
+    return this.parseJson<{
+      bundleRelDir: string;
+      files: Array<{ arcPath: string; relPath: string; sizeBytes: number; mimeType: string }>;
+    }>(result.text, '标准化发布目录返回格式不正确');
+  }
+
+  async publishFile(relPath: string, signal: AbortSignal, range?: string) {
+    const clean = relPath.replace(/^\/+/, '');
+    if (!clean || clean.includes('..')) throw new BadRequestException('无效的媒体文件路径');
+    const encoded = clean.split('/').map((seg) => encodeURIComponent(seg)).join('/');
+    const response = await fetch(`${this.baseUrl}/files/${encoded}`, {
+      signal,
+      redirect: 'error',
+      headers: range ? { range } : {},
+    }).catch(() => { throw new BadGatewayException('执行引擎暂不可用'); });
+    if (response.ok || response.status === 416) return response;
+    await response.body?.cancel();
+    if (response.status === 404) throw new NotFoundException('发布包媒体文件不存在');
+    throw new BadGatewayException('读取发布包媒体文件失败');
+  }
+
   mediaHeaders(owner: string, ...kinds: Array<'text' | 'image' | 'video'>) {
+    return this.mediaHeadersWithContext(owner, undefined, ...kinds);
+  }
+
+  mediaHeadersWithContext(owner: string, costContext?: GrantContext, ...kinds: Array<'text' | 'image' | 'video'>) {
     const headers: Record<string, string> = {};
     for (const kind of kinds) {
-      const grant = this.models?.grant(owner, kind);
+      const grant = costContext ? this.models?.grant(owner, kind, costContext) : this.models?.grant(owner, kind);
       if (grant) headers[`x-studio-${kind}-grant`] = grant;
     }
     return headers;

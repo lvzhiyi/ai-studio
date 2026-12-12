@@ -12,6 +12,7 @@ import { ChannelBootstrapController } from '../vlog/channel-bootstrap.controller
 import { VlogStore } from '../vlog/vlog.store';
 import { IdempotencyStore } from '../vlog/idempotency.store';
 import { AutopilotService } from '../vlog/autopilot.service';
+import { ChannelMatrixService } from '../vlog/channel-matrix.service';
 import { DanceCloneController } from '../dance/dance-clone.controller';
 import { DanceCloneStore } from '../dance/dance-clone.store';
 import { DancePoolController } from '../dance/dance-pool.controller';
@@ -27,10 +28,20 @@ import { DancePoolStore } from '../dance/dance-pool.store';
     DancePoolStore,
     IdempotencyStore,
     AutopilotService,
+    ChannelMatrixService,
     DramaRunService,
     RunWorker,
     StudioEngineAdapter,
     { provide: ENGINE_ADAPTER, useExisting: StudioEngineAdapter },
+  ],
+  exports: [
+    VlogStore,
+    DanceCloneStore,
+    DancePoolStore,
+    IdempotencyStore,
+    AutopilotService,
+    ChannelMatrixService,
+    StudioEngineAdapter,
   ],
 })
 export class AgentModule {}

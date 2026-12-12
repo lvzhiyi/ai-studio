@@ -5,7 +5,9 @@
 - 隔离：配音、出图这些步骤会把模型加载进进程内存，子进程结束就全部释放，Web 服务一直很轻；
 - 可取消：发 SIGINT 给整个进程组，CLI 按 Ctrl+C 的逻辑收尾（已生成的文件保留、运行报告照常写）。
 
-为什么一次只跑一个：24GB 统一内存放不下两个大模型同时工作，所以是单 worker 串行队列。
+双轨队列：
+- 本地 GPU 串行队列（self.q）：24GB 统一内存放不下两个本地大模型同时工作，保留 `.worker.lock` 串行保护；
+- 远端云 API 有界并发队列（self.remote_q）：仅调用云端模型的任务不占用本地大模型显存，由信号量控制有界并发（默认 3，可通过 config.toml `[queue].remote_concurrency` 或环境变量 `STUDIO_REMOTE_CONCURRENCY` 调整）。
 
 日志：子进程的输出逐行收进内存，并写到 output/_web/jobs/<id>.log；网页用 SSE 订阅。
 """
@@ -25,11 +27,12 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from ..config import ROOT
+from ..config import ROOT, load_config
 from .. import prompt_trace
 
 JOBS_DIR = ROOT / "output" / "_web" / "jobs"
 MAX_LINES = 5000
+DEFAULT_REMOTE_CONCURRENCY = 3
 _PROGRESS = re.compile(r"\[(\d+)/(\d+)\]")
 _STAGE_HINTS = [  # 流水线日志（"[时:分:秒] 出图：……"）以这些字开头时，更新"当前在做什么"
     ("定妆照", "定妆照"), ("出图", "出图 + 质检"), ("第 ", "出图 + 质检"), ("质检", "出图 + 质检"),
@@ -38,6 +41,78 @@ _STAGE_HINTS = [  # 流水线日志（"[时:分:秒] 出图：……"）以这�
     ("对照组", "校准"), ("正样本", "校准"),
 ]
 _TIMESTAMP = re.compile(r"^\[\d\d:\d\d:\d\d\]\s*")
+_RATE_LIMIT_RE = re.compile(r"HTTP(?:\s+Error)?\s+429\b|\b429\b.*(?:too many|rate|limit|quota)|Too Many Requests|请求受限（429）", re.IGNORECASE)
+_UPSTREAM_5XX_RE = re.compile(r"HTTP(?:\s+Error)?\s+5\d\d\b|\b50[0234]\b.*(?:Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error)", re.IGNORECASE)
+_TIMEOUT_RE = re.compile(r"\bTimeoutError\b|\btimed out\b|请求失败或超时|\bReadTimeout\b|\bConnectTimeout\b|\bConnectionResetError\b|\bRemoteDisconnected\b", re.IGNORECASE)
+
+
+def resolve_remote_concurrency(override: int | None = None) -> int:
+    """解析远端云 API 并发上限：显式参数 > 环境变量 STUDIO_REMOTE_CONCURRENCY > config.toml [queue].remote_concurrency > 默认 3。"""
+    if override is not None:
+        return max(1, int(override))
+    env_raw = os.environ.get("STUDIO_REMOTE_CONCURRENCY")
+    if env_raw is not None and env_raw.strip():
+        try:
+            val = int(env_raw.strip())
+            if val >= 1:
+                return val
+        except ValueError:
+            pass
+    try:
+        cfg_val = load_config().get("queue", {}).get("remote_concurrency")
+        if cfg_val is not None:
+            val = int(cfg_val)
+            if val >= 1:
+                return val
+    except Exception:
+        pass
+    return DEFAULT_REMOTE_CONCURRENCY
+
+
+def classify_job_queue(kind: str, argv: list[str], media_env: dict[str, str] | None) -> str:
+    """判断任务归属队列：'remote'（远端云 API 有界并发）或 'local'（本地 GPU 串行）。"""
+    env = media_env or {}
+    has_image = bool(env.get("STUDIO_IMAGE_GRANT"))
+    has_video = bool(env.get("STUDIO_VIDEO_GRANT"))
+    has_text = bool(env.get("STUDIO_TEXT_GRANT"))
+
+    if kind in ("image", "scene-image", "vlog-opening", "dance-frame"):
+        return "remote" if has_image else "local"
+    if kind == "character":
+        if "sample" in argv:
+            return "local"
+        return "remote" if has_image else "local"
+    if kind in ("dance-motion", "i2v", "vlog-shot", "vlog-export"):
+        return "remote" if has_video else "local"
+    if kind in ("vlog-variant", "calibrate", "voice-sample", "voice-design", "dance-compose", "dance-pool-import", "media-transcode"):
+        return "local"
+    if kind in ("qa", "plan"):
+        return "remote" if has_text else "local"
+    if kind == "run":
+        if "--only" in argv:
+            idx = argv.index("--only")
+            step = argv[idx + 1] if idx + 1 < len(argv) else ""
+            if step == "images":
+                return "remote" if has_image else "local"
+            if step == "i2v":
+                return "remote" if has_video else "local"
+            return "local"
+        return "local"
+    return "remote" if (has_image or has_video or has_text) else "local"
+
+
+def classify_failure(lines: list[str]) -> tuple[str | None, bool]:
+    """根据子进程末尾日志识别瞬态错误（限流 429 / 5xx / 超时），用于上层重试决策。"""
+    tail = "\n".join(lines[-30:]) if lines else ""
+    if not tail:
+        return None, False
+    if _RATE_LIMIT_RE.search(tail):
+        return "rate_limit", True
+    if _UPSTREAM_5XX_RE.search(tail):
+        return "upstream_5xx", True
+    if _TIMEOUT_RE.search(tail):
+        return "timeout", True
+    return None, False
 
 
 @dataclass
@@ -58,6 +133,9 @@ class Job:
     cancel_requested: bool = False
     request_id: str | None = None
     remote_media: bool = False
+    queue: str = "local"      # local / remote
+    retryable: bool = False
+    error_kind: str | None = None
     media_env: dict[str, str] = field(default_factory=dict, repr=False)
 
     def public(self, with_lines: bool = False) -> dict:
@@ -73,24 +151,30 @@ class Job:
 
 
 class JobManager:
-    def __init__(self, python: str | None = None):
+    def __init__(self, python: str | None = None, remote_concurrency: int | None = None):
         self.python = python or sys.executable
         self.jobs: dict[str, Job] = {}
         self.order: list[str] = []
         self.requests: dict[str, Job] = {}
         self.q: "queue.Queue[str]" = queue.Queue()
+        self.remote_q: "queue.Queue[str]" = queue.Queue()
+        self.remote_concurrency = resolve_remote_concurrency(remote_concurrency)
+        self.remote_semaphore = threading.Semaphore(self.remote_concurrency)
         self.lock = threading.RLock()
         self.proc: subprocess.Popen | None = None
         self.current: str | None = None
+        self.procs: dict[str, subprocess.Popen] = {}
         JOBS_DIR.mkdir(parents=True, exist_ok=True)
         self._load_history()
         threading.Thread(target=self._worker, daemon=True, name="job-worker").start()
+        threading.Thread(target=self._remote_worker, daemon=True, name="remote-job-worker").start()
 
     # ---------------------------------------------------------------- 提交 / 取消
     def submit(self, kind: str, argv: list[str], title: str, project: str | None = None,
                request_id: str | None = None, *, media_env: dict[str, str] | None = None,
                reference_image: tuple[bytes, str] | None = None) -> Job:
         argv = ["--llm-mode", "local", *argv]
+        track = classify_job_queue(kind, argv, media_env)
         with self.lock:
             existing = self.requests.get(request_id)
             if existing:
@@ -99,7 +183,7 @@ class JobManager:
                 return existing
             job = Job(id=time.strftime("%m%d-%H%M%S-") + uuid.uuid4().hex, kind=kind, title=title,
                       argv=argv, project=project, request_id=request_id,
-                      remote_media=bool(media_env), media_env=media_env or {})
+                      remote_media=bool(media_env), queue=track, media_env=media_env or {})
             if reference_image is not None:
                 from .characters import save_reference
                 save_reference(self._quick_reference(job), *reference_image)
@@ -113,7 +197,10 @@ class JobManager:
             self.order.append(job.id)
             if request_id:
                 self.requests[request_id] = job
-            self.q.put(job.id)
+            if track == "remote":
+                self.remote_q.put(job.id)
+            else:
+                self.q.put(job.id)
         return job
 
     @staticmethod
@@ -133,11 +220,13 @@ class JobManager:
                 self._clear_reference(job)
                 self._append(job, "（排队中被取消）")
                 self._persist(job)
-            elif job.status == "running" and self.proc and self.current == job_id:
-                job.cancel_requested = True
-                self._append(job, "⏹ 正在取消：已生成的文件会保留……")
-                self._signal(signal.SIGINT)
-                threading.Timer(15, self._force_kill, args=(job_id,)).start()
+            elif job.status == "running":
+                proc = self.procs.get(job_id) or (self.proc if self.current == job_id else None)
+                if proc is not None:
+                    job.cancel_requested = True
+                    self._append(job, "⏹ 正在取消：已生成的文件会保留……")
+                    self._signal_proc(proc, signal.SIGINT)
+                    threading.Timer(15, self._force_kill, args=(job_id,)).start()
         return job
 
     def busy(self, project: str) -> bool:
@@ -179,45 +268,100 @@ class JobManager:
                         self.requests.pop(job.request_id, None)
 
     def _force_kill(self, job_id: str) -> None:
-        if self.current == job_id and self.proc and self.proc.poll() is None:
-            self._append(self.jobs[job_id], "⏹ 15 秒没退出，强制结束")
-            self._signal(signal.SIGKILL)
+        with self.lock:
+            proc = self.procs.get(job_id) or (self.proc if self.current == job_id else None)
+            job = self.jobs.get(job_id)
+        if job and proc and proc.poll() is None:
+            self._append(job, "⏹ 15 秒没退出，强制结束")
+            self._signal_proc(proc, signal.SIGKILL)
 
-    def _signal(self, sig: int) -> None:
+    def _signal_proc(self, proc: subprocess.Popen | None, sig: int) -> None:
+        if proc is None:
+            return
         try:  # 整个进程组：图生视频引擎是 studio 的子进程，也要一起停
-            os.killpg(os.getpgid(self.proc.pid), sig)
+            os.killpg(os.getpgid(proc.pid), sig)
         except (ProcessLookupError, AttributeError):
             pass
 
+    def _signal(self, sig: int) -> None:
+        self._signal_proc(self.proc, sig)
+
     # ---------------------------------------------------------------- 查询
     def list(self, limit: int = 50, projects: set[str] | None = None) -> list[dict]:
-        jobs = (self.jobs[i] for i in reversed(self.order))
-        if projects is not None:
-            jobs = (job for job in jobs if job.project in projects)
-        from itertools import islice
-        return [job.public() for job in islice(jobs, max(0, min(limit, 500)))]
+        with self.lock:
+            jobs = (self.jobs[i] for i in reversed(self.order))
+            if projects is not None:
+                jobs = (job for job in jobs if job.project in projects)
+            from itertools import islice
+            return [job.public() for job in islice(jobs, max(0, min(limit, 500)))]
 
     def get(self, job_id: str) -> Job:
-        return self.jobs[job_id]
+        with self.lock:
+            return self.jobs[job_id]
 
     def active(self) -> dict | None:
         """正在跑的任务 + 排队数，给页面顶部的状态条用。"""
-        cur = self.jobs.get(self.current) if self.current else None
-        queued = sum(1 for j in self.jobs.values() if j.status == "queued")
-        return {"current": cur.public() if cur else None, "queued": queued}
+        with self.lock:
+            cur = self.jobs.get(self.current) if self.current else None
+            if cur is None:
+                cur = next((self.jobs[jid] for jid in self.procs if jid in self.jobs), None)
+            queued = sum(1 for j in self.jobs.values() if j.status == "queued")
+            running_count = sum(1 for j in self.jobs.values() if j.status == "running")
+            local_queued = sum(1 for j in self.jobs.values() if j.status == "queued" and j.queue == "local")
+            remote_queued = sum(1 for j in self.jobs.values() if j.status == "queued" and j.queue == "remote")
+            remote_running = sum(1 for j in self.jobs.values() if j.status == "running" and j.queue == "remote")
+            return {
+                "current": cur.public() if cur else None,
+                "queued": queued,
+                "running": running_count,
+                "local_queued": local_queued,
+                "remote_queued": remote_queued,
+                "remote_running": remote_running,
+                "remote_concurrency": self.remote_concurrency,
+            }
 
     # ---------------------------------------------------------------- 执行
     def _worker(self) -> None:
         while True:
             job_id = self.q.get()
-            job = self.jobs.get(job_id)
-            # 子进程也持有这把锁。引擎进程被杀时，重启后的队列会等旧子进程退出。
-            with (JOBS_DIR / ".worker.lock").open("a") as gate:
-                fcntl.flock(gate, fcntl.LOCK_EX)
-                if job:
-                    self._execute(job, gate.fileno())
+            try:
+                job = self.jobs.get(job_id)
+                # 子进程也持有这把锁。引擎进程被杀时，重启后的队列会等旧子进程退出。
+                with (JOBS_DIR / ".worker.lock").open("a") as gate:
+                    fcntl.flock(gate, fcntl.LOCK_EX)
+                    if job:
+                        self._execute(job, gate.fileno())
+            finally:
+                self.q.task_done()
 
-    def _execute(self, job: Job, lock_fd: int) -> None:
+    def _remote_worker(self) -> None:
+        while True:
+            job_id = self.remote_q.get()
+            job = self.jobs.get(job_id)
+            if not job:
+                self.remote_q.task_done()
+                continue
+            self.remote_semaphore.acquire()
+            try:
+                t = threading.Thread(
+                    target=self._run_remote_job,
+                    args=(job,),
+                    daemon=True,
+                    name=f"remote-job-{job.id[:8]}",
+                )
+                t.start()
+            except Exception:
+                self.remote_semaphore.release()
+                self.remote_q.task_done()
+
+    def _run_remote_job(self, job: Job) -> None:
+        try:
+            self._execute(job, None)
+        finally:
+            self.remote_semaphore.release()
+            self.remote_q.task_done()
+
+    def _execute(self, job: Job, lock_fd: int | None) -> None:
         env = {**os.environ, **job.media_env, "STUDIO_WEB_JOB": "1", "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
         job.media_env.clear()
         # Old queued web jobs may still have a retired cloud/auto selection.
@@ -226,20 +370,35 @@ class JobManager:
             env['STUDIO_QUICK_REFERENCE'] = str(self._quick_reference(job))
         args = job.argv[2:] if job.argv[:1] == ["--llm-mode"] else job.argv
         cmd = [self.python, "-m", "studio.cli", "--llm-mode", "local", *args]
+        proc: subprocess.Popen | None = None
         try:
             with self.lock:
                 if job.status != "queued":
                     return
                 job.status, job.started = "running", time.time()
-                self.current = job.id
+                if lock_fd is not None:
+                    self.current = job.id
                 self._persist(job)
                 self._append(job, "$ studio " + " ".join(job.argv))
-                self.proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                             stdin=subprocess.DEVNULL, start_new_session=True, bufsize=0,
-                                             pass_fds=(lock_fd,))
+                popen_kwargs: dict = dict(
+                    cwd=ROOT,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                    bufsize=0,
+                )
+                if lock_fd is not None:
+                    popen_kwargs["pass_fds"] = (lock_fd,)
+                proc = subprocess.Popen(cmd, **popen_kwargs)
+                self.procs[job.id] = proc
+                if lock_fd is not None:
+                    self.proc = proc
             buf = b""
+            assert proc.stdout is not None
             while True:  # 按字节读，\r（进度条刷新）和 \n 都算一行结束
-                chunk = self.proc.stdout.read(4096)
+                chunk = proc.stdout.read(4096)
                 if not chunk:
                     break
                 buf += chunk
@@ -249,42 +408,49 @@ class JobManager:
                     self._append(job, p.decode("utf-8", "replace"))
             if buf:
                 self._append(job, buf.decode("utf-8", "replace"))
-            job.returncode = self.proc.wait()
+            job.returncode = proc.wait()
         except Exception as e:  # 启动失败
             self._append(job, f"❌ 无法启动：{e}")
             job.returncode = -1
         with self.lock:
             job.status = "cancelled" if job.cancel_requested else ("succeeded" if job.returncode == 0 else "failed")
             job.finished = time.time()
+            if job.status == "failed":
+                job.error_kind, job.retryable = classify_failure(job.lines)
+            else:
+                job.error_kind, job.retryable = None, False
             self._clear_reference(job)
-            self.proc, self.current = None, None
+            self.procs.pop(job.id, None)
+            if self.current == job.id:
+                self.proc, self.current = None, None
             self._persist(job)
 
     def _append(self, job: Job, line: str) -> None:
         line = line.rstrip()
         if not line:
             return
-        # 进度条（tqdm）每次刷新都是一行，只保留最新那一行，避免刷屏
-        if job.lines and "%|" in line and "%|" in job.lines[-1]:
-            job.lines[-1] = line
-        else:
-            job.lines.append(line)
-            with open(JOBS_DIR / f"{job.id}.log", "a", encoding="utf-8") as f:
-                f.write(line + "\n")
-        if len(job.lines) > MAX_LINES:
-            del job.lines[: len(job.lines) - MAX_LINES]
-        ts = _TIMESTAMP.match(line)
-        if ts:  # 只看带时间戳的流水线日志，而且只看开头：「预览视频：……字幕是软字幕」不能算成字幕阶段
-            rest = line[ts.end():]
-            for key, stage in _STAGE_HINTS:
-                if rest.startswith(key):
-                    if stage != job.stage:
-                        job.progress = None  # 换了阶段，上一阶段的 [i/n] 不再适用
-                    job.stage = stage
-                    break
-        m = _PROGRESS.search(line)
-        if m:
-            job.progress = [int(m.group(1)), int(m.group(2))]
+        with self.lock:
+            # 进度条（tqdm）每次刷新都是一行，只保留最新那一行，避免刷屏
+            if job.lines and "%|" in line and "%|" in job.lines[-1]:
+                job.lines[-1] = line
+            else:
+                job.lines.append(line)
+                with open(JOBS_DIR / f"{job.id}.log", "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+            if len(job.lines) > MAX_LINES:
+                del job.lines[: len(job.lines) - MAX_LINES]
+            ts = _TIMESTAMP.match(line)
+            if ts:  # 只看带时间戳的流水线日志，而且只看开头：「预览视频：……字幕是软字幕」不能算成字幕阶段
+                rest = line[ts.end():]
+                for key, stage in _STAGE_HINTS:
+                    if rest.startswith(key):
+                        if stage != job.stage:
+                            job.progress = None  # 换了阶段，上一阶段的 [i/n] 不再适用
+                        job.stage = stage
+                        break
+            m = _PROGRESS.search(line)
+            if m:
+                job.progress = [int(m.group(1)), int(m.group(2))]
 
     # ---------------------------------------------------------------- 持久化
     def _persist(self, job: Job) -> None:
@@ -300,8 +466,15 @@ class JobManager:
                 d = json.loads(f.read_text(encoding="utf-8"))
             except Exception:
                 continue
-            job = Job(**{k: d.get(k) for k in ("id", "kind", "title", "argv", "project", "status", "created",
-                                               "started", "finished", "returncode", "progress", "stage", "request_id")})
+            queue_name = d.get("queue") or ("remote" if d.get("remote_media") else "local")
+            job = Job(
+                **{k: d.get(k) for k in ("id", "kind", "title", "argv", "project", "status", "created",
+                                           "started", "finished", "returncode", "progress", "stage", "request_id")},
+                remote_media=bool(d.get("remote_media", False)),
+                queue=queue_name if queue_name in ("local", "remote") else "local",
+                retryable=bool(d.get("retryable", False)),
+                error_kind=d.get("error_kind"),
+            )
             if job.status == "running" or (job.status == "queued" and d.get("remote_media")):
                 job.status, job.finished = "failed", time.time()
                 self._clear_reference(job)
@@ -313,7 +486,10 @@ class JobManager:
         self.order = sorted(self.jobs, key=lambda i: self.jobs[i].created)
         for job_id in self.order:
             if self.jobs[job_id].status == "queued":
-                self.q.put(job_id)
+                if self.jobs[job_id].queue == "remote":
+                    self.remote_q.put(job_id)
+                else:
+                    self.q.put(job_id)
 
     def load_lines(self, job: Job) -> None:
         with self.lock:

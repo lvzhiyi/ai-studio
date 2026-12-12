@@ -2,8 +2,10 @@ import { Alert, Modal, Popover } from 'antd';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { API_BASE, api, type CharacterProfile, type SceneAsset } from '../api';
 import { CardDelete } from '../components/CardDelete';
+import { OutfitPickerModal } from '../components/OutfitPickerModal';
 import { Empty, ErrorBox, Field, JobBadge, Loading } from '../components/ui';
-import { useAsync, useJobs, useToast } from '../hooks';
+import { go, href, useAsync, useJobs, useToast } from '../hooks';
+import { publishApi } from '../publish-api';
 import { vlogApi } from '../vlog-api';
 import {
   DANCE_MOTION_MODELS,
@@ -12,7 +14,6 @@ import {
   dancePoolApi,
   type DanceDetail,
   type DanceOrientation,
-  type DanceOutfitList,
   type DancePoolItem,
   type DancePoolPlatformFilterValue,
   type DanceProject,
@@ -71,6 +72,9 @@ export function DanceClone() {
               ← 返回项目列表
             </button>
           )}
+          <a className="btn" href={href('batches')}>
+            批量变体
+          </a>
           {view.kind !== 'pool' && (
             <button type="button" className="btn" onClick={() => setView({ kind: 'pool' })}>
               素材选材池
@@ -192,16 +196,15 @@ function DanceProjectList({
       {projects.error && <ErrorBox error={projects.error} onRetry={projects.reload} />}
 
       <div className="card stack">
-        <div className="row wrap" style={{ alignItems: 'flex-end', gap: '12px' }}>
-          <Field label="搜索项目">
+        <div className="filter-bar">
+          <Field size="md" label="搜索项目">
             <input
               value={query}
               placeholder="输入项目名或角色名…"
-              style={{ minWidth: 200 }}
               onChange={(e) => setQuery(e.target.value)}
             />
           </Field>
-          <Field label="出镜角色">
+          <Field size="sm" label="出镜角色">
             <select value={filterCharId} onChange={(e) => setFilterCharId(e.target.value)}>
               <option value="">全部角色</option>
               {roleOptions.map((r) => (
@@ -209,7 +212,7 @@ function DanceProjectList({
               ))}
             </select>
           </Field>
-          <Field label="常驻场景">
+          <Field size="sm" label="常驻场景">
             <select value={filterSceneId} onChange={(e) => setFilterSceneId(e.target.value)}>
               <option value="">全部场景</option>
               <option value="__none__">未绑定场景</option>
@@ -218,7 +221,7 @@ function DanceProjectList({
               ))}
             </select>
           </Field>
-          <Field label="参考视频">
+          <Field size="sm" label="参考视频">
             <select value={filterRef} onChange={(e) => setFilterRef(e.target.value as '' | 'ready' | 'pending')}>
               <option value="">全部状态</option>
               <option value="ready">已配参考视频</option>
@@ -379,7 +382,7 @@ function PoolVideoPicker({
 
   return (
     <div className="stack">
-      <div className="row wrap">
+      <div className="filter-bar">
         <DancePoolTypeFilter vlogOnly={vlogOnly} onChange={(vlog) => {
           setPreviewId(null);
           setVlogOnly(vlog);
@@ -555,8 +558,8 @@ function DanceCreateWorkspace({
             {submitting ? '创建并准备参考视频…' : '创建并进入复刻工作台'}
           </button>
         </div>
-        <div className="grid2">
-          <Field label="项目名称">
+        <div className="form-grid cols-3">
+          <Field size="full" label="项目名称">
             <input
               value={title}
               maxLength={80}
@@ -565,7 +568,7 @@ function DanceCreateWorkspace({
               onChange={(e) => setTitle(e.target.value)}
             />
           </Field>
-          <Field label="出镜角色">
+          <Field size="full" label="出镜角色">
             {rolesLoading && roles.length === 0 ? (
               <Loading text="读取角色…" />
             ) : (
@@ -576,7 +579,7 @@ function DanceCreateWorkspace({
               </select>
             )}
           </Field>
-          <Field label="常驻场景（选填）">
+          <Field size="full" label="常驻场景（选填）">
             <select value={sceneId} onChange={(e) => setSceneId(e.target.value)}>
               <option value="">不绑定特定场景</option>
               {scenes.map((sc) => (
@@ -1210,6 +1213,27 @@ function DanceWorkspace({
     }
   }
 
+  async function handleSendToPublishCenter() {
+    setBusyOp('send-publish');
+    try {
+      if (copyDirty) {
+        const updated = await danceApi.update(id, { publishCopy, publishCopyEn });
+        setDetail((cur) => (cur ? { ...cur, project: updated } : cur));
+        onUpdated();
+      }
+      const pack = await publishApi.createPack({
+        sourceKind: 'dance_clone',
+        projectId: id,
+      });
+      toast('已发送至发布中心', 'ok');
+      go('publish', 'pack', pack.id);
+    } catch (err) {
+      toast((err as Error).message, 'fail');
+    } finally {
+      setBusyOp(null);
+    }
+  }
+
   return (
     <div className="stack">
       {pollWarning && (
@@ -1230,15 +1254,22 @@ function DanceWorkspace({
             <h2>{project.title}</h2>
             <p className="muted small">出镜角色：{project.characterName}</p>
           </div>
-          <button type="button" className="btn" disabled={saving} onClick={() => void saveSettings()}>
-            {saving ? '保存中…' : '保存配置'}
-          </button>
+          <div className="row wrap">
+            {project.reference && (
+              <a className="btn" href={href('batches', 'new', 'dance_variants', id)}>
+                按此参考视频批量生成多角色变体
+              </a>
+            )}
+            <button type="button" className="btn" disabled={saving} onClick={() => void saveSettings()}>
+              {saving ? '保存中…' : '保存配置'}
+            </button>
+          </div>
         </div>
-        <div className="grid2">
-          <Field label="项目名称">
+        <div className="form-grid cols-3">
+          <Field size="full" label="项目名称">
             <input value={title} maxLength={80} onChange={(e) => setTitle(e.target.value)} />
           </Field>
-          <Field label="出镜角色">
+          <Field size="full" label="出镜角色">
             <select
               value={characterId}
               onChange={(e) => {
@@ -1263,7 +1294,7 @@ function DanceWorkspace({
               ))}
             </select>
           </Field>
-          <Field label="常驻场景（选填）">
+          <Field size="full" label="常驻场景（选填）">
             <select
               value={sceneId}
               onChange={(e) => {
@@ -1567,7 +1598,7 @@ function DanceWorkspace({
             />
           </button>
           <div className="stack" style={{ flex: 1, minWidth: 240 }}>
-            <Field label="补充提示词（选填）" hint="可补充表情、光照或细节微调；留空也会按勾选参考图自动合成">
+            <Field size="full" label="补充提示词（选填）" hint="可补充表情、光照或细节微调；留空也会按勾选参考图自动合成">
               <textarea
                 rows={3}
                 maxLength={1000}
@@ -1729,22 +1760,22 @@ function DanceWorkspace({
           <h3>3. 动作驱动生成（fal · Kling Motion Control）</h3>
           {jobStatuses.motionA && <JobBadge status={jobStatuses.motionA.status} />}
         </div>
-        <div className="row wrap">
-          <Field label="动作驱动模型">
+        <div className="form-row">
+          <Field size="md" label="动作驱动模型">
             <select value={motionModel} onChange={(e) => setMotionModel(e.target.value)}>
               {DANCE_MOTION_MODELS.map((m) => (
                 <option key={m.id} value={m.id}>{m.label}</option>
               ))}
             </select>
           </Field>
-          <Field label="角色朝向模式">
+          <Field size="md" label="角色朝向模式">
             <select value={orientation} onChange={(e) => setOrientation(e.target.value as DanceOrientation)}>
               <option value="video">跟随参考视频动作（最长 30s，适合全身舞）</option>
               <option value="image">保持首帧朝向（最长 10s）</option>
             </select>
           </Field>
         </div>
-        <Field label="动作/画质补充提示词（选填）">
+        <Field size="lg" label="动作/画质补充提示词（选填）">
           <input
             value={motionPrompt}
             maxLength={1000}
@@ -1795,7 +1826,7 @@ function DanceWorkspace({
           </div>
         </div>
 
-        <Field label="文案补充要求（选填）" hint="可指定口吻、平台风格或想带的话题方向">
+        <Field size="lg" label="文案补充要求（选填）" hint="可指定口吻、平台风格或想带的话题方向">
           <input
             value={publishHint}
             maxLength={300}
@@ -1804,8 +1835,8 @@ function DanceWorkspace({
           />
         </Field>
 
-        <div className="grid2">
-          <Field label="中文发布文案（抖音 / 小红书）" hint="导出时写入「发布文案-中文.txt」">
+        <div className="form-grid">
+          <Field size="full" label="中文发布文案（抖音 / 小红书）" hint="导出时写入「发布文案-中文.txt」">
             <textarea
               rows={5}
               maxLength={2000}
@@ -1814,7 +1845,7 @@ function DanceWorkspace({
               onChange={(e) => setPublishCopy(e.target.value)}
             />
           </Field>
-          <Field label="英文发布文案（TikTok / Reels）" hint="导出时写入「发布文案-英文.txt」">
+          <Field size="full" label="英文发布文案（TikTok / Reels）" hint="导出时写入「发布文案-英文.txt」">
             <textarea
               rows={5}
               maxLength={2000}
@@ -1866,176 +1897,16 @@ function DanceWorkspace({
           >
             {busyOp === 'export' ? '打包导出中…' : project.reference?.hasAudio ? '一键导出（视频 + 文案 + 音频）' : '一键导出（视频 + 中英文文案）'}
           </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={busyOp !== null || !hasMotionVideo}
+            onClick={() => void handleSendToPublishCenter()}
+          >
+            {busyOp === 'send-publish' ? '发送中…' : '发送到发布中心'}
+          </button>
         </div>
       </div>
     </div>
-  );
-}
-
-const OUTFIT_PAGE_SIZE = 36;
-
-function OutfitPickerModal({
-  open,
-  selectedId,
-  onSelect,
-  onClear,
-  onClose,
-}: {
-  open: boolean;
-  selectedId: string;
-  onSelect: (id: string) => void;
-  onClear: () => void;
-  onClose: () => void;
-}) {
-  const [category, setCategory] = useState('');
-  const [query, setQuery] = useState('');
-  const [offset, setOffset] = useState(0);
-  const [data, setData] = useState<DanceOutfitList | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    let alive = true;
-    const timer = setTimeout(() => {
-      setLoading(true);
-      setError(null);
-      void danceApi
-        .outfits({ category, q: query.trim(), offset, limit: OUTFIT_PAGE_SIZE })
-        .then((res) => {
-          if (alive) setData(res);
-        })
-        .catch((err) => {
-          if (alive) setError((err as Error).message);
-        })
-        .finally(() => {
-          if (alive) setLoading(false);
-        });
-    }, query ? 180 : 0);
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [open, category, query, offset]);
-
-  const totalCount = useMemo(
-    () => (data?.categories ?? []).reduce((sum, c) => sum + c.count, 0),
-    [data?.categories],
-  );
-  const totalPages = Math.max(1, Math.ceil((data?.total ?? 0) / OUTFIT_PAGE_SIZE));
-  const currentPage = Math.floor(offset / OUTFIT_PAGE_SIZE) + 1;
-
-  return (
-    <Modal
-      title="选择穿搭服装图"
-      open={open}
-      centered
-      footer={null}
-      onCancel={onClose}
-      width="min(92vw, 960px)"
-    >
-      <div className="stack" style={{ marginTop: 8 }}>
-        <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
-          <div className="dance-outfit-cats">
-            <button
-              type="button"
-              className={`btn small ${category === '' ? 'primary' : ''}`}
-              onClick={() => {
-                setCategory('');
-                setOffset(0);
-              }}
-            >
-              全部{totalCount > 0 ? ` (${totalCount})` : ''}
-            </button>
-            {(data?.categories ?? []).map((cat) => (
-              <button
-                key={cat.name}
-                type="button"
-                className={`btn small ${category === cat.name ? 'primary' : ''}`}
-                onClick={() => {
-                  setCategory(cat.name);
-                  setOffset(0);
-                }}
-              >
-                {cat.name} ({cat.count})
-              </button>
-            ))}
-          </div>
-          <input
-            value={query}
-            placeholder="搜索编号，如 SPR-001"
-            style={{ width: 200 }}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setOffset(0);
-            }}
-          />
-        </div>
-
-        {error && <ErrorBox error={error} />}
-        {loading && !data ? (
-          <Loading text="加载服装图库…" />
-        ) : data && data.items.length === 0 ? (
-          <Empty title="没有找到匹配的服装图">
-            <p className="muted">可以切换分类或清空搜索关键词。</p>
-          </Empty>
-        ) : (
-          <div className="dance-outfit-grid">
-            {(data?.items ?? []).map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className={`dance-outfit-card ${item.id === selectedId ? 'on' : ''}`}
-                onClick={() => onSelect(item.id)}
-              >
-                <img
-                  className="dance-outfit-thumb"
-                  src={danceApi.outfitImageUrl(item.id, true)}
-                  alt={item.name}
-                  loading="lazy"
-                />
-                <div className="dance-outfit-name" title={item.id}>
-                  {item.category} · {item.name}
-                </div>
-              </button>
-            ))}
-          </div>
-        )}
-
-        <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
-          <div className="row wrap" style={{ alignItems: 'center' }}>
-            <button
-              type="button"
-              className="btn small"
-              disabled={offset === 0 || loading}
-              onClick={() => setOffset((cur) => Math.max(0, cur - OUTFIT_PAGE_SIZE))}
-            >
-              上一页
-            </button>
-            <span className="muted small">
-              第 {currentPage} / {totalPages} 页（共 {data?.total ?? 0} 件）
-            </span>
-            <button
-              type="button"
-              className="btn small"
-              disabled={!data || offset + OUTFIT_PAGE_SIZE >= data.total || loading}
-              onClick={() => setOffset((cur) => cur + OUTFIT_PAGE_SIZE)}
-            >
-              下一页
-            </button>
-          </div>
-          <div className="row wrap">
-            {selectedId && (
-              <button type="button" className="btn small" onClick={onClear}>
-                不使用服装参考图
-              </button>
-            )}
-            <button type="button" className="btn small" onClick={onClose}>
-              关闭
-            </button>
-          </div>
-        </div>
-      </div>
-    </Modal>
   );
 }

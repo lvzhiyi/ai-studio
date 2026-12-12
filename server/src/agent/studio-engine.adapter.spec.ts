@@ -227,7 +227,7 @@ describe('StudioEngineAdapter', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('任务响应不是 JSON 时拒绝', async () => {
+  it('任务响应不是 JSON 时拒绝，429 视为瞬态不可用并透传 retryable 字段', async () => {
     fetchMock
       .mockResolvedValueOnce(json([]))
       .mockResolvedValueOnce(json({}, 201))
@@ -236,5 +236,17 @@ describe('StudioEngineAdapter', () => {
     await expect(
       adapter().handoff({ file: 'agent-draft', title: '雨夜', storyboard, step: 'cast' }, new AbortController().signal),
     ).rejects.toEqual(new EngineError('engine_rejected'));
+
+    fetchMock.mockResolvedValueOnce(json({ error: 'too many requests' }, 429));
+    await expect(
+      adapter().previewStatus('job-429', new AbortController().signal),
+    ).rejects.toEqual(new EngineError('engine_unavailable'));
+
+    fetchMock.mockResolvedValueOnce(json({
+      id: 'job-r', status: 'failed', stage: '图生视频', progress: [0, 1], retryable: true, error_kind: 'rate_limit',
+    }));
+    await expect(adapter().previewStatus('job-r', new AbortController().signal)).resolves.toEqual({
+      id: 'job-r', status: 'failed', stage: '图生视频', progress: [0, 1], retryable: true, errorKind: 'rate_limit',
+    });
   });
 });

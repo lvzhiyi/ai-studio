@@ -1,20 +1,68 @@
-import { Body, Controller, Delete, Get, Header, Param, Post, Put, Req, UseGuards } from '@nestjs/common';
+import { LlmService } from './llm.service';
+import { ChatGPT } from './chatgpt';
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Header,
+  Param,
+  Post,
+  Put,
+  Req,
+  UseGuards,
+} from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
-import { SessionGuard, type StudioRequest } from '../auth/session';
+import { managedMode, SessionGuard, type StudioRequest } from '../auth/session';
 import { ModelSettings, modelOwner } from './model-settings';
 
 @Controller('api/models')
 @UseGuards(SessionGuard)
 @Throttle({ default: { limit: 60, ttl: 60_000 } })
 export class ModelsController {
-  constructor(private readonly models: ModelSettings) {}
+  constructor(
+    private readonly models: ModelSettings,
+    private readonly plans: ChatGPT,
+    private readonly llm: LlmService,
+  ) {}
+
+  @Post('login')
+  @Header('Cache-Control', 'no-store')
+  login(@Body() body: { id?: string }) {
+    return this.plans.login(body?.id);
+  }
+
+  @Post(':id/:action')
+  async action(
+    @Req() req: StudioRequest,
+    @Param('id') id: string,
+    @Param('action') action: string,
+    @Body() body: { model?: string },
+  ) {
+    const owner = modelOwner(req.studioUser);
+    if (action === 'test') await this.llm.testProfile(owner, id);
+    else {
+      if (managedMode()) throw new BadRequestException('仅支持本机账号');
+      if (action === 'logout') await this.plans.logout(id);
+      else if (action === 'refresh') await this.plans.session(id, true);
+      else if (action === 'model' && body?.model)
+        this.models.savePlan(this.models.registration(id), id, undefined, body.model);
+      else throw new BadRequestException();
+    }
+    return this.models.view(owner);
+  }
 
   @Get()
   @Header('Cache-Control', 'no-store')
-  view(@Req() req: StudioRequest) { return this.models.view(modelOwner(req.studioUser)); }
+  view(@Req() req: StudioRequest) {
+    return this.models.view(modelOwner(req.studioUser));
+  }
 
   @Post()
-  add(@Req() req: StudioRequest, @Body() body: unknown) { return this.models.add(modelOwner(req.studioUser), body); }
+  add(@Req() req: StudioRequest, @Body() body: unknown) {
+    return this.models.add(modelOwner(req.studioUser), body);
+  }
 
   @Put('active/:kind')
   select(@Req() req: StudioRequest, @Param('kind') kind: string, @Body() body: { id?: unknown }) {
@@ -22,5 +70,7 @@ export class ModelsController {
   }
 
   @Delete(':id')
-  remove(@Req() req: StudioRequest, @Param('id') id: string) { return this.models.remove(modelOwner(req.studioUser), id); }
+  remove(@Req() req: StudioRequest, @Param('id') id: string) {
+    return this.models.remove(modelOwner(req.studioUser), id);
+  }
 }

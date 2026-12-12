@@ -10,7 +10,7 @@ import {
   type DancePoolVerdict,
   type DanceProject,
 } from '../dance-api';
-import { useAsync, useToast } from '../hooks';
+import { href, useAsync, useToast } from '../hooks';
 
 interface DancePoolPanelProps {
   onPromoted: (project: DanceProject) => void;
@@ -264,7 +264,7 @@ export function DancePoolPanel({ onPromoted, onOpenProject }: DancePoolPanelProp
           <p className="muted small">
             支持多选 MP4 / MOV / WebM（单个 ≤ 30 MB）。自动检测竖屏比例、切镜次数、暗帧闪切和人脸清晰度。
           </p>
-          <Field label="原帖链接（选填）">
+          <Field size="full" label="原帖链接（选填）">
             <input
               type="url"
               placeholder="贴入抖音、TikTok 或 Instagram 作品链接，记录来源平台"
@@ -296,7 +296,7 @@ export function DancePoolPanel({ onPromoted, onOpenProject }: DancePoolPanelProp
         </div>
       </div>
 
-      <div className="row wrap">
+      <div className="filter-bar">
         {([
           ['all', '全部'],
           ['pass', '推荐复刻'],
@@ -434,6 +434,9 @@ export function DancePoolPanel({ onPromoted, onOpenProject }: DancePoolPanelProp
                             打开已建项目
                           </button>
                         )}
+                        <a className="btn small" href={href('batches', 'new', 'dance_variants_pool', item.id)}>
+                          批量变体
+                        </a>
                       </div>
                       <button
                         type="button"

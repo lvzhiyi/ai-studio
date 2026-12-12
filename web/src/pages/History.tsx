@@ -20,13 +20,13 @@ export function History() {
   return (
     <div className="stack">
       <div className="page-head"><h1>运行历史</h1><span className="muted small">只有同一条命令的运行互相比较才有意义（跑的内容一样）。</span></div>
-      <div className="row wrap filters">
-        <Field label="项目">
+      <div className="filter-bar">
+        <Field size="md" label="项目">
           <select value={project} onChange={(e) => setProject(e.target.value)}>
             <option value="">全部</option>{projects.map((p) => <option key={p}>{p}</option>)}
           </select>
         </Field>
-        <Field label="命令包含"><input value={command} onChange={(e) => setCommand(e.target.value)} placeholder="--only images" /></Field>
+        <Field size="md" label="命令包含"><input value={command} onChange={(e) => setCommand(e.target.value)} placeholder="--only images" /></Field>
       </div>
       <section className="card"><h2>各阶段耗时（最近 {bars.length} 次）</h2><StackedBars bars={bars} height={260} /></section>
       <section className="card">

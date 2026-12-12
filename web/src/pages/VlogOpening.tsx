@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Modal } from 'antd';
+import { Field } from '../components/ui';
 import { vlogApi, type Episode, type Opening } from '../vlog-api';
 
 export function VlogOpening({ project, episode, disabled }: { project: string; episode: Episode; disabled: boolean }) {
@@ -33,7 +34,7 @@ export function VlogOpening({ project, episode, disabled }: { project: string; e
     <legend>开场画面（可选）</legend>
     <div className="vlog-beat-columns">
     <div className="stack">
-      <label>首帧提示词<textarea value={prompt} rows={6} maxLength={4000} onChange={e => setDraft(e.target.value)} /></label>
+      <Field size="full" label="首帧提示词"><textarea value={prompt} rows={6} maxLength={4000} onChange={e => setDraft(e.target.value)} /></Field>
       <div><button type="button" className="btn" disabled={!prompt.trim()} onClick={() => void apply(() => vlogApi.saveOpening(project, episode.id, prompt, false))}>保存提示词</button></div>
     </div>
     <div className="stack vlog-beat-media"><strong>首帧预览</strong>

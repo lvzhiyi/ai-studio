@@ -56,11 +56,11 @@ export function Scripts({ selected }: { selected?: string }) {
           )}
         </section>
         <section className="card grow">
-          <div className="row wrap">
-            <Field label="剧本名" hint="拆出来的分镜表叫 <剧本名>.json">
+          <div className="form-row">
+            <Field size="md" label="剧本名" hint="拆出来的分镜表叫 <剧本名>.json">
               <input value={name} onChange={(e) => { setName(e.target.value); setDirty(true); }} placeholder="ep01" />
             </Field>
-            <Field label="最多几个镜头"><input type="number" min={2} max={40} value={maxShots} onChange={(e) => setMaxShots(+e.target.value)} /></Field>
+            <Field size="xs" label="最多几个镜头"><input type="number" min={2} max={40} value={maxShots} onChange={(e) => setMaxShots(+e.target.value)} /></Field>
           </div>
           <textarea className="script-editor" value={text} onChange={(e) => { setText(e.target.value); setDirty(true); }}
             placeholder={"把故事或剧本粘贴到这里。\n\n例：雨夜，林夏从地铁站出来，总觉得有人跟着她……"} />

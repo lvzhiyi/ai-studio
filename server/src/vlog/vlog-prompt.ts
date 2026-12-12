@@ -27,7 +27,16 @@ export const BEAT_TYPES = ['selfie', 'pov', 'third_person', 'closeup'] as const;
 export const SEGMENT_MODES: readonly SegmentMode[] = ['auto', 'single', 'standard'];
 export const BEAT_TRANSITIONS: readonly BeatTransition[] = ['cut', 'continue', 'pov_switch', 'time_jump'];
 export const SUBJECT_TYPES: readonly SubjectType[] = ['human', 'animal', 'object'];
-export const TARGET_PLATFORMS: readonly TargetPlatform[] = ['douyin', 'tiktok', 'instagram'];
+export const TARGET_PLATFORMS: readonly TargetPlatform[] = [
+  'channels_video',
+  'douyin',
+  'xiaohongshu',
+  'kuaishou',
+  'bilibili',
+  'tiktok',
+  'youtube_shorts',
+  'instagram',
+];
 export const CHANNEL_LANGUAGES: readonly ChannelLanguage[] = ['zh', 'en'];
 export const CHANNEL_STATUSES: readonly ChannelStatus[] = ['incubating', 'active', 'paused'];
 export const SAFE_ZONE_PRESETS: readonly SafeZonePreset[] = ['universal', 'douyin', 'tiktok', 'instagram'];
@@ -119,7 +128,10 @@ export function beatTransitionOf(value: unknown, fallback: BeatTransition = 'cut
 }
 
 export function defaultPackaging(platforms?: TargetPlatform[], _language?: ChannelLanguage): PackagingConfig {
-  const safeZone: SafeZonePreset = platforms?.length === 1 ? platforms[0] : 'universal';
+  const first = platforms?.length === 1 ? platforms[0] : undefined;
+  const safeZone: SafeZonePreset = first && (SAFE_ZONE_PRESETS as readonly string[]).includes(first)
+    ? (first as SafeZonePreset)
+    : 'universal';
   return {
     hardSubtitles: true,
     safeZone,
@@ -794,7 +806,7 @@ export function analyzeTrendsSystemPrompt(language: ChannelLanguage, preferredSu
   const langNote = language === 'en'
     ? '频道内容语言为英文（language="en"）：firstEpisode 的 title、story、caption 用自然地道英文撰写，hashtags 用英文标签。'
     : '频道内容语言为中文（language="zh"）：firstEpisode 的 title、story、caption 用自然口语中文撰写，hashtags 用中文标签。';
-  return `你是短视频内容孵化策划师，熟悉抖音、TikTok 与 Instagram Reels 生态。
+  return `你是短视频内容孵化策划师，熟悉微信视频号、抖音、小红书、快手、B站、TikTok、YouTube Shorts 与 Instagram Reels 生态。
 根据用户提供的近期热点关键词、平台特性与目标语言，策划 3 个可执行、适合 AI 连续生成的 Vlog 视频号孵化提案。
 重点评估 AI 一致性可行性：单主体、日常高频场景、强情绪或治愈/猎奇反差钩子优先。
 ${subjectNote}${langNote}

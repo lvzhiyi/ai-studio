@@ -235,3 +235,165 @@ class PackagingTest(unittest.TestCase):
                 kind, argv, _, _ = web_app.build_job({"kind": "vlog-variant", "file": sb_name, "options": {"language": "en"}})
                 self.assertEqual(kind, "vlog-variant")
                 self.assertIn("--vlog-variant", argv)
+
+    def test_adapt_cover_all_five_ratios_and_safe_bounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 统一底色，便于直接检查安全区边界外是否被文字/角标污染
+            src_img = root / "base.png"
+            base_color = (30, 80, 120)
+            Image.new("RGB", (1080, 1920), base_color).save(src_img, format="PNG")
+
+            expected_ratios = {
+                "6:7": (1080, 1260),
+                "3:4": (1080, 1440),
+                "16:9": (1920, 1080),
+                "4:3": (1200, 900),
+                "9:16": (1080, 1920),
+            }
+            for ratio, (exp_w, exp_h) in expected_ratios.items():
+                out_png = root / f"cover_{ratio.replace(':', 'x')}.png"
+                meta = packaging.adapt_cover(
+                    src_img,
+                    out_png,
+                    ratio=ratio,
+                    cover_title="这是一个用于测试多比例封面安全区绝对不溢出的较长标题",
+                    cover_subtitle="这是一个可能会很长的副标题角标测试",
+                    language="zh",
+                )
+                self.assertEqual((meta["width"], meta["height"]), (exp_w, exp_h))
+                self.assertEqual(meta["ratio"], ratio)
+                with Image.open(out_png) as img:
+                    self.assertEqual(img.size, (exp_w, exp_h))
+                    arr = np.asarray(img.convert("RGB"), dtype=np.int16)
+
+                # 左右安全边距内不允许出现亮色文字或黄色角标像素（RGB 最大通道远高于暗角后的底色）
+                safe_x = max(48, int(exp_w * 0.078))
+                left_margin = arr[:, : safe_x - 2]
+                right_margin = arr[:, exp_w - safe_x + 2 :]
+                # 暗角只会让底色变暗，若文字/角标溢出则会明显提亮超过底色 (30, 80, 120)
+                self.assertLessEqual(int(left_margin[:, :, 0].max()), 45, f"{ratio} left margin overflow")
+                self.assertLessEqual(int(right_margin[:, :, 0].max()), 45, f"{ratio} right margin overflow")
+
+                # 底部安全区外同样不允许出现亮色文字
+                bottom_y = int(exp_h * (0.79 if ratio == "9:16" else 0.87 if ratio in ("3:4", "6:7") else 0.90))
+                bottom_margin = arr[bottom_y:, :]
+                self.assertLessEqual(int(bottom_margin[:, :, 0].max()), 45, f"{ratio} bottom margin overflow")
+
+            # 验证 fit='contain' 保留原图比例并用深色留白填充
+            wide_img = root / "wide.png"
+            Image.new("RGB", (1600, 900), (180, 90, 40)).save(wide_img, format="PNG")
+            contain_out = root / "cover_contain.png"
+            meta_c = packaging.adapt_cover(
+                wide_img,
+                contain_out,
+                ratio="3:4",
+                cover_title="留白模式测试",
+                fit="contain",
+            )
+            self.assertEqual((meta_c["width"], meta_c["height"]), (1080, 1440))
+            with Image.open(contain_out) as cimg:
+                carr = np.asarray(cimg.convert("RGB"))
+                # 顶部留白区应接近深色背景 (14, 16, 22) 而非拉伸原图橙红色 (180, 90, 40)
+                self.assertLess(int(carr[10, 540, 0]), 40)
+
+    def test_probe_check_transcode_bundle_and_http_routes(self):
+        if not video.has_ffmpeg():
+            self.skipTest("ffmpeg not available")
+        from starlette.testclient import TestClient
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_root = root / "output"
+            src_dir = out_root / "agent" / "agent-run-11111111-1111-4111-8111-111111111111"
+            src_dir.mkdir(parents=True)
+
+            img = src_dir / "cover.png"
+            Image.new("RGB", (720, 1280), (40, 70, 110)).save(img, format="PNG")
+            aud = root / "line.wav"
+            _make_wav(aud, seconds=1.5)
+            src_mp4 = src_dir / "preview.mp4"
+            video.make_clip(img, aud, 1.8, src_mp4, {"width": 720, "height": 1280, "fps": 24})
+
+            probed = packaging.probe_media(src_mp4)
+            self.assertEqual(probed["kind"], "video")
+            self.assertEqual((probed["width"], probed["height"]), (720, 1280))
+
+            check = packaging.check_video_spec(
+                src_mp4,
+                {"width": 1080, "height": 1920, "minDurationSec": 3.0},
+            )
+            self.assertFalse(check["passed"])
+            self.assertTrue(check["needsTranscode"])
+            self.assertTrue(any("时长" in item for item in check["issues"]))
+
+            out_mp4 = out_root / "_publish" / "pack-1" / "video_1080x1920.mp4"
+            transcoded = packaging.transcode_video_spec(
+                src_mp4,
+                out_mp4,
+                {"width": 1080, "height": 1920, "fps": 30, "maxBitrateKbps": 4000, "audioSampleRate": 48000},
+            )
+            self.assertEqual((transcoded["width"], transcoded["height"]), (1080, 1920))
+            self.assertEqual(transcoded["audioSampleRate"], 48000)
+
+            with (
+                patch.object(packaging, "ROOT", root),
+                patch.object(projects, "ROOT", root),
+                patch.object(projects, "OUTPUT", out_root),
+                patch.object(web_app, "ROOT", root),
+            ):
+                client = TestClient(web_app.create_app())
+                rel_video = "agent/agent-run-11111111-1111-4111-8111-111111111111/preview.mp4"
+
+                r_probe = client.post("/api/media/probe", json={"sourceRelPath": rel_video})
+                self.assertEqual(r_probe.status_code, 200)
+                self.assertEqual(r_probe.json()["width"], 720)
+
+                r_cover = client.post(
+                    "/api/media/adapt-cover",
+                    json={
+                        "sourceRelPath": rel_video,
+                        "outputRelPath": "_publish/pack-1/channels_video/cover_6x7.png",
+                        "ratio": "6:7",
+                        "coverTitle": "视频号封面测试",
+                        "coverSubtitle": "日常切片",
+                    },
+                )
+                self.assertEqual(r_cover.status_code, 200)
+                body = r_cover.json()
+                self.assertEqual((body["width"], body["height"]), (1080, 1260))
+                self.assertTrue((out_root / "_publish" / "pack-1" / "channels_video" / "cover_6x7.png").is_file())
+
+                r_bundle = client.post(
+                    "/api/media/bundle",
+                    json={
+                        "bundleRelDir": "_publish/pack-1/bundle",
+                        "manifest": {"packId": "pack-1", "title": "测试包"},
+                        "masterVideoRelPath": rel_video,
+                        "targets": [
+                            {
+                                "dirName": "01-微信视频号",
+                                "copyText": "【短标题】测试标题够六个字",
+                                "coverRelPath": "_publish/pack-1/channels_video/cover_6x7.png",
+                                "coverFileName": "封面_6x7_1080x1260.png",
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(r_bundle.status_code, 200)
+                files = r_bundle.json()["files"]
+                arc_paths = {f["arcPath"] for f in files}
+                self.assertIn("manifest.json", arc_paths)
+                self.assertIn("00-母版视频.mp4", arc_paths)
+                self.assertIn("01-微信视频号/发布文案.txt", arc_paths)
+                self.assertIn("01-微信视频号/封面_6x7_1080x1260.png", arc_paths)
+
+                r_bad = client.post(
+                    "/api/media/adapt-cover",
+                    json={
+                        "sourceRelPath": "../secret.png",
+                        "outputRelPath": "_publish/pack-1/bad.png",
+                        "ratio": "6:7",
+                    },
+                )
+                self.assertEqual(r_bad.status_code, 400)

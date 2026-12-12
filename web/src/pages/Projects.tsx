@@ -83,9 +83,9 @@ function NewStoryboard({ onDone }: { onDone: () => void }) {
   };
   return (
     <section className="card">
-      <div className="row wrap">
-        <Field label="文件名" hint="英文或中文，不用写 .json"><input value={file} onChange={(e) => setFile(e.target.value)} placeholder="ep01" /></Field>
-        <Field label="标题" hint="输出文件夹按标题命名"><input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="第一集-雨夜" /></Field>
+      <div className="form-row">
+        <Field size="md" label="文件名" hint="英文或中文，不用写 .json"><input value={file} onChange={(e) => setFile(e.target.value)} placeholder="ep01" /></Field>
+        <Field size="md" label="标题" hint="输出文件夹按标题命名"><input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="第一集-雨夜" /></Field>
         <button className="btn primary" disabled={!file.trim()} onClick={submit}>创建并编辑</button>
       </div>
     </section>

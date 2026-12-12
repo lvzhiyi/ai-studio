@@ -165,7 +165,7 @@ export class VlogController implements OnModuleInit, OnModuleDestroy {
       `${rules}
 根据角色资料、记忆、灵感和可用场景，写三个不同的日常小故事。每个故事给出简短标题，以及主角用第一人称讲的起因、经过和收尾，拍成约 10–25 秒的精简竖屏 Vlog（聚焦 1 个核心瞬间或 1–3 个自然转场，不注水）。此步只写故事，不拆节拍。灵感为空时从角色自己的生活出发。
 若指定场景，三个故事都在该场景发生，并填写它的 ID。否则可从可用场景中各选一个，找不到合适资产就填 null。只输出 JSON 对象 {"stories":[{"title":"标题（最多80字）","story":"第一人称故事（最多600字）","sceneId":"场景ID或null"}]}，stories 必须正好有三项。`,
-      { inspiration, ...vlogContext(character, diary, project.channel), scene, scenes }, owner,
+      { inspiration, ...vlogContext(character, diary, project.channel), scene, scenes }, owner, { projectId: id },
     );
     if (!stream) throw new BadGatewayException('请先配置 Vlog 文本模型');
     const stories = await readModel(stream, '模型未返回三个可用的故事，请重试', (draft) =>
@@ -238,7 +238,7 @@ export class VlogController implements OnModuleInit, OnModuleDestroy {
       const maxClipSec = this.models.videoMaxDuration(owner);
       const stream = this.vlogStream(
         buildEpisodeSystemPrompt(subjectType, project.channel, segmentMode, maxClipSec),
-        { topic: requested, story, ...vlogContext(character, diary, project.channel), scene }, owner,
+        { topic: requested, story, ...vlogContext(character, diary, project.channel), scene }, owner, { projectId: id },
       );
       if (!stream && story) throw new BadGatewayException('请先配置 Vlog 文本模型');
       const draft = stream
@@ -270,12 +270,12 @@ export class VlogController implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private vlogStream(rules: string, context: object, owner: string) {
+  private vlogStream(rules: string, context: object, owner: string, costContext?: { projectId?: string; episodeId?: string }) {
     try {
       return this.llm.streamVlog([
         { role: 'system', content: rules },
         { role: 'user', content: JSON.stringify(context) },
-      ], AbortSignal.timeout(90_000), owner);
+      ], AbortSignal.timeout(90_000), owner, costContext);
     } catch (error) {
       if (error instanceof UpstreamError && error.status === 503) throw new BadGatewayException('Vlog 文本模型不可用');
       throw error;
@@ -585,10 +585,17 @@ export class VlogController implements OnModuleInit, OnModuleDestroy {
     const owner = scopeOf(req);
     const fields = record(body);
     const revision = index(fields.revision);
+    const onlyFailed = fields.onlyFailed === true;
     const episode = this.store.renderEpisode(owner, id, episodeId);
     if (revision !== episode.revision) throw new ConflictException('节拍已更新，请刷新后再生成');
     const jobs = [];
     for (let shot = 1; shot <= episode.beats.length; shot++) {
+      if (onlyFailed) {
+        const existing = await this.taskStatus(episode.render?.shots[shot]);
+        if (!existing || !['failed', 'cancelled'].includes(existing.status)) {
+          continue;
+        }
+      }
       jobs.push(await this.submitRender(owner, id, episodeId, shot, revision, false));
     }
     return { jobs };
@@ -599,7 +606,8 @@ export class VlogController implements OnModuleInit, OnModuleDestroy {
     const owner = scopeOf(req);
     const fields = body === undefined ? {} : record(body);
     const webhookUrl = validateWebhookUrl(fields.webhookUrl);
-    return this.autopilot.start({ owner, projectId: id, episodeId, webhookUrl });
+    const retryFailedOnly = fields.retryFailedOnly !== false;
+    return this.autopilot.start({ owner, projectId: id, episodeId, webhookUrl, retryFailedOnly });
   }
 
   private async submitRender(owner: string, id: string, episodeId: string, shot: number | null, revision: number, redo: boolean) {

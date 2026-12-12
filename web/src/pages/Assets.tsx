@@ -153,31 +153,31 @@ function PresetForm({ item, label, onSaved, reload }: {
         onSaved(saved);
       });
     }}>
-      <Field label={`${label}名称`}><input required maxLength={80} value={name} onChange={(e) => setName(e.target.value)} /></Field>
-      {label === "场景" ? <Field label="场景描述" hint="描述地点、布景与光线。用于生成场景图，也会添加到镜头的出图描述。">
+      <Field size="md" label={`${label}名称`}><input required maxLength={80} value={name} onChange={(e) => setName(e.target.value)} /></Field>
+      {label === "场景" ? <Field size="full" label="场景描述" hint="描述地点、布景与光线。用于生成场景图，也会添加到镜头的出图描述。">
         <textarea required maxLength={2000} rows={4} value={description} onChange={(e) => setDescription(e.target.value)} />
       </Field> : <div className="stack">
         <Field label="音色类型">
           <div className="row wrap">
-            <label><input type="radio" name="voice-mode" checked={mode === "builtin"} onChange={() => setMode("builtin")} /> 内置音色（9 个）</label>
-            <label><input type="radio" name="voice-mode" checked={mode === "clone"} onChange={() => {
+            <label className="check-opt"><input type="radio" name="voice-mode" checked={mode === "builtin"} onChange={() => setMode("builtin")} /> 内置音色（9 个）</label>
+            <label className="check-opt"><input type="radio" name="voice-mode" checked={mode === "clone"} onChange={() => {
               setMode("clone");
               if (!refText.trim()) setRefText(SAMPLE_DESIGN_TEXT.chinese);
             }} /> 自定义音色（声音克隆 / 捏音色）</label>
           </div>
         </Field>
-        {mode === "builtin" ? <div className="row wrap">
-          <Field label="基础音色"><select required value={tone} onChange={(e) => setTone(e.target.value)}>
+        {mode === "builtin" ? <div className="form-row">
+          <Field size="md" label="基础音色"><select required value={tone} onChange={(e) => setTone(e.target.value)}>
             <option value="">请选择</option>
             {tone && !VOICES.includes(tone) && <option value={tone}>{tone}</option>}
             {VOICE_OPTIONS.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}
           </select></Field>
-          <Field label="语气"><input maxLength={300} value={emotion} onChange={(e) => setEmotion(e.target.value)} placeholder="例如：平静、放慢语速" /></Field>
+          <Field size="md" label="语气"><input maxLength={300} value={emotion} onChange={(e) => setEmotion(e.target.value)} placeholder="例如：平静、放慢语速" /></Field>
         </div> : <div className="stack">
-          <Field label="音色描述（用于 AI 捏音色，上传录音可留空）" hint="描述性别、年龄、音质、语速或风格，例如：低沉磁性的中年男声，语速沉稳克制">
+          <Field size="full" label="音色描述（用于 AI 捏音色，上传录音可留空）" hint="描述性别、年龄、音质、语速或风格，例如：低沉磁性的中年男声，语速沉稳克制">
             <textarea maxLength={600} rows={2} value={designPrompt} onChange={(e) => setDesignPrompt(e.target.value)} placeholder="例如：温柔清亮的年轻女声，带一点叙事感，语速自然" />
           </Field>
-          <Field label="参考音频对应文本" hint="克隆时用于对齐发音；与下方参考音频说的内容保持一致">
+          <Field size="full" label="参考音频对应文本" hint="克隆时用于对齐发音；与下方参考音频说的内容保持一致">
             <textarea required maxLength={500} rows={2} value={refText} onChange={(e) => setRefText(e.target.value)} placeholder="请输入参考音频里说话的文字" />
           </Field>
           <div className="row wrap">
@@ -200,7 +200,7 @@ function PresetForm({ item, label, onSaved, reload }: {
         setJob({ id: result.id, kind: "scene" });
         setStatus("已提交");
       })}>{scene?.image ? "按描述重新生成" : "按描述生成场景图"}</button></div>
-      <Field label={scene?.image ? "上传图片替换" : "直接上传场景图"} hint="选图后直接保存。支持 PNG、JPEG、WebP，最大 5 MB。">
+      <Field size="md" label={scene?.image ? "上传图片替换" : "直接上传场景图"} hint="选图后直接保存。支持 PNG、JPEG、WebP，最大 5 MB。">
         <input type="file" accept="image/png,image/jpeg,image/webp" disabled={!scene || busy || !!job} onChange={(event) => {
           const file = event.currentTarget.files?.[0];
           event.currentTarget.value = "";
@@ -214,14 +214,14 @@ function PresetForm({ item, label, onSaved, reload }: {
     {label === "音色" && mode === "clone" && <div className="stack tight">
       <h3>参考干声</h3>
       <p className="muted small">{voice ? "按音色描述自动捏一条干声，或上传 1–30 秒清晰人声（自动标准化为 24kHz 单声道）。" : "先保存音色资料，再生成或上传参考音频。"}</p>
-      <div className="row wrap">
-        <Field label="生成语种">
+      <div className="form-row">
+        <Field size="xs" label="生成语种">
           <select value={designLang} disabled={!voice || busy || !!job} onChange={(e) => setDesignLang(e.target.value as "chinese" | "english")}>
             <option value="chinese">中文</option>
             <option value="english">英文</option>
           </select>
         </Field>
-        <div style={{ alignSelf: "flex-end" }}>
+        <div>
           <button type="button" className="btn" disabled={!voice || dirty || busy || !!job || !designPrompt.trim()} onClick={() => void run(async () => {
             if (!voice) return;
             const result = await api.designVoiceReference(voice.id, {
@@ -234,7 +234,7 @@ function PresetForm({ item, label, onSaved, reload }: {
           })}>{voice?.ref_audio ? "按描述重新捏音色" : "按描述生成参考音"}</button>
         </div>
       </div>
-      <Field label={voice?.ref_audio ? "上传音频替换参考干声" : "上传参考音频"} hint="选文件后自动转码保存。支持 WAV、MP3、M4A、FLAC、OGG，1–30 秒，最大 10 MB。">
+      <Field size="md" label={voice?.ref_audio ? "上传音频替换参考干声" : "上传参考音频"} hint="选文件后自动转码保存。支持 WAV、MP3、M4A、FLAC、OGG，1–30 秒，最大 10 MB。">
         <input type="file" accept="audio/wav,audio/mpeg,audio/mp4,audio/x-m4a,audio/flac,audio/ogg,audio/webm,.wav,.mp3,.m4a,.flac,.ogg,.webm"
           disabled={!voice || dirty || busy || !!job} onChange={(event) => {
             const file = event.currentTarget.files?.[0];
@@ -252,7 +252,7 @@ function PresetForm({ item, label, onSaved, reload }: {
     </div>}
     {label === "音色" && <div className="stack tight">
       <h3>旁白试听</h3>
-      <Field label="试听文本"><textarea maxLength={500} rows={2} value={line} onChange={(e) => setLine(e.target.value)} /></Field>
+      <Field size="lg" label="试听文本"><textarea maxLength={500} rows={2} value={line} onChange={(e) => setLine(e.target.value)} /></Field>
       <div><button className="btn" disabled={!voice || dirty || busy || !!job || !line.trim() || !cloneReady} onClick={() => void run(async () => {
         if (!voice) return;
         const result = await api.generateVoiceSample(voice.id, line);

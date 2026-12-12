@@ -107,3 +107,7 @@ high_quality = true        # 远端输出 48kHz 高保真
 engine_dir = "~/ai-engines/seed-vc"
 diffusion_steps = 25
 timeout_sec = 300
+
+# 任务队列并发控制
+[queue]
+remote_concurrency = 3     # 远端云 API 有界并发上限（也可通过环境变量 STUDIO_REMOTE_CONCURRENCY 覆盖）

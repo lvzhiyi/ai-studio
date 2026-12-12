@@ -1,7 +1,10 @@
-import { BadGatewayException, BadRequestException, Body, Controller, Headers, NotFoundException, Param, Post, Req, Res } from '@nestjs/common';
+import {ChatGPT} from './chatgpt';
+import { BadGatewayException, BadRequestException, Body, Controller, Headers, HttpException, NotFoundException, Optional, Param, Post, Req, Res } from '@nestjs/common';
 import { SkipThrottle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
 import { setTimeout as delay } from 'node:timers/promises';
+import { CostService } from '../cost/cost.service';
+import type { CostContext } from '../cost/cost.types';
 import { ModelSettings } from './model-settings';
 
 const PNG = Buffer.from('89504e470d0a1a0a', 'hex');
@@ -23,16 +26,31 @@ const MOTION_ORIENTATIONS = new Set(['video', 'image']);
 @Controller('internal/model-media')
 @SkipThrottle()
 export class ModelMediaController {
-  constructor(private readonly models: ModelSettings) {}
+  constructor(
+    private readonly models: ModelSettings,
+    @Optional() private readonly cost?: CostService,
+    @Optional() private readonly plans?: ChatGPT,
+  ) {}
 
   @Post('text')
   async text(@Headers('x-studio-grant') grant: string | undefined,
     @Body() body: { messages?: unknown; response_format?: unknown }, @Req() req: Request, @Res() res: Response) {
     if (!grant || req.get('origin')) throw new NotFoundException();
-    const endpoint = this.models.resolveGrant(grant, 'text');
+    const grantCtx = this.models.resolveGrantContext(grant, 'text');
+    const endpoint = grantCtx.endpoint;
     if (!Array.isArray(body?.messages) || !body.messages.length || body.messages.length > 20) {
       throw new BadRequestException('模型消息无效');
     }
+    if(endpoint.provider==='chatgpt'){
+      if(!this.plans) throw new BadGatewayException();
+      let content='';
+      const controller=new AbortController();
+      res.once('close',()=>controller.abort());
+      for await(const chunk of this.plans.stream(endpoint.apiKey,endpoint.model,body.messages,controller.signal,!!body.response_format))content+=chunk;
+      res.set('Cache-Control','no-store').json({choices:[{message:{role:'assistant',content}}]});
+      return;
+    }
+    this.cost?.assertWithinBudget(grantCtx.owner, grantCtx);
     const disconnected = new AbortController();
     const abort = () => disconnected.abort();
     res.once('close', abort);
@@ -43,10 +61,11 @@ export class ModelMediaController {
         signal: AbortSignal.any([disconnected.signal, AbortSignal.timeout(290_000)]),
       });
       const result = await bounded(response, 1024 * 1024);
+      this.recordTextResponse(grantCtx, endpoint.provider, endpoint.model, body.messages, result);
       res.set('Cache-Control', 'no-store').type('application/json').send(result);
     } catch (error) {
       if (res.destroyed) return;
-      if (error instanceof BadGatewayException) throw error;
+      if (error instanceof HttpException) throw error;
       throw new BadGatewayException('远端文字模型请求失败或超时');
     } finally {
       res.off('close', abort);
@@ -58,7 +77,8 @@ export class ModelMediaController {
     @Body() body: { sourceAudio?: unknown; targetAudio?: unknown; highQuality?: unknown },
     @Req() req: Request, @Res() res: Response) {
     if (!grant || req.get('origin')) throw new NotFoundException();
-    const endpoint = this.models.resolveGrant(grant, 'video');
+    const grantCtx = this.models.resolveGrantContext(grant, 'video');
+    const endpoint = grantCtx.endpoint;
     if (endpoint.url !== 'https://queue.fal.run') {
       throw new BadRequestException('当前视频模型服务商不支持远端音色转换');
     }
@@ -67,16 +87,22 @@ export class ModelMediaController {
     if (!sourceAudio || !targetAudio) {
       throw new BadRequestException('音频必须为不超过 2.5 MB 的 WAV');
     }
+    this.cost?.assertWithinBudget(grantCtx.owner, grantCtx);
     const disconnected = new AbortController();
     const abort = () => disconnected.abort();
     res.once('close', abort);
     const signal = AbortSignal.any([disconnected.signal, AbortSignal.timeout(240_000)]);
     try {
       const result = await this.voiceConvertFal(endpoint, sourceAudio, targetAudio, body?.highQuality !== false, signal);
+      this.cost?.recordVoiceConvertUsage({
+        context: costContextFromGrant(grantCtx),
+        provider: 'falVc',
+        model: 'resemble-ai/chatterboxhd/speech-to-speech',
+      });
       res.set('Cache-Control', 'no-store').type('audio/wav').send(result);
     } catch (error) {
       if (req.destroyed && res.destroyed) return;
-      if (error instanceof BadRequestException || error instanceof BadGatewayException) throw error;
+      if (error instanceof HttpException) throw error;
       throw new BadGatewayException('远端音色转换请求失败或超时');
     } finally {
       res.off('close', abort);
@@ -85,10 +111,11 @@ export class ModelMediaController {
 
   @Post('motion-control')
   async motionControl(@Headers('x-studio-grant') grant: string | undefined,
-    @Body() body: { image?: unknown; video?: unknown; model?: unknown; characterOrientation?: unknown; keepOriginalSound?: unknown; prompt?: unknown },
+    @Body() body: { image?: unknown; video?: unknown; model?: unknown; characterOrientation?: unknown; keepOriginalSound?: unknown; prompt?: unknown; durationSec?: unknown },
     @Req() req: Request, @Res() res: Response) {
     if (!grant || req.get('origin')) throw new NotFoundException();
-    const endpoint = this.models.resolveGrant(grant, 'video');
+    const grantCtx = this.models.resolveGrantContext(grant, 'video');
+    const endpoint = grantCtx.endpoint;
     if (endpoint.url !== 'https://queue.fal.run') {
       throw new BadRequestException('当前视频模型服务商不支持动作驱动（需要 fal）');
     }
@@ -109,7 +136,11 @@ export class ModelMediaController {
     const keepOriginalSound = body?.keepOriginalSound === true;
     const prompt = body?.prompt === undefined ? '' : typeof body.prompt === 'string' ? body.prompt.trim() : null;
     if (prompt === null || prompt.length > 2000) throw new BadRequestException('动作驱动提示词无效（最多 2000 字）');
+    const durationSec = typeof body?.durationSec === 'number' && Number.isFinite(body.durationSec) && body.durationSec > 0
+      ? Math.min(30, body.durationSec)
+      : 5;
 
+    this.cost?.assertWithinBudget(grantCtx.owner, grantCtx);
     const disconnected = new AbortController();
     const abort = () => disconnected.abort();
     res.once('close', abort);
@@ -118,10 +149,17 @@ export class ModelMediaController {
       const result = await this.motionControlFal(endpoint, {
         image, video, model, characterOrientation, keepOriginalSound, prompt,
       }, signal);
+      this.cost?.recordVideoUsage({
+        context: costContextFromGrant(grantCtx),
+        kind: 'motion_control',
+        provider: 'kling',
+        model,
+        videoSec: durationSec,
+      });
       res.set('Cache-Control', 'no-store').type('video/mp4').send(result);
     } catch (error) {
       if (req.destroyed && res.destroyed) return;
-      if (error instanceof BadRequestException || error instanceof BadGatewayException) throw error;
+      if (error instanceof HttpException) throw error;
       throw new BadGatewayException('远端动作驱动请求失败或超时');
     } finally {
       res.off('close', abort);
@@ -133,7 +171,8 @@ export class ModelMediaController {
     @Body() body: { prompt?: unknown; image?: unknown; images?: unknown; duration?: unknown; seed?: unknown; characterReference?: boolean; sceneReferences?: unknown; dialogueAudio?: unknown },
     @Req() req: Request, @Res() res: Response) {
     if ((kind !== 'image' && kind !== 'video') || !grant || req.get('origin')) throw new NotFoundException();
-    const endpoint = this.models.resolveGrant(grant, kind);
+    const grantCtx = this.models.resolveGrantContext(grant, kind);
+    const endpoint = grantCtx.endpoint;
     const prompt = body?.prompt;
     if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 24000) throw new BadRequestException('提示词无效');
     const ref = body.image;
@@ -171,6 +210,7 @@ export class ModelMediaController {
         return `data:image/png;base64,${png.toString('base64')}`;
       });
     }
+    this.cost?.assertWithinBudget(grantCtx.owner, grantCtx);
     const disconnected = new AbortController();
     const abort = () => disconnected.abort();
     res.once('close', abort);
@@ -178,18 +218,70 @@ export class ModelMediaController {
     try {
       if (kind === 'image') {
         const { data, contentType } = await this.image(endpoint, prompt, multiImages ?? (image ? [image] : []), signal);
+        this.cost?.recordImageUsage({
+          context: costContextFromGrant(grantCtx),
+          provider: endpoint.provider,
+          model: endpoint.model,
+          imageCount: 1,
+        });
         res.set('Cache-Control', 'no-store').type(contentType).send(data);
         return;
       }
       const result = await this.video(endpoint, prompt, image, body, signal, sceneReferences, dialogue);
+      const rawDuration = typeof body.duration === 'number' && Number.isFinite(body.duration) ? body.duration : 5;
+      const videoSec = endpoint.provider === 'kling'
+        ? (rawDuration > 5 ? 10 : 5)
+        : endpoint.provider === 'h3Turbo'
+          ? Math.min(15, Math.max(2, rawDuration))
+          : Math.min(5, Math.max(2, rawDuration));
+      this.cost?.recordVideoUsage({
+        context: costContextFromGrant(grantCtx),
+        kind: 'video',
+        provider: endpoint.provider,
+        model: endpoint.model,
+        videoSec,
+      });
       res.set('Cache-Control', 'no-store').type('video/mp4').send(result);
     } catch (error) {
       if (req.destroyed && res.destroyed) return;
-      if (error instanceof BadGatewayException) throw error;
+      if (error instanceof HttpException) throw error;
       throw new BadGatewayException('远端模型请求失败或超时');
     } finally {
       res.off('close', abort);
     }
+  }
+
+  private recordTextResponse(
+    grantCtx: { owner: string; projectId?: string; episodeId?: string; batchId?: string; taskId?: string },
+    provider: string,
+    model: string,
+    messages: unknown[],
+    result: Buffer,
+  ) {
+    if (!this.cost) return;
+    let promptTokens: number | undefined;
+    let completionTokens: number | undefined;
+    try {
+      const parsed = JSON.parse(result.toString('utf8')) as {
+        usage?: { prompt_tokens?: unknown; completion_tokens?: unknown };
+      };
+      if (typeof parsed.usage?.prompt_tokens === 'number') promptTokens = parsed.usage.prompt_tokens;
+      if (typeof parsed.usage?.completion_tokens === 'number') completionTokens = parsed.usage.completion_tokens;
+    } catch {
+      // Fallback to estimation if upstream response omits usage.
+    }
+    const inputChars = messages.reduce<number>((sum, item) => {
+      const content = item && typeof item === 'object' ? (item as { content?: unknown }).content : undefined;
+      return sum + (typeof content === 'string' ? content.length : 0);
+    }, 0);
+    this.cost.recordTextUsage({
+      context: costContextFromGrant(grantCtx),
+      provider,
+      model,
+      inputTokens: promptTokens ?? (inputChars > 0 ? Math.max(1, Math.ceil(inputChars / 3)) : 0),
+      outputTokens: completionTokens ?? Math.max(1, Math.ceil(result.length / 4)),
+      estimated: promptTokens === undefined || completionTokens === undefined,
+    });
   }
 
   private async image(endpoint: { url: string; apiKey: string; model: string; provider: string }, prompt: string, images: Buffer[], signal: AbortSignal): Promise<{ data: Buffer; contentType: string }> {
@@ -473,6 +565,22 @@ export class ModelMediaController {
     if (data.subarray(4, 8).toString('ascii') !== 'ftyp') throw new BadGatewayException('服务商未返回 MP4 视频');
     return data;
   }
+}
+
+function costContextFromGrant(grantCtx: {
+  owner: string;
+  projectId?: string;
+  episodeId?: string;
+  batchId?: string;
+  taskId?: string;
+}): CostContext {
+  return {
+    owner: grantCtx.owner,
+    ...(grantCtx.projectId && { projectId: grantCtx.projectId }),
+    ...(grantCtx.episodeId && { episodeId: grantCtx.episodeId }),
+    ...(grantCtx.batchId && { batchId: grantCtx.batchId }),
+    ...(grantCtx.taskId && { taskId: grantCtx.taskId }),
+  };
 }
 
 function decodeBase64Header(value: unknown, maxBytes: number, check: (buf: Buffer) => boolean): Buffer | undefined {

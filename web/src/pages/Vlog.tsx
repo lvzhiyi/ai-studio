@@ -6,6 +6,7 @@ import { CardDelete } from '../components/CardDelete';
 import { scriptPackage } from '../vlog-export';
 import { Empty, ErrorBox, Field, Loading } from '../components/ui';
 import { go, href, useAsync, useOnProjectJobFinished, useToast } from '../hooks';
+import { publishApi } from '../publish-api';
 import {
   BEAT_TRANSITION_LABELS,
   BGM_PRESET_LABELS,
@@ -15,6 +16,7 @@ import {
   SAFE_ZONE_LABELS,
   SEGMENT_MODE_LABELS,
   SUBTITLE_STYLE_LABELS,
+  TARGET_PLATFORMS,
   vlogApi,
   type Beat,
   type BeatTransition,
@@ -34,9 +36,9 @@ import {
   type TargetPlatform,
 } from '../vlog-api';
 
-export function VlogCreate() {
+export function VlogCreate({idea}:{idea?:string}) {
   const { data: roles, error, reload } = useAsync(vlogApi.roles, []);
-  const [title, setTitle] = useState('');
+  const [title, setTitle] = useState(idea?.slice(0,80)||'');
   const [role, setRole] = useState('');
   const [busy, setBusy] = useState(false);
   const toast = useToast();
@@ -44,7 +46,7 @@ export function VlogCreate() {
   async function create(event: FormEvent) {
     event.preventDefault();
     setBusy(true);
-    try { go('vlog', (await vlogApi.create(title, role)).id); }
+    try { go('vlog', (await vlogApi.create(title, role)).id,...(idea?['idea',idea]:[])); }
     catch (error) { toast((error as Error).message, 'fail'); }
     finally { setBusy(false); }
   }
@@ -57,11 +59,13 @@ export function VlogCreate() {
     {error ? <ErrorBox error={error} onRetry={reload} /> : !roles ? <Loading /> : !roles.length ? (
       <Empty title="还没有角色"><a href={href('assets', 'characters')}>去资产库创建角色</a></Empty>
     ) : <form className="card stack" onSubmit={create}>
-      <Field label="连载名称"><input required maxLength={80} value={title} onChange={(e) => setTitle(e.target.value)} /></Field>
-      <Field label="角色"><select required value={role} onChange={(e) => setRole(e.target.value)}>
-        <option value="">选择资产库角色</option>
-        {roles.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-      </select></Field>
+      <div className="form-row">
+        <Field size="md" label="连载名称"><input required maxLength={80} value={title} onChange={(e) => setTitle(e.target.value)} /></Field>
+        <Field size="md" label="角色"><select required value={role} onChange={(e) => setRole(e.target.value)}>
+          <option value="">选择资产库角色</option>
+          {roles.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+        </select></Field>
+      </div>
       <div><button className="btn primary" disabled={busy || !title.trim() || !role}>创建 Vlog 项目</button></div>
     </form>}
   </div>;
@@ -78,12 +82,12 @@ export function VlogList() {
           <div className="muted">角色 Vlog 连载 · 选一个角色开一档连载，按期生成故事与节拍成片</div>
         </div>
         <div className="row wrap">
-          <a className="btn" href={href('incubate')}>热点分析 · 一键起号</a>
+          <a className="btn" href={href('batches')}>批量生产</a>
           <a className="btn primary" href={href('vlog', 'new')}>新建角色 Vlog</a>
         </div>
       </div>
       {error ? <ErrorBox error={error} onRetry={reload} /> : !vlogs ? <Loading /> : !vlogs.length ? (
-        <Empty title="还没有 Vlog 连载">点击右上角「新建角色 Vlog」从已有角色开一档连载，或去<a href={href('incubate')}>热点起号</a>一键孵化。</Empty>
+        <Empty title="还没有 Vlog 连载">点击右上角「新建角色 Vlog」从已有角色开一档连载。</Empty>
       ) : <VlogProjects data={vlogs} reload={reload} />}
     </div>
   );
@@ -102,19 +106,19 @@ export function VlogProjects({ data, reload }: { data: Awaited<ReturnType<typeof
   </div>;
 }
 
-export function VlogDetail({ id, episodeId }: { id: string; episodeId?: string }) {
+export function VlogDetail({ id, episodeId,idea }: {idea?:string; id: string; episodeId?: string }) {
   const { data, error, reload } = useAsync(() => vlogApi.detail(id), [id]);
   if (error) return <ErrorBox error={error} onRetry={reload} />;
   if (!data || data.project.id !== id) return <Loading />;
-  return <VlogWorkspace key={id} id={id} initial={data} episodeId={episodeId} />;
+  return <VlogWorkspace idea={idea} key={id} id={id} initial={data} episodeId={episodeId} />;
 }
 
-function VlogWorkspace({ id, initial, episodeId }: { id: string; initial: Awaited<ReturnType<typeof vlogApi.detail>>; episodeId?: string }) {
+function VlogWorkspace({ id, initial, episodeId,idea }: {idea?:string; id: string; initial: Awaited<ReturnType<typeof vlogApi.detail>>; episodeId?: string }) {
   const confirmAction = useConfirmAction();
   const [diary, setDiary] = useState(initial.diary);
   const receiveDiary = useCallback((next: Diary) => setDiary((current) => next.version > current.version ? next : current), []);
   const [episodes, setEpisodes] = useState(initial.project.episodes);
-  const [topic, setTopic] = useState('');
+  const [topic, setTopic] = useState(idea||'');
   const [batch, setBatch] = useState(initial.project.storyBatch);
   const [selected, setSelected] = useState<number>();
   const [segmentMode, setSegmentMode] = useState<SegmentMode>('auto');
@@ -279,7 +283,7 @@ function VlogWorkspace({ id, initial, episodeId }: { id: string; initial: Awaite
       if (!e.currentTarget.contains(e.relatedTarget)) setMenuOpen(false);
     }}>
       <h2>新建一期</h2>
-      <Field label="故事灵感（选填）" hint="留空也可以生成故事。输入 @ 可指定资产库场景。">
+      <Field size="lg" label="故事灵感（选填）" hint="留空也可以生成故事。输入 @ 可指定资产库场景。">
         <input ref={input} maxLength={300} value={topic} disabled={!!busy} autoComplete="off"
           placeholder="例如：在 @ 选择一个场景，再写今天想拍什么"
           onSelect={(e) => setCursor(e.currentTarget.selectionStart ?? 0)}
@@ -303,20 +307,21 @@ function VlogWorkspace({ id, initial, episodeId }: { id: string; initial: Awaite
         {manual ? <button type="button" className="btn" disabled={!!busy}
           onClick={() => document.getElementById('manual-vlog-title')?.focus()}>继续编辑手写故事</button> : <button type="button" className="btn" disabled={!!busy}
           onClick={() => void saveManual({ title: '', story: '' })}>新增空白故事</button>}
+        <a className="btn" href={href('batches', 'new', 'vlog_topics', id)}>批量投喂选题</a>
       </div>
     </form>
     {manual && <form className="card stack" id="manual-vlog-story" onSubmit={(e) => { e.preventDefault(); void saveManual(manual); }}>
       <div className="page-head"><h2>手写故事</h2>
         <button type="button" className="btn danger" disabled={!!busy} onClick={() => void deleteManual()}>删除故事</button>
       </div>
-      <Field label="故事标题（选填）"><input id="manual-vlog-title" maxLength={80} value={manual.title} disabled={!!busy}
+      <Field size="md" label="故事标题（选填）"><input id="manual-vlog-title" maxLength={80} value={manual.title} disabled={!!busy}
         onChange={(e) => setManual({ ...manual, title: e.target.value })} /></Field>
-      <Field label="故事正文" hint="写下这期发生了什么。可以先存草稿，写好后再生成节拍。">
+      <Field size="full" label="故事正文" hint="写下这期发生了什么。可以先存草稿，写好后再生成节拍。">
         <textarea rows={5} maxLength={600} value={manual.story} disabled={!!busy}
           onChange={(e) => setManual({ ...manual, story: e.target.value })} />
       </Field>
-      <div className="row wrap" style={{ alignItems: 'flex-end' }}>
-        <Field label="片段模式">
+      <div className="form-row">
+        <Field size="md" label="片段模式">
           <select value={segmentMode} disabled={!!busy} onChange={(e) => setSegmentMode(e.target.value as SegmentMode)}>
             {(Object.keys(SEGMENT_MODE_LABELS) as SegmentMode[]).map((m) => (
               <option key={m} value={m}>{SEGMENT_MODE_LABELS[m]}</option>
@@ -342,8 +347,8 @@ function VlogWorkspace({ id, initial, episodeId }: { id: string; initial: Awaite
           <div><button type="button" className="btn danger" aria-label={`删除故事：${story.title}`} onClick={() => void deleteStory(i)}>删除故事</button></div>
         </div>)}
       </fieldset>
-      <div className="row wrap" style={{ alignItems: 'flex-end' }}>
-        <Field label="片段模式">
+      <div className="form-row">
+        <Field size="md" label="片段模式">
           <select value={segmentMode} disabled={!!busy} onChange={(e) => setSegmentMode(e.target.value as SegmentMode)}>
             {(Object.keys(SEGMENT_MODE_LABELS) as SegmentMode[]).map((m) => (
               <option key={m} value={m}>{SEGMENT_MODE_LABELS[m]}</option>
@@ -380,7 +385,7 @@ function DiaryEditor({ id, saved, onSaved }: { id: string; saved: Diary; onSaved
     <form className="stack" onSubmit={save}>
       <p className="muted">同一角色的连载共用记忆。新一期自动读取，成片合成成功后自动记录新事件。</p>
       {!draft.entries.length && <p className="muted">暂无记忆，可以直接开始制作。</p>}
-      {draft.entries.map((item) => <Field key={item.id} label={item.kind === 'setting' ? '角色设定' : new Date(item.at).toLocaleDateString()}>
+      {draft.entries.map((item) => <Field size="full" key={item.id} label={item.kind === 'setting' ? '角色设定' : new Date(item.at).toLocaleDateString()}>
         {editing ? <textarea required rows={2} maxLength={1240} value={item.text} onChange={(e) => setDraft({ ...draft,
           entries: draft.entries.map((entry) => entry.id === item.id ? { ...entry, text: e.target.value } : entry),
         })} /> : <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{item.text}</div>}
@@ -421,7 +426,7 @@ function ClipField({ label, value, assets, required, maxLength, change }: {
     requestAnimationFrame(() => { input.current?.focus(); input.current?.setSelectionRange(insert.length, insert.length); });
   }
   return <div onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) setCursor(null); }}>
-    <Field label={label}><input ref={input} value={value} required={required} maxLength={maxLength} autoComplete="off"
+    <Field size="full" label={label}><input ref={input} value={value} required={required} maxLength={maxLength} autoComplete="off"
       onClick={e => setCursor(e.currentTarget.selectionStart)}
       onChange={e => { change(e.target.value); setCursor(e.target.selectionStart); setActive(0); }}
       onKeyDown={e => {
@@ -444,15 +449,38 @@ function EpisodeEditor({ project, initial, channel, diary, onDiary, onDelete, sc
   const [draft, setDraft] = useState(initial);
   const [originalBeats, setOriginalBeats] = useState<Array<Beat | null>>(initial.beats);
   const [styleInput, setStyleInput] = useState(initial.filmingStyle ?? '');
-  const defaultPack = {
+  const singlePlatform = channel?.platforms.length === 1 ? channel.platforms[0] : undefined;
+  const fallbackSafeZone: SafeZonePreset =
+    singlePlatform && singlePlatform in SAFE_ZONE_LABELS ? (singlePlatform as SafeZonePreset) : 'universal';
+  const defaultPack: PackagingConfig = {
     ...DEFAULT_PACKAGING,
-    ...(channel?.platforms.length === 1 ? { safeZone: channel.platforms[0] } : {}),
+    safeZone: fallbackSafeZone,
     ...channel?.packaging,
     ...initial.packaging,
   };
   const [packDraft, setPackDraft] = useState<PackagingConfig>(defaultPack);
   const [packBusy, setPackBusy] = useState(false);
   const [variantBusy, setVariantBusy] = useState(false);
+  const [sendingPublish, setSendingPublish] = useState<string | null>(null);
+
+  async function sendToPublishCenter(variantLanguage?: 'zh' | 'en') {
+    const key = variantLanguage ?? 'main';
+    setSendingPublish(key);
+    try {
+      const pack = await publishApi.createPack({
+        sourceKind: 'vlog',
+        projectId: project,
+        episodeId: saved.id,
+        ...(variantLanguage && { variantLanguage }),
+      });
+      toast('已导入发布中心', 'ok');
+      go('publish', 'pack', pack.id);
+    } catch (error) {
+      toast((error as Error).message, 'fail');
+    } finally {
+      setSendingPublish(null);
+    }
+  }
 
   async function savePackaging() {
     setPackBusy(true);
@@ -667,16 +695,16 @@ function EpisodeEditor({ project, initial, channel, diary, onDiary, onDelete, sc
             <button type="button" className="btn small danger" disabled={!progress || filming || editing !== null || draft.beats.length <= 1} onClick={() => void changeStructure(index, 'remove')}>删除此段</button>
           </span></span></legend>
           <div className="vlog-beat-columns"><fieldset className="stack" style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }} disabled={(confirmed || locked) && editing !== index}>
-          <div className="row wrap">
-            <Field label="类型"><select value={beat.type} onChange={(e) => changeBeat(index, { type: e.target.value as Beat['type'] })}>
+          <div className="form-row">
+            <Field size="sm" label="类型"><select value={beat.type} onChange={(e) => changeBeat(index, { type: e.target.value as Beat['type'] })}>
               <option value="selfie">对镜自拍</option>
               <option value="third_person">第三人称跟拍</option>
               <option value="closeup">主体 / 细节特写</option>
               <option value="pov">第一人称空镜</option>
             </select></Field>
-            <Field label="时长（秒）" hint="1–60 秒，整数"><input type="number" min={1} max={60} step={1} required
+            <Field size="xs" label="时长（秒）" hint="1–60 秒，整数"><input type="number" min={1} max={60} step={1} required
               value={beat.seconds || ''} onChange={e => changeBeat(index, { seconds: Number(e.target.value) })} /></Field>
-            {index > 0 && <Field label="与上段衔接">
+            {index > 0 && <Field size="md" label="与上段衔接">
               <select value={beat.transition ?? 'cut'} onChange={(e) => changeBeat(index, { transition: e.target.value as BeatTransition })}>
                 {(Object.keys(BEAT_TRANSITION_LABELS) as BeatTransition[]).map((t) => (
                   <option key={t} value={t}>{BEAT_TRANSITION_LABELS[t]}</option>
@@ -767,7 +795,12 @@ function EpisodeEditor({ project, initial, channel, diary, onDiary, onDelete, sc
         <div className="row wrap" style={{ alignItems: 'flex-start', gap: 16 }}>
           <div className="stack tight">
             <video controls preload="metadata" width={270} src={vlogApi.video(project, saved.id, 'preview', progress.export.id)} />
-            <a href={vlogApi.video(project, saved.id, 'download', progress.export.id)}>下载成片 MP4</a>
+            <div className="row wrap">
+              <a href={vlogApi.video(project, saved.id, 'download', progress.export.id)}>下载成片 MP4</a>
+              <button type="button" className="btn small primary" disabled={sendingPublish !== null} onClick={() => void sendToPublishCenter()}>
+                {sendingPublish === 'main' ? '导入中…' : '发送到发布中心'}
+              </button>
+            </div>
           </div>
           {packDraft.generateCover && <div className="stack tight">
             <img alt="竖屏封面预览" src={vlogApi.episodeCover(project, saved.id, progress.export.id)} style={{ width: 152, height: 270, objectFit: 'cover', borderRadius: 8 }}
@@ -801,7 +834,12 @@ function EpisodeEditor({ project, initial, channel, diary, onDiary, onDelete, sc
               {variant.export?.status === 'succeeded' && <div className="row wrap" style={{ alignItems: 'flex-start', gap: 16 }}>
                 <div className="stack tight">
                   <video controls preload="metadata" width={220} src={vlogApi.variantVideo(project, saved.id, otherLang, 'preview', variant.export.id)} />
-                  <a href={vlogApi.variantVideo(project, saved.id, otherLang, 'download', variant.export.id)}>下载 {otherLang.toUpperCase()} 成片 MP4</a>
+                  <div className="row wrap">
+                    <a href={vlogApi.variantVideo(project, saved.id, otherLang, 'download', variant.export.id)}>下载 {otherLang.toUpperCase()} 成片 MP4</a>
+                    <button type="button" className="btn small" disabled={sendingPublish !== null} onClick={() => void sendToPublishCenter(otherLang)}>
+                      {sendingPublish === otherLang ? '导入中…' : '发送到发布中心'}
+                    </button>
+                  </div>
                 </div>
                 {variant.packaging.generateCover && <div className="stack tight">
                   <img alt={`${otherLang} 封面`} src={vlogApi.variantCover(project, saved.id, otherLang, false, variant.export.id)}
@@ -857,34 +895,34 @@ function PackagingFields({ value, onChange, showCoverText = false, topicFallback
           <span>自动生成竖屏封面</span>
         </label>
       </div>
-      <div className="row wrap">
-        <Field label="字幕安全区">
+      <div className="form-row">
+        <Field size="md" label="字幕安全区">
           <select value={value.safeZone} disabled={!value.hardSubtitles} onChange={(e) => onChange({ ...value, safeZone: e.target.value as SafeZonePreset })}>
             {(Object.keys(SAFE_ZONE_LABELS) as SafeZonePreset[]).map((z) => <option key={z} value={z}>{SAFE_ZONE_LABELS[z]}</option>)}
           </select>
         </Field>
-        <Field label="字幕样式">
+        <Field size="sm" label="字幕样式">
           <select value={value.subtitleStyle} disabled={!value.hardSubtitles} onChange={(e) => onChange({ ...value, subtitleStyle: e.target.value as SubtitleStylePreset })}>
             {(Object.keys(SUBTITLE_STYLE_LABELS) as SubtitleStylePreset[]).map((s) => <option key={s} value={s}>{SUBTITLE_STYLE_LABELS[s]}</option>)}
           </select>
         </Field>
-        <Field label="背景音乐">
+        <Field size="md" label="背景音乐">
           <select value={value.bgmPreset} onChange={(e) => onChange({ ...value, bgmPreset: e.target.value as BgmPreset })}>
             {(Object.keys(BGM_PRESET_LABELS) as BgmPreset[]).map((b) => <option key={b} value={b}>{BGM_PRESET_LABELS[b]}</option>)}
           </select>
         </Field>
-        <Field label={`BGM 音量 (${Math.round(value.bgmVolume * 100)}%)`}>
+        <Field size="sm" label={`BGM 音量 (${Math.round(value.bgmVolume * 100)}%)`}>
           <input type="range" min={0.05} max={0.5} step={0.01} disabled={value.bgmPreset === 'none'} value={value.bgmVolume}
             onChange={(e) => onChange({ ...value, bgmVolume: Number(e.target.value) })} />
         </Field>
       </div>
       {showCoverText && value.generateCover && (
-        <div className="row wrap">
-          <Field label="封面大字标题（选填）">
+        <div className="form-row">
+          <Field size="md" label="封面大字标题（选填）">
             <input maxLength={60} value={value.coverTitle ?? ''} placeholder={topicFallback || '默认使用本期标题'}
               onChange={(e) => onChange({ ...value, coverTitle: e.target.value || undefined })} />
           </Field>
-          <Field label="封面角标（选填）">
+          <Field size="md" label="封面角标（选填）">
             <input maxLength={40} value={value.coverSubtitle ?? ''} placeholder={nicheFallback || '默认使用赛道定位'}
               onChange={(e) => onChange({ ...value, coverSubtitle: e.target.value || undefined })} />
           </Field>
@@ -945,20 +983,20 @@ function ChannelCard({ id, saved, role, onSaved }: {
             </div>
           </div>
         )}
-        <div className="row wrap">
-          <Field label="赛道定位">
+        <div className="form-row">
+          <Field size="md" label="赛道定位">
             <input required maxLength={120} value={draft.niche} onChange={(e) => setDraft({ ...draft, niche: e.target.value })} placeholder="例如：萌宠第一视角治愈日常" />
           </Field>
-          <Field label="内容语言">
+          <Field size="sm" label="内容语言">
             <select value={draft.language} onChange={(e) => setDraft({ ...draft, language: e.target.value as ChannelLanguage })}>
               <option value="zh">中文</option>
               <option value="en">English</option>
             </select>
           </Field>
-          <Field label="更新周期（天）">
+          <Field size="xs" label="更新周期（天）">
             <input type="number" min={1} max={30} required value={draft.cadenceDays} onChange={(e) => setDraft({ ...draft, cadenceDays: Math.max(1, Math.min(30, Number(e.target.value) || 1)) })} />
           </Field>
-          <Field label="频道状态">
+          <Field size="sm" label="频道状态">
             <select value={draft.status} onChange={(e) => setDraft({ ...draft, status: e.target.value as ChannelStatus })}>
               {(['incubating', 'active', 'paused'] as const).map((s) => <option key={s} value={s}>{CHANNEL_STATUS_LABELS[s]}</option>)}
             </select>
@@ -967,7 +1005,7 @@ function ChannelCard({ id, saved, role, onSaved }: {
         <div className="field" role="group" aria-label="目标平台">
           <span className="field-label">目标平台</span>
           <div className="row wrap">
-            {(['douyin', 'tiktok', 'instagram'] as const).map((p) => (
+            {TARGET_PLATFORMS.map((p) => (
               <label key={p} className="check-opt">
                 <input type="checkbox" checked={draft.platforms.includes(p)} onChange={() => togglePlatform(p)} />
                 <span>{PLATFORM_LABELS[p]}</span>
@@ -975,7 +1013,7 @@ function ChannelCard({ id, saved, role, onSaved }: {
             ))}
           </div>
         </div>
-        <Field label="开篇钩子公式（选填）">
+        <Field size="lg" label="开篇钩子公式（选填）">
           <input maxLength={300} value={draft.hookFormula ?? ''} onChange={(e) => setDraft({ ...draft, hookFormula: e.target.value })} />
         </Field>
         <div className="stack tight">

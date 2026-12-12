@@ -1,4 +1,9 @@
+import os
+import sys
 import tempfile
+import textwrap
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -16,11 +21,13 @@ class JobRecoveryTest(unittest.TestCase):
             manager = jobs.JobManager()
             job = manager.submit("image", ["image", "茶室"], "试一张图",
                                  media_env={"STUDIO_IMAGE_GRANT": "test-private-grant"})
+            self.assertEqual(job.queue, "remote")
             self.assertNotIn("media_env", job.public())
             self.assertNotIn("test-private-grant", (Path(directory) / f"{job.id}.json").read_text())
             restored = jobs.JobManager()
             self.assertEqual(restored.get(job.id).status, "failed")
             self.assertTrue(restored.q.empty())
+            self.assertTrue(restored.remote_q.empty())
 
     def test_atomic_submission_and_queue_recovery(self):
         with tempfile.TemporaryDirectory() as directory, \
@@ -30,6 +37,7 @@ class JobRecoveryTest(unittest.TestCase):
             request = str(uuid4())
             args = ("run", ["run", "storyboards/test.json"], "测试", "test.json", request)
             queued = first.submit(*args)
+            self.assertEqual(queued.queue, "local")
             self.assertEqual(first.submit(*args).id, queued.id)
             self.assertEqual(first.q.qsize(), 1)
             interrupted = first.submit("run", args[1], "中断", "test.json", str(uuid4()))
@@ -58,3 +66,122 @@ class JobRecoveryTest(unittest.TestCase):
                 temp.write_bytes(b"complete")
             self.assertEqual(target.read_bytes(), b"complete")
             self.assertEqual(list(target.parent.iterdir()), [target])
+
+    def test_queue_classification_and_concurrency_config(self):
+        self.assertEqual(jobs.classify_job_queue("vlog-shot", ["run", "a.json", "--vlog-shot", "1"],
+                                                 {"STUDIO_VLOG_SHOT_PROMPT": "prompt only"}), "local")
+        self.assertEqual(jobs.classify_job_queue("vlog-shot", ["run", "a.json", "--vlog-shot", "1"],
+                                                 {"STUDIO_VIDEO_GRANT": "grant"}), "remote")
+        self.assertEqual(jobs.classify_job_queue("run", ["run", "a.json", "--only", "audio"],
+                                                 {"STUDIO_IMAGE_GRANT": "grant"}), "local")
+        self.assertEqual(jobs.classify_job_queue("run", ["run", "a.json", "--only", "images"],
+                                                 {"STUDIO_IMAGE_GRANT": "grant"}), "remote")
+        self.assertEqual(jobs.classify_job_queue("run", ["run", "a.json"],
+                                                 {"STUDIO_IMAGE_GRANT": "grant", "STUDIO_VIDEO_GRANT": "grant"}), "local")
+        self.assertEqual(jobs.classify_job_queue("vlog-variant", ["run", "a.json", "--vlog-variant", "en"],
+                                                 {"STUDIO_VIDEO_GRANT": "grant"}), "local")
+        self.assertEqual(jobs.classify_job_queue("character", ["character", "local", "id", "sample"],
+                                                 {"STUDIO_IMAGE_GRANT": "grant"}), "local")
+        self.assertEqual(jobs.classify_job_queue("character", ["character", "local", "id", "portrait"],
+                                                 {"STUDIO_IMAGE_GRANT": "grant"}), "remote")
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STUDIO_REMOTE_CONCURRENCY", None)
+            with patch.object(jobs, "load_config", return_value={"queue": {"remote_concurrency": 5}}):
+                self.assertEqual(jobs.resolve_remote_concurrency(), 5)
+            with patch.object(jobs, "load_config", return_value={}):
+                self.assertEqual(jobs.resolve_remote_concurrency(), 3)
+        with patch.dict(os.environ, {"STUDIO_REMOTE_CONCURRENCY": "4"}), \
+                patch.object(jobs, "load_config", return_value={"queue": {"remote_concurrency": 5}}):
+            self.assertEqual(jobs.resolve_remote_concurrency(), 4)
+        with patch.dict(os.environ, {"STUDIO_REMOTE_CONCURRENCY": "bad"}), \
+                patch.object(jobs, "load_config", return_value={"queue": {"remote_concurrency": 6}}):
+            self.assertEqual(jobs.resolve_remote_concurrency(), 6)
+
+    def test_dual_track_concurrency_and_isolation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            jobs_dir = root / "jobs"
+            fake_pkg = root / "studio"
+            fake_pkg.mkdir()
+            (fake_pkg / "__init__.py").write_text("", encoding="utf-8")
+            (fake_pkg / "cli.py").write_text(textwrap.dedent("""\
+                import os, sys, time
+                from pathlib import Path
+
+                track_dir = Path(os.environ["TEST_TRACK_DIR"])
+                job_id = os.environ["STUDIO_PROMPT_JOB"]
+                kind = sys.argv[3]
+                if kind == "run":
+                    # Wait until released by test so local worker holds .worker.lock
+                    gate = track_dir / "release_local"
+                    while not gate.exists():
+                        time.sleep(0.02)
+                elif kind == "image":
+                    active_file = track_dir / f"active_{job_id}"
+                    active_file.write_text("1", encoding="utf-8")
+                    max_file = track_dir / "max_seen"
+                    cur = len(list(track_dir.glob("active_*")))
+                    prev = int(max_file.read_text()) if max_file.exists() else 0
+                    if cur > prev:
+                        max_file.write_text(str(cur), encoding="utf-8")
+                    time.sleep(0.15)
+                    active_file.unlink(missing_ok=True)
+                    if os.environ.get("STUDIO_IMAGE_GRANT") == "rate-limit":
+                        print("HTTP Error 429: Too Many Requests", file=sys.stderr)
+                        sys.exit(1)
+            """), encoding="utf-8")
+            track_dir = root / "track"
+            track_dir.mkdir()
+
+            with patch.object(jobs, "JOBS_DIR", jobs_dir), \
+                    patch.object(jobs, "ROOT", root), \
+                    patch.dict(os.environ, {"TEST_TRACK_DIR": str(track_dir)}):
+                manager = jobs.JobManager(python=sys.executable, remote_concurrency=2)
+                local_job = manager.submit("run", ["run", "storyboards/local.json"], "本地任务", "local.json")
+                deadline = time.time() + 5
+                while manager.get(local_job.id).status != "running" and time.time() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(manager.get(local_job.id).status, "running")
+
+                # While local GPU job holds .worker.lock, 4 remote jobs execute bounded to 2 concurrency
+                remote_jobs = [
+                    manager.submit(
+                        "image",
+                        ["image", f"prompt-{i}"],
+                        f"远端-{i}",
+                        media_env={"STUDIO_IMAGE_GRANT": "rate-limit" if i == 0 else f"grant-{i}"},
+                    )
+                    for i in range(4)
+                ]
+                deadline = time.time() + 10
+                while any(manager.get(j.id).status in ("queued", "running") for j in remote_jobs) and time.time() < deadline:
+                    time.sleep(0.02)
+
+                for j in remote_jobs:
+                    self.assertIn(manager.get(j.id).status, ("succeeded", "failed"))
+                self.assertEqual(manager.get(remote_jobs[0].id).status, "failed")
+                self.assertTrue(manager.get(remote_jobs[0].id).retryable)
+                self.assertEqual(manager.get(remote_jobs[0].id).error_kind, "rate_limit")
+                for j in remote_jobs[1:]:
+                    self.assertEqual(manager.get(j.id).status, "succeeded")
+                    self.assertFalse(manager.get(j.id).retryable)
+
+                max_seen = int((track_dir / "max_seen").read_text())
+                self.assertGreaterEqual(max_seen, 2)
+                self.assertLessEqual(max_seen, 2)
+                # Local job was still running the whole time!
+                self.assertEqual(manager.get(local_job.id).status, "running")
+
+                (track_dir / "release_local").write_text("go", encoding="utf-8")
+                deadline = time.time() + 5
+                while manager.get(local_job.id).status != "succeeded" and time.time() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(manager.get(local_job.id).status, "succeeded")
+
+    def test_failure_classification(self):
+        self.assertEqual(jobs.classify_failure(["❌ RuntimeError: 服务商返回 HTTP 429"]), ("rate_limit", True))
+        self.assertEqual(jobs.classify_failure(["❌ HTTPError: HTTP Error 503: Service Unavailable"]), ("upstream_5xx", True))
+        self.assertEqual(jobs.classify_failure(["❌ TimeoutError: timed out"]), ("timeout", True))
+        self.assertEqual(jobs.classify_failure(["❌ ValueError: 缺少参考图"]), (None, False))
+

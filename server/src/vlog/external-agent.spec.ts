@@ -361,6 +361,14 @@ describe('外部 Agent 接入能力（Bearer Token / 幂等键 / Autopilot / Sch
     expect(failed.phase).toBe('failed');
     expect(failed.webhookDelivered).toBe(true);
     expect(webhookPayloads[1]).toMatchObject({ event: 'autopilot.failed', taskId: ap2.id, phase: 'failed' });
+
+    // Fine-grained recovery endpoint retries failed episode via /api/channels/autopilot/:taskId/retry.
+    shotJobStatus = 'succeeded';
+    exportJobStatus = 'succeeded';
+    const retryRes = await call(`/api/channels/autopilot/${ap2.id}/retry`, 'POST', {});
+    expect(retryRes.status).toBe(201);
+    const retried = await retryRes.json() as { phase: string };
+    expect(['exporting', 'succeeded']).toContain(retried.phase);
   });
 
   it('Autopilot 遇到 continue 尾帧接力段时等待上一段完成后再提交', async () => {

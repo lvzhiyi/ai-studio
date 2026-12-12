@@ -5,6 +5,7 @@ import { go, useToast } from '../hooks';
 import {
   channelApi,
   PLATFORM_LABELS,
+  TARGET_PLATFORMS,
   type ChannelLanguage,
   type ChannelProposal,
   type TargetPlatform,
@@ -13,30 +14,30 @@ import {
 const PRESET_TRENDS = [
   {
     label: '治愈系橘猫日常',
-    trend: '小红书/抖音/TikTok 近期「猫咪视角吐槽两脚兽」「胖橘监工日记」完播率极高，前 2 秒大头特写配死鱼眼内心 OS 极易起号。',
-    platforms: ['douyin', 'tiktok', 'instagram'] as TargetPlatform[],
+    trend: '微信视频号/小红书/抖音/TikTok 近期「猫咪视角吐槽两脚兽」「胖橘监工日记」完播率极高，前 2 秒大头特写配死鱼眼内心 OS 极易起号。',
+    platforms: ['channels_video', 'douyin', 'xiaohongshu'] as TargetPlatform[],
     language: 'zh' as ChannelLanguage,
     subject: 'animal' as const,
   },
   {
     label: '海外萌宠 POV (EN)',
-    trend: 'TikTok & Instagram Reels: cozy pet POV morning routines, sunbeams, breakfast inspection, soothing ASMR sound + short captions.',
-    platforms: ['tiktok', 'instagram'] as TargetPlatform[],
+    trend: 'TikTok / YouTube Shorts / Reels: cozy pet POV morning routines, sunbeams, breakfast inspection, soothing ASMR sound + short captions.',
+    platforms: ['tiktok', 'youtube_shorts', 'instagram'] as TargetPlatform[],
     language: 'en' as ChannelLanguage,
     subject: 'animal' as const,
   },
   {
     label: '桌面拟人小物',
     trend: '工位搭子拟人化观察日记：咖啡杯/台灯/键盘用第一人称陪伴打工人，画面稳定无需人脸，适合多号批量日更。',
-    platforms: ['douyin', 'instagram'] as TargetPlatform[],
+    platforms: ['channels_video', 'douyin', 'bilibili'] as TargetPlatform[],
     language: 'zh' as ChannelLanguage,
     subject: 'object' as const,
   },
 ];
 
-export function ChannelIncubator() {
+export function ChannelIncubator({idea}:{idea?:string}) {
   const toast = useToast();
-  const [trendInput, setTrendInput] = useState('');
+  const [trendInput, setTrendInput] = useState(idea || '');
   const [platforms, setPlatforms] = useState<TargetPlatform[]>(['douyin', 'tiktok', 'instagram']);
   const [language, setLanguage] = useState<ChannelLanguage>('zh');
   const [preferredSubject, setPreferredSubject] = useState<SubjectType | 'any'>('any');
@@ -121,11 +122,11 @@ export function ChannelIncubator() {
       </div>
 
       <form className="card stack" onSubmit={analyze}>
-        <div className="row wrap">
+        <div className="form-row">
           <div className="field channel-platforms" role="group" aria-labelledby="channel-platforms-title">
             <span className="field-label" id="channel-platforms-title">目标分发平台</span>
             <div className="row wrap">
-              {(['douyin', 'tiktok', 'instagram'] as const).map((p) => (
+              {TARGET_PLATFORMS.map((p) => (
                 <label key={p} className="check-opt">
                   <input type="checkbox" checked={platforms.includes(p)} onChange={() => togglePlatform(p)} />
                   <span>{PLATFORM_LABELS[p]}</span>
@@ -133,13 +134,13 @@ export function ChannelIncubator() {
               ))}
             </div>
           </div>
-          <Field label="内容语言">
+          <Field size="md" label="内容语言">
             <select value={language} onChange={(e) => setLanguage(e.target.value as ChannelLanguage)}>
               <option value="zh">中文（抖音 / 国内矩阵）</option>
               <option value="en">English（TikTok / Instagram）</option>
             </select>
           </Field>
-          <Field label="主体偏好">
+          <Field size="md" label="主体偏好">
             <select value={preferredSubject} onChange={(e) => setPreferredSubject(e.target.value as SubjectType | 'any')}>
               <option value="any">不限（自动包含非人主体对比）</option>
               {SUBJECT_TYPES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
@@ -147,7 +148,7 @@ export function ChannelIncubator() {
           </Field>
         </div>
 
-        <Field label="近期热点 / 赛道关键词 / 爆款观察（选填）" hint="可粘贴热榜关键词、爆款标题规律或对标账号特点；留空也可按所选平台直接出提案">
+        <Field size="full" label="近期热点 / 赛道关键词 / 爆款观察（选填）" hint="可粘贴热榜关键词、爆款标题规律或对标账号特点；留空也可按所选平台直接出提案">
           <textarea
             rows={3}
             maxLength={1000}
@@ -217,14 +218,14 @@ export function ChannelIncubator() {
       {draft && (
         <form className="card stack" onSubmit={bootstrap}>
           <h2>确认频道与首期设定 · {draft.channelTitle}</h2>
-          <div className="row wrap">
-            <Field label="视频号名称">
+          <div className="form-row">
+            <Field size="md" label="视频号名称">
               <input required maxLength={80} value={draft.channelTitle} onChange={(e) => setDraft({ ...draft, channelTitle: e.target.value })} />
             </Field>
-            <Field label="赛道定位">
+            <Field size="md" label="赛道定位">
               <input required maxLength={120} value={draft.niche} onChange={(e) => setDraft({ ...draft, niche: e.target.value })} />
             </Field>
-            <Field label="建议更新周期（天）">
+            <Field size="xs" label="建议更新周期（天）">
               <input
                 type="number"
                 min={1}
@@ -236,8 +237,8 @@ export function ChannelIncubator() {
             </Field>
           </div>
 
-          <div className="row wrap">
-            <Field label="主角名称">
+          <div className="form-row">
+            <Field size="md" label="主角名称">
               <input
                 required
                 maxLength={80}
@@ -245,7 +246,7 @@ export function ChannelIncubator() {
                 onChange={(e) => setDraft({ ...draft, character: { ...draft.character, name: e.target.value } })}
               />
             </Field>
-            <Field label="主体类型">
+            <Field size="sm" label="主体类型">
               <select
                 value={draft.subjectType}
                 onChange={(e) => setDraft({ ...draft, subjectType: e.target.value as SubjectType })}
@@ -253,7 +254,7 @@ export function ChannelIncubator() {
                 {SUBJECT_TYPES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
               </select>
             </Field>
-            <Field label="音色">
+            <Field size="md" label="音色">
               <select
                 value={draft.character.voice}
                 onChange={(e) => setDraft({ ...draft, character: { ...draft.character, voice: e.target.value } })}
@@ -262,7 +263,7 @@ export function ChannelIncubator() {
                 {VOICES.map((voice) => <option key={voice}>{voice}</option>)}
               </select>
             </Field>
-            <Field label="语气">
+            <Field size="md" label="语气">
               <input
                 maxLength={300}
                 value={draft.character.emotion}
@@ -271,7 +272,7 @@ export function ChannelIncubator() {
             </Field>
           </div>
 
-          <Field label="主体外貌描述（英文，用于定妆照与生图）">
+          <Field size="full" label="主体外貌描述（英文，用于定妆照与生图）">
             <textarea
               required
               rows={2}
@@ -281,7 +282,7 @@ export function ChannelIncubator() {
             />
           </Field>
 
-          <Field label="主角背景设定">
+          <Field size="full" label="主角背景设定">
             <textarea
               rows={2}
               maxLength={1000}
@@ -290,15 +291,15 @@ export function ChannelIncubator() {
             />
           </Field>
 
-          <div className="row wrap">
-            <Field label="常驻场景名称">
+          <div className="form-row">
+            <Field size="md" label="常驻场景名称">
               <input
                 maxLength={80}
                 value={draft.scene.name}
                 onChange={(e) => setDraft({ ...draft, scene: { ...draft.scene, name: e.target.value } })}
               />
             </Field>
-            <Field label="常驻场景描述（英文）">
+            <Field size="lg" label="常驻场景描述（英文）">
               <input
                 maxLength={2000}
                 value={draft.scene.description}
@@ -307,7 +308,7 @@ export function ChannelIncubator() {
             </Field>
           </div>
 
-          <Field label="首期视频标题">
+          <Field size="lg" label="首期视频标题">
             <input
               required
               maxLength={80}
@@ -316,7 +317,7 @@ export function ChannelIncubator() {
             />
           </Field>
 
-          <Field label="首期故事脚本">
+          <Field size="full" label="首期故事脚本">
             <textarea
               required
               rows={3}
@@ -326,7 +327,7 @@ export function ChannelIncubator() {
             />
           </Field>
 
-          <Field label="首期发布文案与标签">
+          <Field size="lg" label="首期发布文案与标签">
             <input
               maxLength={500}
               value={draft.firstEpisode.caption}
@@ -335,15 +336,15 @@ export function ChannelIncubator() {
           </Field>
 
           <div className="row wrap">
-            <label className="row" style={{ gap: 6 }}>
+            <label className="check-opt">
               <input type="checkbox" checked={generatePortrait} onChange={(e) => setGeneratePortrait(e.target.checked)} />
               <span>同时提交生成主定妆照任务</span>
             </label>
-            <label className="row" style={{ gap: 6 }}>
+            <label className="check-opt">
               <input type="checkbox" checked={generateSceneImage} onChange={(e) => setGenerateSceneImage(e.target.checked)} />
               <span>同时生成常驻场景参考图</span>
             </label>
-            <label className="row" style={{ gap: 6 }}>
+            <label className="check-opt">
               <input type="checkbox" checked={generateFirstEpisode} onChange={(e) => setGenerateFirstEpisode(e.target.checked)} />
               <span>自动拆分首期 Vlog 节拍草稿</span>
             </label>

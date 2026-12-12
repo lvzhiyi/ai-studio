@@ -292,6 +292,21 @@ def cmd_dance_pool_import(_cfg: dict, args) -> int:
     return 0
 
 
+def cmd_transcode_spec(_cfg: dict, args) -> int:
+    from . import packaging
+
+    spec_path = packaging.resolve_output_rel(args.spec_rel, allow_prefixes=("_publish/",))
+    if not spec_path.is_file():
+        raise FileNotFoundError("找不到规格转码参数文件")
+    payload = json.loads(spec_path.read_text(encoding="utf-8"))
+    src = packaging.resolve_output_rel(payload["sourceRelPath"])
+    out = packaging.resolve_output_rel(payload["outputRelPath"], allow_prefixes=("_publish/",))
+    print(f"[{time.strftime('%H:%M:%S')}] 规格转码：开始转换 {payload['outputRelPath']}", flush=True)
+    result = packaging.transcode_video_spec(src, out, payload.get("spec") or {})
+    print(f"[{time.strftime('%H:%M:%S')}] 规格转码：完成 {result.get('width')}×{result.get('height')} @ {result.get('fps')}fps", flush=True)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="studio", description="本地 AI 短剧生产线")
     p.add_argument("--llm-mode", choices=["local", "cloud", "auto"], help="拆分镜/看图：仅本地、仅云端或自动兜底")
@@ -376,6 +391,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument('scope')
     s.add_argument('batch_id')
 
+    s = sub.add_parser('transcode-spec', help='按技术规格转码输出视频')
+    s.add_argument('spec_rel')
+
     s = sub.add_parser("runs", help="查看运行历史（耗时、通过率）")
     s.add_argument("--project", help="只看某个项目（分镜表里的 title）")
     s.add_argument("-n", type=int, default=15, help="显示最近几次")
@@ -424,7 +442,8 @@ def main(argv: list[str] | None = None) -> int:
                'voice-sample': cmd_voice_sample, 'voice-design': cmd_voice_design, 'scene-image': cmd_scene_image,
                'vlog-opening': cmd_opening, 'dance-frame': cmd_dance_frame,
                'dance-motion': cmd_dance_motion, 'dance-compose': cmd_dance_compose,
-               'dance-pool-import': cmd_dance_pool_import}[args.cmd]
+               'dance-pool-import': cmd_dance_pool_import,
+               'transcode-spec': cmd_transcode_spec}[args.cmd]
     try:
         return handler(cfg, args)
     except KeyboardInterrupt:

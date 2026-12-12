@@ -97,9 +97,24 @@ export function FaceScore({ value, threshold = 0.4, label }: { value: number | n
   return <span className={low ? "score low" : "score"}>{label ? `${label} ` : ""}{value.toFixed(2)}{low ? " 👀" : ""}</span>;
 }
 
-export function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
+export type FieldSize = "xs" | "sm" | "md" | "lg" | "full";
+
+export function Field({
+  label,
+  hint,
+  size,
+  className,
+  children,
+}: {
+  label: string;
+  hint?: string;
+  size?: FieldSize;
+  className?: string;
+  children: ReactNode;
+}) {
+  const cls = ["field", size ? `field-${size}` : "", className ?? ""].filter(Boolean).join(" ");
   return (
-    <label className="field">
+    <label className={cls}>
       <span className="field-label">{label}{hint ? <span className="hint">{hint}</span> : null}</span>
       {children}
     </label>

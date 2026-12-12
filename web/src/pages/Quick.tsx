@@ -41,7 +41,7 @@ export function Quick() {
     <div className="stack">
       <div className="page-head"><h1>试一张图</h1><span className="muted small">调提示词用：不质检、不进项目，图存在 output/_quick/。</span></div>
       <section className="card stack">
-        <Field label="参考图（可选）" hint="支持 PNG、JPEG、WebP，最大 5 MB，最长边 4096 像素。">
+        <Field size="md" label="参考图（可选）" hint="支持 PNG、JPEG、WebP，最大 5 MB，最长边 4096 像素。">
           <input type="file" accept="image/png,image/jpeg,image/webp" disabled={submitting} onChange={e => {
             const file = e.target.files?.[0]; e.target.value = '';
             if (!file) return;
@@ -52,10 +52,10 @@ export function Quick() {
           }} />
         </Field>
         {reference && <div className="row wrap">{preview && <img src={preview} alt="参考图预览" style={{maxWidth: 180, maxHeight: 180}} />}<span>{reference.name}</span><button className="btn small" disabled={submitting} onClick={() => {setReference(undefined); setError('');}}>移除参考图</button></div>}
-        <Field label="画面描述" hint={reference ? '描述哪些细节要保留、哪些要改，例如：保留人物面容，把背景换成窗边客厅。' : undefined}><textarea rows={4} placeholder="描述想生成的画面" value={prompt} onChange={(e) => setPrompt(e.target.value)} /></Field>
+        <Field size="full" label="画面描述" hint={reference ? '描述哪些细节要保留、哪些要改，例如：保留人物面容，把背景换成窗边客厅。' : undefined}><textarea rows={4} placeholder="描述想生成的画面" value={prompt} onChange={(e) => setPrompt(e.target.value)} /></Field>
         {error && <p role="alert" className="error-inline">{error}</p>}
-        <div className="row">
-          <Field label="seed" hint="空 = 随机"><input type="number" value={seed} onChange={(e) => setSeed(e.target.value)} /></Field>
+        <div className="form-row">
+          <Field size="sm" label="seed" hint="空 = 随机"><input type="number" value={seed} onChange={(e) => setSeed(e.target.value)} /></Field>
           <button className="btn primary" disabled={!prompt.trim() || submitting} onClick={() => void generate()}>{submitting ? '正在提交…' : reference ? '按参考图生成' : '出图'}</button>
         </div>
       </section>
