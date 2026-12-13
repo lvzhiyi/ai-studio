@@ -307,6 +307,13 @@ def cmd_transcode_spec(_cfg: dict, args) -> int:
     return 0
 
 
+def cmd_explainer_compose(cfg: dict, args) -> int:
+    from . import explainer
+
+    explainer.compose(cfg, args.scope, args.id)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="studio", description="本地 AI 短剧生产线")
     p.add_argument("--llm-mode", choices=["local", "cloud", "auto"], help="拆分镜/看图：仅本地、仅云端或自动兜底")
@@ -394,6 +401,10 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser('transcode-spec', help='按技术规格转码输出视频')
     s.add_argument('spec_rel')
 
+    s = sub.add_parser('explainer-compose', help='合成 AI 口播成片与封面')
+    s.add_argument('scope')
+    s.add_argument('id')
+
     s = sub.add_parser("runs", help="查看运行历史（耗时、通过率）")
     s.add_argument("--project", help="只看某个项目（分镜表里的 title）")
     s.add_argument("-n", type=int, default=15, help="显示最近几次")
@@ -443,7 +454,8 @@ def main(argv: list[str] | None = None) -> int:
                'vlog-opening': cmd_opening, 'dance-frame': cmd_dance_frame,
                'dance-motion': cmd_dance_motion, 'dance-compose': cmd_dance_compose,
                'dance-pool-import': cmd_dance_pool_import,
-               'transcode-spec': cmd_transcode_spec}[args.cmd]
+               'transcode-spec': cmd_transcode_spec,
+               'explainer-compose': cmd_explainer_compose}[args.cmd]
     try:
         return handler(cfg, args)
     except KeyboardInterrupt:

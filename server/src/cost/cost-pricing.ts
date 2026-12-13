@@ -18,6 +18,9 @@ export const BUILTIN_MODEL_PRICING: readonly ModelPricingEntry[] = [
   { provider: 'kling', model: 'fal-ai/kling-video/v2.6/pro/image-to-video', kind: 'video', currency: 'USD', perVideoSec: 0.07, source: 'builtin' },
   { provider: 'h3', model: 'minimax/h3-max/reference-to-video', kind: 'video', currency: 'USD', perVideoSec: 0.06, source: 'builtin' },
   { provider: 'h3Turbo', model: 'minimax/h3-max-turbo/image-to-video', kind: 'video', currency: 'USD', perVideoSec: 0.04, source: 'builtin' },
+  { provider: 'kling', model: 'fal-ai/kling-video/ai-avatar/v2/standard', kind: 'video', currency: 'USD', perVideoSec: 0.056, source: 'builtin' },
+  { provider: 'kling', model: 'fal-ai/kling-video/ai-avatar/v2/pro', kind: 'video', currency: 'USD', perVideoSec: 0.115, source: 'builtin' },
+  { provider: 'omnihuman', model: 'fal-ai/bytedance/omnihuman/v1.5', kind: 'video', currency: 'USD', perVideoSec: 0.16, source: 'builtin' },
 
   // 动作驱动（美元 / 秒）
   { provider: 'kling', model: 'fal-ai/kling-video/v2.6/pro/motion-control', kind: 'motion_control', currency: 'USD', perVideoSec: 0.07, source: 'builtin' },

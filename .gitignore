@@ -4,11 +4,12 @@
 
 # engine（Python）
 .venv/
-__pycache__/
-*.pyc
 output/
 models/
+!engine/studio/musetalk_mlx/models/
 tmp/
+__pycache__/
+*.pyc
 
 # web
 web/node_modules/

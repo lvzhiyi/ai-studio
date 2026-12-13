@@ -1,73 +1,601 @@
+.intel {
+  max-width: 1080px;
+  margin-inline: auto;
+  width: 100%;
+}
+
 .intel fieldset {
   margin: 0;
   border: 0;
   padding: 0;
   min-width: 0;
 }
+
 .intel .card {
   overflow-wrap: anywhere;
 }
-.intelFields {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
-  gap: 14px;
-}
-.intelFields label {
-  display: grid;
-  gap: 7px;
-  min-width: 0;
-}
-.intelFields input,
-.intelFields select,
-.intel textarea {
-  width: 100%;
-  min-width: 0;
-}
-.intelTabs,
-.intelRow {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-.intelRow {
-  justify-content: space-between;
-}
-.intelSource {
-  flex: 1 1 260px;
-  line-height: 1.75;
-  min-width: 0;
-}
-.intelSource a {
-  font-weight: 550;
-}
-.intel summary {
-  cursor: pointer;
-  line-height: 2;
-}
-.intelTag,
-.intel .btn[aria-pressed='true'] {
-  background: rgba(78, 150, 225, 0.14);
-  border: 1px solid rgba(90, 155, 244, 0.7);
-  border-radius: 8px;
-  padding: 5px 10px;
-  font-size: 13px;
-}
-.intel [role='alert'] {
-  color: #ef776c;
-}
+
 .intel p {
   margin: 0;
   line-height: 1.65;
 }
+
 .intel b {
-  color: #28ad95;
+  color: var(--good);
 }
+
+.intel summary {
+  cursor: pointer;
+  line-height: 1.8;
+}
+
+/* 顶部标准导航 Tab */
+.intelTabCount {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--surface-3);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tab.on .intelTabCount {
+  background: rgba(57, 135, 229, 0.22);
+  color: var(--accent-ink);
+}
+
+/* 研究工作台输入区 */
+.intelComposer {
+  gap: 12px;
+}
+
+.intelModeRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+}
+
+.intelModeSeg {
+  display: inline-flex;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 3px;
+  gap: 2px;
+}
+
+.intelModeSeg button {
+  background: none;
+  border: 0;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 13px;
+  padding: 5px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 0.14s, color 0.14s;
+}
+
+.intelModeSeg button:hover:not(.on) {
+  color: var(--text-primary);
+}
+
+.intelModeSeg button.on {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 500;
+}
+
+.intelExampleRow {
+  display: flex;
+  align-items: center;
+  gap: 6px 8px;
+  flex-wrap: wrap;
+}
+
+.intelExampleChip {
+  background: transparent;
+  border: 1px dashed var(--border);
+  color: var(--text-secondary);
+  border-radius: 99px;
+  padding: 3px 10px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.14s, color 0.14s;
+}
+
+.intelExampleChip:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.intelComposerFoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+
+.intelComposerControls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.intelInlineControl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.intelInlineControl select {
+  width: auto;
+  padding: 5px 8px;
+  font-size: 13px;
+}
+
+.intelAdvanced {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: grid;
+  gap: 12px;
+}
+
+.intelPillGroup {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.intelPill {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: border-color 0.14s, background-color 0.14s, color 0.14s;
+}
+
+.intelPill:hover {
+  border-color: #616161;
+  color: var(--text-primary);
+}
+
+.intelPill[aria-pressed='true'] {
+  background: rgba(57, 135, 229, 0.18);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+/* SSE 实时进度卡 */
+.intelProgress {
+  border-left: 3px solid var(--accent);
+  background: var(--surface-1);
+}
+
+.intelStageSteps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 12.5px;
+}
+
+.intelStageStep {
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.intelStageStep.done {
+  color: var(--good);
+}
+
+.intelStageStep.active {
+  color: var(--accent-ink);
+  font-weight: 500;
+}
+
+/* 报告概览与 KPI */
+.intelSectionHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+}
+
+.intelSectionTitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.intelStepNum {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: rgba(57, 135, 229, 0.18);
+  color: var(--accent-ink);
+  font-size: 12px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.intelKpiGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.intelKpi {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.intelKpi strong {
+  font-size: 18px;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+}
+
+.intelSourcePill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.intelSourcePill.is-err {
+  border-color: #6a3333;
+  color: var(--critical);
+}
+
+.intelFallbackBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid #6b5520;
+  background: #262218;
+}
+
+.intelBadgeWarn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  padding: 1px 8px;
+  border-radius: 99px;
+  border: 1px solid #6b5520;
+  color: var(--warning);
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+/* 01 核心结论 */
+.intelSummaryCard {
+  border-left: 3px solid var(--accent);
+}
+
+.intelSummaryText {
+  font-size: 14.5px;
+  line-height: 1.8;
+  color: var(--text-primary);
+}
+
+/* 分割线列表（02 发现 / 04 来源 / 监控 / 历史） */
+.intelDivideList {
+  display: flex;
+  flex-direction: column;
+}
+
+.intelDivideItem {
+  padding: 12px 0;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.intelDivideItem:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+
+.intelDivideItem:last-child {
+  padding-bottom: 0;
+}
+
+.intelFindingBody {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+
+/* 03 可执行视频选题网格 */
+.intelTopicGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr));
+  gap: 14px;
+}
+
+.intelTopicCard {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.intelHookBox {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: rgba(57, 135, 229, 0.08);
+  border-left: 2px solid var(--accent);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.intelTopicCard ol {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 3px;
+}
+
+.intelTopicFoot {
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.intelDraftText {
+  margin-top: 6px;
+  white-space: pre-wrap;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+/* 引用角标与底部研究依据 */
+.intelCite {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  margin: 0 2px;
+  border-radius: 4px;
+  border: 1px solid rgba(148, 190, 255, 0.4);
+  background: rgba(57, 135, 229, 0.14);
+  color: var(--accent-ink);
+  font-size: 11.5px;
+  line-height: 1.5;
+  cursor: pointer;
+  vertical-align: baseline;
+}
+
+.intelCite:hover {
+  background: rgba(57, 135, 229, 0.28);
+}
+
+.intelSourceRow {
+  transition: background-color 0.25s ease, box-shadow 0.25s ease;
+  border-radius: 6px;
+}
+
+.intelSourceHighlight {
+  background: rgba(57, 135, 229, 0.12);
+  box-shadow: inset 3px 0 0 var(--accent);
+  padding-inline: 10px !important;
+}
+
+.intelSource {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.intelSource a {
+  font-weight: 550;
+  line-height: 1.45;
+}
+
+.intelExcerpt {
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
 .intelBrief {
   display: grid;
   gap: 8px;
-  padding: 14px;
-  border-left: 3px solid #478cd9;
-  background: rgba(76, 139, 221, 0.07);
+  padding: 12px 14px;
+  border-left: 3px solid var(--accent);
+  background: rgba(57, 135, 229, 0.08);
+  border-radius: 0 8px 8px 0;
+  line-height: 1.65;
+}
+
+.intelRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.intelNum {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 热点雷达（0→1 趋势发现） */
+.radarEmpty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 16px;
+  padding: 40px 24px;
+}
+
+.radarStage {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 550;
+  padding: 2px 9px;
+  border-radius: 99px;
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.radarStageEarly {
+  color: var(--good);
+  border-color: #2c5a3c;
+  background: rgba(63, 179, 107, 0.12);
+}
+
+.radarStageBreaking {
+  color: var(--accent-ink);
+  border-color: #2d5280;
+  background: rgba(57, 135, 229, 0.14);
+}
+
+.radarStageMainstream {
+  color: var(--warning);
+  border-color: #6b5520;
+  background: rgba(214, 162, 30, 0.12);
+}
+
+.radarClusterText {
+  color: var(--text-secondary);
   line-height: 1.6;
+}
+
+.radarEvidenceList {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.radarEvidenceList li {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  line-height: 1.5;
+}
+
+.radarItemLead {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.radarRank {
+  flex-shrink: 0;
+  min-width: 2.3rem;
+  padding-top: 2px;
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.radarRank.is-top {
+  color: var(--accent-ink);
+}
+
+.radarDelta {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: rgba(63, 179, 107, 0.14);
+  border: 1px solid #2c5a3c;
+  color: var(--good);
+  font-size: 11.5px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.radarOutlier {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 99px;
+  background: rgba(214, 162, 30, 0.14);
+  border: 1px solid #6b5520;
+  color: var(--warning);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+@media (max-width: 760px) {
+  .intelKpiGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .intelDivideItem {
+    flex-direction: column;
+  }
+  .radarItemLead {
+    gap: 8px;
+  }
 }

@@ -355,7 +355,7 @@ function CostOverviewSection() {
           </span>
         </div>
         <div className="row wrap">
-          <a className="btn small" href={href("models")}>预算与单价设置</a>
+          <a className="btn small" href={href("models", "budget")}>预算与单价设置</a>
           <button type="button" className="btn small" onClick={cost.reload}>刷新成本</button>
         </div>
       </div>
@@ -369,7 +369,7 @@ function CostOverviewSection() {
           {bs?.dailyExceeded && (
             <div className="error-box">
               <span>⚠ 今日累计费用 {fmtUsd(bs.dailyUsedUsd)} 已超日预算上限 {fmtUsd(bs.dailyLimitUsd)}，新任务已熔断。</span>
-              <a className="btn small" href={href("models")}>去调整预算</a>
+              <a className="btn small" href={href("models", "budget")}>去调整预算</a>
             </div>
           )}
           {!bs?.dailyExceeded && bs?.dailyWarning && (

@@ -550,3 +550,66 @@ audio { width: 100%; height: 32px; }
   .publish-workbench { flex-direction: column; }
   .publish-master { width: 100%; }
 }
+
+/* ---------------------------------------------------------------- 音色参考直录 */
+.voice-rec-box {
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+.voice-rec-prompt {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px dashed var(--border);
+  font-size: 15px;
+  line-height: 1.6;
+  color: var(--text-primary);
+}
+.voice-rec-prompt.empty {
+  color: var(--text-muted);
+  font-size: 13px;
+}
+.voice-rec-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 13px;
+  color: var(--text-primary);
+}
+.voice-rec-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--critical);
+  animation: voiceRecPulse 1s infinite;
+}
+@keyframes voiceRecPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.85); }
+}
+.voice-rec-meter {
+  height: 6px;
+  border-radius: 99px;
+  background: var(--bg);
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+.voice-rec-meter-fill {
+  height: 100%;
+  background: var(--good);
+  transition: width 80ms linear;
+}
+.voice-ready-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-weight: 600;
+  background: rgba(63, 179, 107, 0.16);
+  color: var(--good);
+  border: 1px solid rgba(63, 179, 107, 0.45);
+}

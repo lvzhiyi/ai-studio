@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { API_BASE, api, VOICE_OPTIONS, VOICES, type SceneAsset, type VoiceAsset } from "../api";
 import { ErrorBox, Field, Loading, Tabs } from "../components/ui";
-import { go, useAsync } from "../hooks";
+import { go, href, useAsync } from "../hooks";
 import { Characters } from "./Characters";
 import { CardDelete } from "../components/CardDelete";
 
@@ -10,6 +10,259 @@ const SAMPLE_DESIGN_TEXT = {
   chinese: "今天天气真不错，阳光照在窗边很舒服，我们慢慢聊聊接下来的故事。",
   english: "The morning light feels warm by the window today, let me tell you what happened next.",
 } as const;
+const DEFAULT_SAMPLE_LINE = "大家好，这是我刚刚录制克隆好的专属声音，听听看自然不自然。";
+const MAX_VOICE_REC_SEC = 28;
+const MIN_VOICE_REC_SEC = 1.2;
+
+function pickVoiceRecorderMime(): string {
+  if (typeof MediaRecorder === "undefined") return "";
+  const candidates = [
+    "audio/webm;codecs=opus",
+    "audio/mp4",
+    "audio/webm",
+    "audio/ogg;codecs=opus",
+  ];
+  return candidates.find((m) => MediaRecorder.isTypeSupported(m)) ?? "";
+}
+
+function normalizeRecordedAudio(blob: Blob, preferredMime: string): File {
+  const base = (blob.type || preferredMime || "audio/webm").split(";", 1)[0].trim().toLowerCase();
+  if (base === "audio/mp4" || base === "video/mp4") {
+    return new File([blob], "voice-ref.m4a", { type: "audio/mp4" });
+  }
+  if (base === "audio/ogg") {
+    return new File([blob], "voice-ref.ogg", { type: "audio/ogg" });
+  }
+  if (base === "audio/wav" || base === "audio/x-wav") {
+    return new File([blob], "voice-ref.wav", { type: "audio/wav" });
+  }
+  return new File([blob], "voice-ref.webm", { type: "audio/webm" });
+}
+
+function formatRecSec(sec: number): string {
+  const total = Math.max(0, Math.floor(sec));
+  const mm = String(Math.floor(total / 60)).padStart(2, "0");
+  const ss = String(total % 60).padStart(2, "0");
+  return `${mm}:${ss}`;
+}
+
+function VoiceRefRecorder({
+  refText,
+  hasRefAudio,
+  disabled,
+  canRecord,
+  saving,
+  onRecorded,
+}: {
+  refText: string;
+  hasRefAudio: boolean;
+  disabled: boolean;
+  canRecord: boolean;
+  saving: boolean;
+  onRecorded: (file: File) => Promise<void>;
+}) {
+  const [recording, setRecording] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [level, setLevel] = useState(0);
+  const [recError, setRecError] = useState("");
+
+  const streamRef = useRef<MediaStream | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<BlobPart[]>([]);
+  const timerRef = useRef<number | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const startAtRef = useRef(0);
+  const discardRef = useRef(false);
+  const onRecordedRef = useRef(onRecorded);
+  onRecordedRef.current = onRecorded;
+
+  const cleanup = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      void audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+    recorderRef.current = null;
+    setLevel(0);
+  }, []);
+
+  useEffect(() => () => {
+    discardRef.current = true;
+    const rec = recorderRef.current;
+    if (rec && rec.state !== "inactive") {
+      try { rec.stop(); } catch { /* ignore */ }
+    }
+    cleanup();
+  }, [cleanup]);
+
+  function stopAndSave() {
+    discardRef.current = false;
+    const rec = recorderRef.current;
+    if (rec && rec.state !== "inactive") {
+      rec.stop();
+    }
+  }
+
+  function cancelRecording() {
+    discardRef.current = true;
+    const rec = recorderRef.current;
+    if (rec && rec.state !== "inactive") {
+      rec.stop();
+    } else {
+      cleanup();
+      setRecording(false);
+      setElapsedSec(0);
+    }
+  }
+
+  async function startRecording() {
+    if (!canRecord) {
+      setRecError("请先在上方填写「音色名称」和「参考音频对应文本」，再开始录制。");
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      setRecError("当前浏览器不支持麦克风直录，请改用下方「上传参考音频」。");
+      return;
+    }
+    setRecError("");
+    discardRef.current = false;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        video: false,
+      });
+      streamRef.current = stream;
+
+      const preferredMime = pickVoiceRecorderMime();
+      const recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
+      recorderRef.current = recorder;
+      chunksRef.current = [];
+      startAtRef.current = Date.now();
+      setElapsedSec(0);
+      setRecording(true);
+
+      // 实时音量条（不可用时静默跳过）
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        try {
+          const ctx = new AudioCtx();
+          const source = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 256;
+          source.connect(analyser);
+          audioCtxRef.current = ctx;
+          const bins = new Uint8Array(analyser.frequencyBinCount);
+          const tickLevel = () => {
+            if (!audioCtxRef.current) return;
+            analyser.getByteTimeDomainData(bins);
+            let peak = 0;
+            for (let i = 0; i < bins.length; i++) {
+              const v = Math.abs(bins[i] - 128) / 128;
+              if (v > peak) peak = v;
+            }
+            setLevel(Math.min(100, Math.round(peak * 180)));
+            rafRef.current = window.requestAnimationFrame(tickLevel);
+          };
+          rafRef.current = window.requestAnimationFrame(tickLevel);
+        } catch {
+          // ignore meter init failure
+        }
+      }
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunksRef.current.push(ev.data);
+      };
+      recorder.onerror = () => {
+        cleanup();
+        setRecording(false);
+        setRecError("录音中断，请检查麦克风后重试。");
+      };
+      recorder.onstop = () => {
+        const durSec = (Date.now() - startAtRef.current) / 1000;
+        const rawChunks = chunksRef.current;
+        const mime = recorder.mimeType || preferredMime || "audio/webm";
+        const wasDiscarded = discardRef.current;
+        cleanup();
+        setRecording(false);
+        setElapsedSec(0);
+        if (wasDiscarded) return;
+        const blob = new Blob(rawChunks, { type: mime });
+        if (durSec < MIN_VOICE_REC_SEC || !blob.size) {
+          setRecError(`录音不足 ${MIN_VOICE_REC_SEC} 秒，请完整读完下方参考文本后再点停止。`);
+          return;
+        }
+        const file = normalizeRecordedAudio(blob, mime);
+        void onRecordedRef.current(file).catch((err) => {
+          setRecError(err instanceof Error ? err.message : "参考干声保存失败，请重试");
+        });
+      };
+
+      recorder.start(250);
+      timerRef.current = window.setInterval(() => {
+        const sec = (Date.now() - startAtRef.current) / 1000;
+        setElapsedSec(sec);
+        if (sec >= MAX_VOICE_REC_SEC) {
+          stopAndSave();
+        }
+      }, 200);
+    } catch (err) {
+      cleanup();
+      setRecording(false);
+      const msg = err instanceof Error ? err.message : "无法访问麦克风";
+      setRecError(`麦克风不可用或权限被拒绝（${msg}），请在浏览器地址栏允许麦克风后重试。`);
+    }
+  }
+
+  return <div className="voice-rec-box stack tight">
+    <div className="row wrap" style={{ justifyContent: "space-between", alignItems: "center" }}>
+      <strong>麦克风直接录制（推荐 · 录完即得克隆音色）</strong>
+      <span className="muted small">照下方文字清晰朗读 5–15 秒，最长 {MAX_VOICE_REC_SEC} 秒自动停止</span>
+    </div>
+    <div className={`voice-rec-prompt ${refText.trim() ? "" : "empty"}`}>
+      {refText.trim() ? `“${refText.trim()}”` : "请先在上方「参考音频对应文本」填写你要朗读的话，或点「填入中文样句」。"}
+    </div>
+    {recording ? <div className="stack tight">
+      <div className="row wrap" style={{ justifyContent: "space-between", alignItems: "center" }}>
+        <div className="voice-rec-live">
+          <span className="voice-rec-dot" />
+          <span>正在录音 {formatRecSec(elapsedSec)} / {formatRecSec(MAX_VOICE_REC_SEC)}</span>
+        </div>
+        <div className="row wrap">
+          <button type="button" className="btn primary" onClick={stopAndSave}>⏹ 停止并保存音色</button>
+          <button type="button" className="btn ghost" onClick={cancelRecording}>取消</button>
+        </div>
+      </div>
+      <div className="voice-rec-meter" aria-label="麦克风输入音量">
+        <div className="voice-rec-meter-fill" style={{ width: `${Math.max(4, level)}%` }} />
+      </div>
+    </div> : <div className="row wrap" style={{ alignItems: "center" }}>
+      <button
+        type="button"
+        className="btn primary"
+        disabled={disabled || saving || !canRecord}
+        onClick={() => void startRecording()}
+      >
+        {saving ? "正在保存并生成克隆音色…" : hasRefAudio ? "🎙 重新录制参考干声" : "🎙 开始录制参考干声"}
+      </button>
+      {!canRecord && <span className="muted small">需先填写音色名称与参考音频对应文本</span>}
+    </div>}
+    {recError && <div className="small" style={{ color: "var(--critical)" }}>{recError}</div>}
+  </div>;
+}
 
 export function Assets({ tab }: { tab?: string }) {
   const active = tab === "scenes" || tab === "voices" ? tab : "characters";
@@ -127,6 +380,36 @@ function PresetForm({ item, label, onSaved, reload }: {
 
   const cloneReady = mode === "builtin" || (!!voice?.ref_audio && !!(voice?.ref_text || "").trim());
 
+  async function handleRecordedVoice(file: File) {
+    if (!name.trim() || !refText.trim()) {
+      throw new Error("请先填写「音色名称」和「参考音频对应文本」");
+    }
+    await run(async () => {
+      // 新建或有未保存修改时先保存文字档案，等音频上传成功后再触发 onSaved（避免 key 切换提前卸载表单）
+      const target = (!voice || dirty)
+        ? await api.saveVoice({
+          name,
+          mode: "clone",
+          voice: "",
+          emotion: "",
+          design_prompt: designPrompt,
+          ref_text: refText,
+        }, voice?.id)
+        : voice;
+      const uploaded = await api.uploadVoiceReference(target.id, file);
+      setName(uploaded.name);
+      setMode(uploaded.mode === "clone" ? "clone" : "builtin");
+      setTone(uploaded.voice);
+      setEmotion(uploaded.emotion);
+      setDesignPrompt(uploaded.design_prompt ?? "");
+      setRefText(uploaded.ref_text ?? refText);
+      if (!line.trim()) setLine(DEFAULT_SAMPLE_LINE);
+      setRefVersion(Date.now());
+      onSaved(uploaded);
+      setStatus("参考干声已录入并标准化，克隆音色已就绪！可直接生成试听或在口播工坊选用。");
+    });
+  }
+
   return <section className="card stack grow">
     <h2>{item ? `编辑${label}：${item.name}` : `新建${label}`}</h2>
     <form className="stack" onSubmit={(event) => {
@@ -212,8 +495,21 @@ function PresetForm({ item, label, onSaved, reload }: {
       </Field>
     </div>}
     {label === "音色" && mode === "clone" && <div className="stack tight">
-      <h3>参考干声</h3>
-      <p className="muted small">{voice ? "按音色描述自动捏一条干声，或上传 1–30 秒清晰人声（自动标准化为 24kHz 单声道）。" : "先保存音色资料，再生成或上传参考音频。"}</p>
+      <div className="row wrap" style={{ alignItems: "center" }}>
+        <h3>参考干声</h3>
+        {cloneReady && <span className="voice-ready-badge">✓ 克隆音色已就绪</span>}
+      </div>
+      <p className="muted small">
+        直接用麦克风照读录制、按描述 AI 捏音色，或上传 1–30 秒清晰人声（自动转码保存为 24kHz 单声道干声）。
+      </p>
+      <VoiceRefRecorder
+        refText={refText}
+        hasRefAudio={Boolean(voice?.ref_audio)}
+        disabled={Boolean(job)}
+        canRecord={Boolean(name.trim() && refText.trim())}
+        saving={busy}
+        onRecorded={handleRecordedVoice}
+      />
       <div className="form-row">
         <Field size="xs" label="生成语种">
           <select value={designLang} disabled={!voice || busy || !!job} onChange={(e) => setDesignLang(e.target.value as "chinese" | "english")}>
@@ -247,8 +543,13 @@ function PresetForm({ item, label, onSaved, reload }: {
             });
           }} />
       </Field>
-      {voice?.ref_audio && <div className="stack tight"><span className="muted small">当前参考干声</span>
-        <audio controls src={`${API_BASE}${voice.ref_audio}&refresh=${refVersion}`} /></div>}
+      {voice?.ref_audio && <div className="stack tight">
+        <div className="row wrap" style={{ justifyContent: "space-between", alignItems: "center" }}>
+          <span className="muted small">当前参考干声</span>
+          <a className="small" href={href("explainer")}>去口播工坊选用此音色 →</a>
+        </div>
+        <audio controls src={`${API_BASE}${voice.ref_audio}&refresh=${refVersion}`} />
+      </div>}
     </div>}
     {label === "音色" && <div className="stack tight">
       <h3>旁白试听</h3>

@@ -1,6 +1,16 @@
 import { BadGatewayException, BadRequestException, ConflictException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { ModelSettings, type GrantContext } from '../llm/model-settings';
 import { ConfigService } from '@nestjs/config';
+import type {
+  ExplainerAspectRatio,
+  ExplainerCalloutBox,
+  ExplainerChapter,
+  ExplainerFormatPreset,
+  ExplainerGraphLayout,
+  ExplainerGraphNode,
+  ExplainerPackSummary,
+  ExplainerThemeAccent,
+} from '../explainer/explainer.types';
 import type { ChannelLanguage, Character, PackagingConfig, SceneReference, SubjectType } from '../vlog/vlog.store';
 import {
   ENGINE_STEPS,
@@ -624,6 +634,477 @@ export class StudioEngineAdapter implements EngineAdapter {
     if (!result.ok && result.status !== 404) this.fail('清理选材目录', result);
   }
 
+  async uploadExplainerRecording(scope: string, id: string, segId: string, body: Buffer, mime: string) {
+    const response = await fetch(
+      `${this.baseUrl}/api/explainer/${scope}/${encodeURIComponent(id)}/segments/${encodeURIComponent(segId)}/recording`,
+      {
+        method: 'PUT',
+        signal: AbortSignal.timeout(120_000),
+        redirect: 'error',
+        headers: { 'content-type': mime },
+        body: new Uint8Array(body),
+      },
+    ).catch(() => { throw new BadGatewayException('口播录制处理服务暂不可用'); });
+    if (response.status === 409) throw new ConflictException('当前有口播合片任务正在执行，请稍后再试');
+    if (!response.ok) {
+      const failure = await response.json().catch(() => null) as { error?: string } | null;
+      if (response.status === 404 && !failure?.error) {
+        throw new BadGatewayException('执行引擎未加载口播接口（HTTP 404），请重启本机 studio web 引擎后重试');
+      }
+      throw new BadRequestException(failure?.error || `口播录制文件处理失败（HTTP ${response.status}）`);
+    }
+    return response.json() as Promise<{ asset: string; hasVideo: boolean; durationSec: number }>;
+  }
+
+  async uploadExplainerBroll(scope: string, id: string, segId: string, body: Buffer, mime: string) {
+    const response = await fetch(
+      `${this.baseUrl}/api/explainer/${scope}/${encodeURIComponent(id)}/segments/${encodeURIComponent(segId)}/broll`,
+      {
+        method: 'PUT',
+        signal: AbortSignal.timeout(90_000),
+        redirect: 'error',
+        headers: { 'content-type': mime },
+        body: new Uint8Array(body),
+      },
+    ).catch(() => { throw new BadGatewayException('演示素材处理服务暂不可用'); });
+    if (response.status === 409) throw new ConflictException('当前有口播合片任务正在执行，请稍后再试');
+    if (!response.ok) {
+      const failure = await response.json().catch(() => null) as { error?: string } | null;
+      if (response.status === 404 && !failure?.error) {
+        throw new BadGatewayException('执行引擎未加载口播接口（HTTP 404），请重启本机 studio web 引擎后重试');
+      }
+      throw new BadRequestException(failure?.error || `演示素材上传失败（HTTP ${response.status}）`);
+    }
+    return response.json() as Promise<{ asset: string; kind: 'image' | 'video' }>;
+  }
+
+  async deleteExplainerSegmentMedia(
+    scope: string,
+    id: string,
+    segId: string,
+    slot: 'recording' | 'broll',
+    signal = AbortSignal.timeout(10_000),
+  ) {
+    const result = await this.send(
+      'DELETE',
+      `/api/explainer/${scope}/${encodeURIComponent(id)}/segments/${encodeURIComponent(segId)}/${slot}`,
+      signal,
+    );
+    if (result.status === 409) throw new ConflictException('当前有口播合片任务正在执行，请稍后再试');
+    if (!result.ok && result.status !== 404) this.fail('删除分段素材', result);
+    return { deleted: true };
+  }
+
+  async synthesizeExplainerSegmentLocalTts(
+    scope: string,
+    id: string,
+    segId: string,
+    payload: {
+      narration: string;
+      voiceId?: string;
+      builtinVoice?: string;
+    },
+    signal = AbortSignal.timeout(90_000),
+  ): Promise<{ asset: string; hasVideo: boolean; durationSec: number; provider?: 'local' }> {
+    const result = await this.send(
+      'POST',
+      `/api/explainer/${scope}/${encodeURIComponent(id)}/segments/${encodeURIComponent(segId)}/tts`,
+      signal,
+      payload,
+      undefined,
+      90_000,
+    );
+    if (result.status === 409) throw new ConflictException('当前有口播合片任务正在执行，请稍后再试');
+    if (result.status === 404) {
+      const msg = (() => { try { return (JSON.parse(result.text) as { error?: string }).error; } catch { return undefined; } })();
+      if (!msg) {
+        throw new BadGatewayException('执行引擎未加载口播本地配音接口（HTTP 404），请重启本机 studio web 引擎后重试');
+      }
+      throw new NotFoundException(msg);
+    }
+    if (result.status === 400) {
+      const msg = (() => { try { return (JSON.parse(result.text) as { error?: string }).error; } catch { return undefined; } })();
+      throw new BadRequestException(msg || '本地配音参数有误');
+    }
+    if (!result.ok) this.fail('口播本地配音', result);
+    return this.parseJson<{ asset: string; hasVideo: boolean; durationSec: number; provider?: 'local' }>(
+      result.text,
+      '本地配音返回格式不正确',
+    );
+  }
+
+  async uploadExplainerAvatarPortrait(scope: string, id: string, body: Buffer, mime: string) {
+    const response = await fetch(
+      `${this.baseUrl}/api/explainer/${scope}/${encodeURIComponent(id)}/avatar-portrait`,
+      {
+        method: 'PUT',
+        signal: AbortSignal.timeout(30_000),
+        redirect: 'error',
+        headers: { 'content-type': mime },
+        body: new Uint8Array(body),
+      },
+    ).catch(() => { throw new BadGatewayException('分身人像保存服务暂不可用'); });
+    if (response.status === 409) throw new ConflictException('当前有口播合片任务正在执行，请稍后再试');
+    if (!response.ok) {
+      const failure = await response.json().catch(() => null) as { error?: string } | null;
+      if (response.status === 404 && !failure?.error) {
+        throw new BadGatewayException('执行引擎未加载数字分身形象接口（HTTP 404），请重启本机 studio web 引擎后重试');
+      }
+      throw new BadRequestException(failure?.error || `分身人像上传失败（HTTP ${response.status}）`);
+    }
+    return response.json() as Promise<{ asset: string; width: number; height: number }>;
+  }
+
+  async setExplainerAvatarFromCharacter(
+    scope: string,
+    id: string,
+    characterId: string,
+    signal = AbortSignal.timeout(15_000),
+  ): Promise<{ asset: string; characterId: string; width: number; height: number }> {
+    const result = await this.send(
+      'POST',
+      `/api/explainer/${scope}/${encodeURIComponent(id)}/avatar-portrait/character`,
+      signal,
+      { characterId },
+    );
+    if (result.status === 409) throw new ConflictException('当前有口播合片任务正在执行，请稍后再试');
+    if (result.status === 404) {
+      const msg = (() => { try { return (JSON.parse(result.text) as { error?: string }).error; } catch { return undefined; } })();
+      throw new NotFoundException(msg || '找不到所选角色或引擎尚未重启加载新接口');
+    }
+    if (result.status === 400) {
+      const msg = (() => { try { return (JSON.parse(result.text) as { error?: string }).error; } catch { return undefined; } })();
+      throw new BadRequestException(msg || '角色定妆照参数无效');
+    }
+    if (!result.ok) this.fail('套用角色定妆照', result);
+    return this.parseJson<{ asset: string; characterId: string; width: number; height: number }>(
+      result.text,
+      '角色套用返回格式不正确',
+    );
+  }
+
+  async deleteExplainerAvatarPortrait(scope: string, id: string, signal = AbortSignal.timeout(10_000)) {
+    const result = await this.send(
+      'DELETE',
+      `/api/explainer/${scope}/${encodeURIComponent(id)}/avatar-portrait`,
+      signal,
+    );
+    if (result.status === 409) throw new ConflictException('当前有口播合片任务正在执行，请稍后再试');
+    if (!result.ok && result.status !== 404) this.fail('删除分身人像', result);
+    return { deleted: true };
+  }
+
+  async uploadExplainerSegmentAvatarVideo(scope: string, id: string, segId: string, body: Buffer, mime = 'video/mp4') {
+    const response = await fetch(
+      `${this.baseUrl}/api/explainer/${scope}/${encodeURIComponent(id)}/segments/${encodeURIComponent(segId)}/avatar-video`,
+      {
+        method: 'PUT',
+        signal: AbortSignal.timeout(90_000),
+        redirect: 'error',
+        headers: { 'content-type': mime },
+        body: new Uint8Array(body),
+      },
+    ).catch(() => { throw new BadGatewayException('数字分身视频保存服务暂不可用'); });
+    if (response.status === 409) throw new ConflictException('当前有口播合片任务正在执行，请稍后再试');
+    if (!response.ok) {
+      const failure = await response.json().catch(() => null) as { error?: string } | null;
+      if (response.status === 404 && !failure?.error) {
+        throw new BadGatewayException('执行引擎未加载数字分身视频接口（HTTP 404），请重启本机 studio web 引擎后重试');
+      }
+      throw new BadRequestException(failure?.error || `数字分身视频保存失败（HTTP ${response.status}）`);
+    }
+    return response.json() as Promise<{ asset: string; hasVideo: boolean; durationSec: number }>;
+  }
+
+  async getExplainerLocalAvatarStatus(scope: string) {
+    try {
+      const result = await this.send(
+        'GET',
+        `/api/explainer/${scope}/avatar/local-status`,
+        AbortSignal.timeout(5_000),
+      );
+      if (!result.ok) {
+        return {
+          available: false,
+          cached: false,
+          modelRepo: 'mlx-community/MuseTalk-1.5-fp16',
+          hasDefaultPortrait: false,
+          hasDefaultBaseVideo: false,
+          reason: result.status === 404 ? '执行引擎尚未加载本地数字分身接口，请重启 studio web 引擎' : '获取本机数字分身状态失败',
+        };
+      }
+      return this.parseJson<{
+        available: boolean;
+        cached: boolean;
+        modelRepo: string;
+        hasDefaultPortrait: boolean;
+        hasDefaultBaseVideo: boolean;
+        reason?: string;
+      }>(result.text, '本地数字分身状态格式不正确');
+    } catch {
+      return {
+        available: false,
+        cached: false,
+        modelRepo: 'mlx-community/MuseTalk-1.5-fp16',
+        hasDefaultPortrait: false,
+        hasDefaultBaseVideo: false,
+        reason: '执行引擎暂不可用',
+      };
+    }
+  }
+
+  async uploadExplainerAvatarBaseVideo(
+    scope: string,
+    id: string,
+    body: Buffer,
+    mime: string,
+    saveDefault = false,
+  ) {
+    const qs = saveDefault ? '?saveDefault=1' : '';
+    const response = await fetch(
+      `${this.baseUrl}/api/explainer/${scope}/${encodeURIComponent(id)}/avatar-base-video${qs}`,
+      {
+        method: 'PUT',
+        signal: AbortSignal.timeout(120_000),
+        redirect: 'error',
+        headers: { 'content-type': mime },
+        body: new Uint8Array(body),
+      },
+    ).catch(() => { throw new BadGatewayException('分身底片视频保存服务暂不可用'); });
+    if (response.status === 409) throw new ConflictException('当前有口播合片任务正在执行，请稍后再试');
+    if (!response.ok) {
+      const failure = await response.json().catch(() => null) as { error?: string } | null;
+      if (response.status === 404 && !failure?.error) {
+        throw new BadGatewayException('执行引擎未加载数字分身底片接口（HTTP 404），请重启本机 studio web 引擎后重试');
+      }
+      throw new BadRequestException(failure?.error || `分身底片视频保存失败（HTTP ${response.status}）`);
+    }
+    return response.json() as Promise<{
+      asset: string;
+      durationSec: number;
+      width: number;
+      height: number;
+      portraitAsset: string | null;
+      hasDefaultBaseVideo?: boolean;
+    }>;
+  }
+
+  async deleteExplainerAvatarBaseVideo(scope: string, id: string, signal = AbortSignal.timeout(10_000)) {
+    const result = await this.send(
+      'DELETE',
+      `/api/explainer/${scope}/${encodeURIComponent(id)}/avatar-base-video`,
+      signal,
+    );
+    if (result.status === 409) throw new ConflictException('当前有口播合片任务正在执行，请稍后再试');
+    if (!result.ok && result.status !== 404) this.fail('删除分身底片视频', result);
+    return { deleted: true };
+  }
+
+  async saveExplainerDefaultAvatar(scope: string, id: string, signal = AbortSignal.timeout(15_000)) {
+    const result = await this.send(
+      'POST',
+      `/api/explainer/${scope}/${encodeURIComponent(id)}/avatar/save-default`,
+      signal,
+      {},
+    );
+    if (result.status === 400) {
+      const msg = (() => { try { return (JSON.parse(result.text) as { error?: string }).error; } catch { return undefined; } })();
+      throw new BadRequestException(msg || '无法保存全局默认分身');
+    }
+    if (!result.ok) this.fail('保存全局默认分身', result);
+    return this.parseJson<{ hasDefaultPortrait: boolean; hasDefaultBaseVideo: boolean }>(
+      result.text,
+      '全局默认分身返回格式不正确',
+    );
+  }
+
+  async applyExplainerDefaultAvatar(scope: string, id: string, signal = AbortSignal.timeout(15_000)) {
+    const result = await this.send(
+      'POST',
+      `/api/explainer/${scope}/${encodeURIComponent(id)}/avatar/apply-default`,
+      signal,
+      {},
+    );
+    if (result.status === 409) throw new ConflictException('当前有口播合片任务正在执行，请稍后再试');
+    if (result.status === 400) {
+      const msg = (() => { try { return (JSON.parse(result.text) as { error?: string }).error; } catch { return undefined; } })();
+      throw new BadRequestException(msg || '尚未设置全局默认分身');
+    }
+    if (!result.ok) this.fail('套用全局默认分身', result);
+    return this.parseJson<{
+      portraitAsset: string | null;
+      baseVideoAsset: string | null;
+      baseVideoDurationSec: number | null;
+    }>(result.text, '套用全局默认分身返回格式不正确');
+  }
+
+  async generateExplainerSegmentLocalAvatar(
+    scope: string,
+    id: string,
+    segId: string,
+    signal = AbortSignal.timeout(600_000),
+  ): Promise<{ asset: string; hasVideo: boolean; durationSec: number; sourceKind?: 'image' | 'video'; frames?: number; elapsedSec?: number }> {
+    const result = await this.send(
+      'POST',
+      `/api/explainer/${scope}/${encodeURIComponent(id)}/segments/${encodeURIComponent(segId)}/local-avatar`,
+      signal,
+      {},
+      undefined,
+      600_000,
+    );
+    if (result.status === 409) throw new ConflictException('当前有口播合片任务正在执行，请稍后再试');
+    if (result.status === 404) {
+      const msg = (() => { try { return (JSON.parse(result.text) as { error?: string }).error; } catch { return undefined; } })();
+      if (!msg) {
+        throw new BadGatewayException('执行引擎未加载本地数字分身接口（HTTP 404），请重启本机 studio web 引擎后重试');
+      }
+      throw new NotFoundException(msg);
+    }
+    if (result.status === 400) {
+      const msg = (() => { try { return (JSON.parse(result.text) as { error?: string }).error; } catch { return undefined; } })();
+      throw new BadRequestException(msg || '本地数字分身生成参数有误');
+    }
+    if (!result.ok) this.fail('本地数字分身生成', result);
+    return this.parseJson<{
+      asset: string;
+      hasVideo: boolean;
+      durationSec: number;
+      sourceKind?: 'image' | 'video';
+      frames?: number;
+      elapsedSec?: number;
+    }>(result.text, '本地数字分身生成返回格式不正确');
+  }
+
+  async submitExplainerCompose(
+    scope: string,
+    id: string,
+    payload: {
+      title: string;
+      coverTitle: string;
+      coverSubtitle: string;
+      trimSilence: boolean;
+      formatPreset?: ExplainerFormatPreset;
+      aspectRatio?: ExplainerAspectRatio;
+      themeAccent?: ExplainerThemeAccent;
+      chapters?: ExplainerChapter[];
+      voiceId?: string;
+      builtinVoice?: string;
+      packaging: {
+        hardSubtitles: boolean;
+        subtitleStyle: string;
+        bgmPreset: string;
+      };
+      segments: Array<{
+        id: string;
+        role: string;
+        label: string;
+        narration: string;
+        visualType: string;
+        chapterId?: string;
+        pipCamera?: boolean;
+        callout?: string;
+        calloutBox?: ExplainerCalloutBox;
+        screenTask?: string;
+        graphLayout?: ExplainerGraphLayout;
+        graphNodes?: ExplainerGraphNode[];
+        cardKind?: string;
+        cardTitle?: string;
+        cardMetric?: string;
+        cardItems?: string[];
+      }>;
+    },
+    signal = AbortSignal.timeout(15_000),
+  ): Promise<EnginePreviewJob> {
+    const result = await this.send('POST', `/api/explainer/${scope}/${encodeURIComponent(id)}/compose`, signal, payload);
+    if (result.status === 409) throw new ConflictException('口播合片任务正在执行，请稍候');
+    if (result.status === 404) {
+      throw new BadGatewayException('执行引擎未加载口播接口（HTTP 404），请重启本机 studio web 引擎后重试');
+    }
+    if (result.status === 400) {
+      const msg = (() => { try { return (JSON.parse(result.text) as { error?: string }).error; } catch { return undefined; } })();
+      throw new BadRequestException(msg || '口播合成参数有误');
+    }
+    if (!result.ok) this.fail('提交口播合片', result);
+    return this.previewJob(result);
+  }
+
+  async explainerMedia(scope: string, id: string, asset: string, signal: AbortSignal, range?: string) {
+    const response = await fetch(
+      `${this.baseUrl}/api/explainer/${scope}/${encodeURIComponent(id)}/media/${encodeURIComponent(asset)}`,
+      {
+        signal,
+        redirect: 'error',
+        headers: range ? { range } : {},
+      },
+    ).catch(() => { throw new BadGatewayException('执行引擎暂不可用'); });
+    if (response.ok || response.status === 416) return response;
+    await response.body?.cancel();
+    if (response.status === 404) throw new NotFoundException('口播媒体文件尚未生成');
+    throw new BadGatewayException('读取口播媒体文件失败');
+  }
+
+  async deleteExplainerWorkspace(scope: string, id: string, signal = AbortSignal.timeout(10_000)) {
+    const result = await this.send('DELETE', `/api/explainer/${scope}/${encodeURIComponent(id)}`, signal);
+    if (result.status === 409) throw new ConflictException('当前项目仍有运行中的合片任务，请结束后再删除');
+    if (!result.ok && result.status !== 404) this.fail('清理口播目录', result);
+  }
+
+  async exportExplainerPack(
+    scope: string,
+    id: string,
+    payload: {
+      title: string;
+      topic: string;
+      coverTitle: string;
+      coverSubtitle: string;
+      personalTake?: string;
+      sourceUrls?: Array<{ title: string; url: string; platform: string }>;
+      trimSilence: boolean;
+      formatPreset?: ExplainerFormatPreset;
+      aspectRatio?: ExplainerAspectRatio;
+      themeAccent?: ExplainerThemeAccent;
+      chapters?: ExplainerChapter[];
+      segments: Array<{
+        id: string;
+        role: string;
+        label: string;
+        narration: string;
+        visualType: string;
+        chapterId?: string;
+        pipCamera?: boolean;
+        callout?: string;
+        calloutBox?: ExplainerCalloutBox;
+        screenTask?: string;
+        graphLayout?: ExplainerGraphLayout;
+        graphNodes?: ExplainerGraphNode[];
+        cardKind?: string;
+        cardTitle?: string;
+        cardMetric?: string;
+        cardItems?: string[];
+      }>;
+    },
+    signal = AbortSignal.timeout(180_000),
+  ): Promise<ExplainerPackSummary> {
+    const result = await this.send(
+      'POST',
+      `/api/explainer/${scope}/${encodeURIComponent(id)}/export-pack`,
+      signal,
+      payload,
+      undefined,
+      180_000,
+    );
+    if (result.status === 409) throw new ConflictException('请等待当前口播合片任务结束后再导出素材包');
+    if (result.status === 404) {
+      throw new BadGatewayException('执行引擎未加载素材包导出接口（HTTP 404），请重启本机 studio web 引擎后重试');
+    }
+    if (result.status === 400) {
+      const msg = (() => { try { return (JSON.parse(result.text) as { error?: string }).error; } catch { return undefined; } })();
+      throw new BadRequestException(msg || '素材包导出参数有误');
+    }
+    if (!result.ok) this.fail('导出 ChatCut 素材包', result);
+    return this.parseJson<ExplainerPackSummary>(result.text, 'ChatCut 素材包返回格式不正确');
+  }
+
   async probeMedia(sourceRelPath: string, signal = AbortSignal.timeout(10_000)): Promise<EngineMediaProbe | null> {
     const result = await this.send('POST', '/api/media/probe', signal, { sourceRelPath });
     if (result.status === 404) return null;
@@ -733,10 +1214,17 @@ export class StudioEngineAdapter implements EngineAdapter {
     return headers;
   }
 
-  private async send(method: string, path: string, signal: AbortSignal, body?: unknown, headers?: Record<string, string>): Promise<HttpResult> {
+  private async send(
+    method: string,
+    path: string,
+    signal: AbortSignal,
+    body?: unknown,
+    headers?: Record<string, string>,
+    timeoutMs = this.timeoutMs,
+  ): Promise<HttpResult> {
     // 自己计时并在结束后清掉，避免成功请求也把超时句柄留到 10 秒后。
     const timeout = new AbortController();
-    const timer = setTimeout(() => timeout.abort(), this.timeoutMs);
+    const timer = setTimeout(() => timeout.abort(), timeoutMs);
     const combined = AbortSignal.any([signal, timeout.signal]);
     try {
       const response = await fetch(`${this.baseUrl}${path}`, {

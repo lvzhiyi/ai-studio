@@ -1,0 +1,65 @@
+import { Injectable, NotFoundException } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { ExplainerProject } from './explainer.types';
+
+const SAFE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+@Injectable()
+export class ExplainerStore {
+  private get dir() {
+    return process.env.EXPLAINER_DATA_DIR || 'data/explainer';
+  }
+
+  private fileOf(owner: string): string {
+    if (!/^(local|[a-f0-9]{64})$/.test(owner)) throw new NotFoundException();
+    return join(this.dir, `${owner}.json`);
+  }
+
+  private load(owner: string): ExplainerProject[] {
+    try {
+      const parsed = JSON.parse(readFileSync(this.fileOf(owner), 'utf8'));
+      return Array.isArray(parsed) ? (parsed as ExplainerProject[]) : [];
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+      return [];
+    }
+  }
+
+  private persist(owner: string, list: ExplainerProject[]) {
+    const file = this.fileOf(owner);
+    mkdirSync(join(file, '..'), { recursive: true, mode: 0o700 });
+    const tmp = `${file}.${randomUUID()}.tmp`;
+    writeFileSync(tmp, JSON.stringify(list), { mode: 0o600, flag: 'wx' });
+    renameSync(tmp, file);
+  }
+
+  list(owner: string): ExplainerProject[] {
+    return this.load(owner).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  get(owner: string, id: string): ExplainerProject {
+    if (!SAFE_ID.test(id)) throw new NotFoundException('找不到该口播项目');
+    const found = this.load(owner).find((p) => p.id === id);
+    if (!found) throw new NotFoundException('找不到该口播项目');
+    return found;
+  }
+
+  save(owner: string, project: ExplainerProject): ExplainerProject {
+    if (!SAFE_ID.test(project.id)) throw new NotFoundException('无效的口播项目 ID');
+    const all = this.load(owner);
+    const updated: ExplainerProject = { ...project, owner, updatedAt: new Date().toISOString() };
+    const next = [updated, ...all.filter((p) => p.id !== project.id)].slice(0, 120);
+    this.persist(owner, next);
+    return updated;
+  }
+
+  remove(owner: string, id: string): boolean {
+    if (!SAFE_ID.test(id)) throw new NotFoundException('找不到该口播项目');
+    const all = this.load(owner);
+    if (!all.some((p) => p.id === id)) return false;
+    this.persist(owner, all.filter((p) => p.id !== id));
+    return true;
+  }
+}

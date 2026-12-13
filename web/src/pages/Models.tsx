@@ -1,6 +1,6 @@
-import { Alert, Input } from "antd";
-import { useConfirmAction } from "../components/WorkspaceTheme";
-import { ErrorBox, Field, Loading } from "../components/ui";
+import { Alert, Input } from 'antd';
+import { useConfirmAction } from '../components/WorkspaceTheme';
+import { ErrorBox, Field, Loading } from '../components/ui';
 import {
   costApi,
   fmtTokens,
@@ -11,18 +11,32 @@ import {
   type CostSummaryResponse,
   type ModelPricingEntry,
   type PricingOverrideInput,
-} from "../cost-api";
-import { useToast } from "../hooks";
+} from '../cost-api';
+import './models.css';
+import { go, href, useToast } from '../hooks';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { modelApi, type ModelKind, type ModelSettingsView } from '../model-api';
 
 const categories = [
-  { id: 'text', label: '文字', local: 'LM Studio · 故事、分镜与看图质检' },
-  { id: 'image', label: '图片', local: 'ComfyUI · 出图与参考图编辑' },
-  { id: 'video', label: '视频', local: 'LTX · 图生视频' },
+  { id: 'text', label: '文字', local: 'LM Studio', usage: '故事、分镜与看图质检' },
+  { id: 'image', label: '图片', local: 'ComfyUI', usage: '生成图片与编辑参考图' },
+  { id: 'video', label: '视频', local: 'LTX', usage: '图片生成视频' },
 ] as const;
 
-export function Models() {
+const tabs = [
+  ['current', '当前模型'],
+  ['connections', '已存连接'],
+  ['add', '添加模型'],
+  ['budget', '费用与预算'],
+] as const;
+const geminiKey = (
+  <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">
+    获取 Gemini API Key ↗
+  </a>
+);
+export function Models({ section = 'current' }: { section?: string }) {
+  const page = tabs.some(([id]) => id === section) ? section : 'current';
+  const [pendingLogin, setPendingLogin] = useState(false);
   const confirmAction = useConfirmAction();
   const [view, setView] = useState<ModelSettingsView>();
   const [kind, setKind] = useState<ModelKind>('text');
@@ -34,8 +48,15 @@ export function Models() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const providers = view?.providers.filter(provider => provider.kind === kind) ?? [];
-  const provider = providers.find(item => item.id === providerId) ?? providers[0];
+  const providers = view?.providers.filter((provider) => provider.kind === kind) ?? [];
+  const provider = providers.find((item) => item.id === providerId) ?? providers[0];
+
+  useEffect(() => {
+    if (page !== 'add') setApiKey('');
+    if (page === 'add' && providerId === 'gemini')
+      document.getElementById('remote-model-key')?.focus({ preventScroll: true });
+    window.scrollTo(0, 0);
+  }, [page]);
 
   async function update(action: () => Promise<ModelSettingsView>, message = '') {
     setBusy(true);
@@ -53,98 +74,485 @@ export function Models() {
     }
   }
 
-  useEffect(() => { void update(modelApi.get); }, []);
+  useEffect(() => {
+    void update(modelApi.get);
+  }, []);
 
-  async function login(id?:string){
-    const popup=window.open('about:blank','_blank');
-    if(!popup){ setError('请允许弹窗后重试');return; }
-    popup.opener=null;
+  async function login(id?: string) {
+    const popup = window.open('about:blank', '_blank');
+    if (!popup) {
+      setError('请允许弹窗后重试');
+      return;
+    }
+    popup.opener = null;
     setBusy(true);
     setError('');
-    try{
+    try {
       popup.location.replace(await modelApi.login(id));
+      setPendingLogin(true);
       setNotice('请在授权页完成登录，返回后点「更新账号状态」。');
-    }catch(e){popup.close();setError((e as Error).message)}
-    finally{setBusy(false)}
+    } catch (e) {
+      popup.close();
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
   }
+  function configureGemini() {
+    setKind('text');
+    setProviderId('gemini');
+    setModel('');
+    setName('');
+    setApiKey('');
+    setBaseUrl('');
+    go('models', 'add');
+  }
+
   async function add(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (provider && await update(() => modelApi.add({ provider: provider.id, model: model || provider.model, name, apiKey,
-      ...(provider.customBaseUrl && { baseUrl }),
-    }), '已保存。选择该模型后开始使用。')) {
+    if (
+      provider &&
+      (await update(
+        () =>
+          modelApi.add({
+            provider: provider.id,
+            model: model || provider.model,
+            name,
+            apiKey,
+            ...(provider.customBaseUrl && { baseUrl }),
+          }),
+        '已保存。选择该模型后开始使用。',
+      ))
+    ) {
       setApiKey('');
       setName('');
+      go('models');
     }
   }
 
-  return <div className="model-settings">
-    <div className="page-head"><h1>模型管理</h1></div>
-    <p className="muted">文字、图片和视频默认在本地生成。主动切换到远端模型后，新任务将把相关提示词或参考图发送给所选服务商，费用由该服务商结算。</p>
-    <p className="muted">看图质检跟随「文字」模型，需要所选模型支持图片输入。</p>
-    {error && <Alert type="error" showIcon title={error} />}
-    {notice && <Alert type="success" showIcon title={notice} />}
-    {!view ? <button className="btn" disabled={busy} onClick={() => void update(modelApi.get)}>{busy ? '读取中…' : '重新连接'}</button> : <>
-      <section className="card stack">
-        <h2>订阅与 API 计费</h2>
-        <p>ChatGPT 仅在本机授权后可选。切换到对应账号后使用套餐额度，可在 ChatGPT 设置中管理用量。超限不会切换到付费 API。</p>
-        {view.allowChatGPT ? <div><button className="btn" disabled={busy} onClick={()=>void login()}>Continue with ChatGPT</button>{' '}
-        <button className="btn small" disabled={busy} onClick={()=>void update(modelApi.get,'已更新，请在文字模型中选择账号。')}>更新账号状态</button></div>:<p>当前服务未开放本机订阅登录。</p>}
-        <p className="muted">Google AI 订阅的第三方试点仅限指定编程代理，本工作台不在范围内。请在下方添加 Google Gemini API。API 独立计费，已领取且适用的 Google Cloud 抵扣用完后可能扣费。Google One AI 点数不可抵扣。<a href="https://ai.google.dev/gemini-api/docs/google-ai-plans" target="_blank" rel="noreferrer">查看说明</a></p>
-      </section>
-      {categories.map(category => {
-        const profiles = view.profiles.filter(profile => profile.kind === category.id);
-        return <section className="card" key={category.id}>
-          <h2>{category.label}</h2>
-          <Field size="lg" label="当前模型"><select disabled={busy} value={view.active[category.id] ?? 'local'}
-            onChange={event => void update(() => modelApi.select(category.id, event.target.value), '已切换模型。')}>
-            <option value="local">本地 · {category.local}</option>
-            {profiles.filter(p=>!p.signedOut).map(profile => <option key={profile.id} value={profile.id}>{profile.name} · {profile.model}</option>)}
-          </select></Field>
-          {profiles.map(profile => <p key={profile.id}>
-            {profile.name} <span className="muted">{profile.model}{profile.baseUrl && ` · ${profile.baseUrl}`}</span>{' '}
-            {profile.provider==='chatgpt' && (profile.signedOut?<button className="btn small" disabled={busy} onClick={()=>void login(profile.id)}>重新登录</button>:<>
-              <select aria-label="套餐模型" value={profile.model} disabled={busy} onChange={e=>void update(()=>modelApi.action(profile.id,'model',e.target.value))}>{profile.catalog?.map(m=><option key={m.slug} value={m.slug}>{m.display_name}</option>)}</select>
-              <button className="btn small" disabled={busy} onClick={()=>void update(()=>modelApi.action(profile.id,'refresh'),'已刷新授权和模型列表')}>刷新授权</button>
-              <button className="btn small" disabled={busy} onClick={async()=>{if(!await update(()=>modelApi.action(profile.id,'logout'),'已退出'))setView(await modelApi.get())}}>退出</button>
-            </>)}
-            {profile.kind==='text'&&!profile.signedOut&&<button className="btn small" disabled={busy} onClick={async()=>{if(await confirmAction('发送一条简短测试消息，将消耗套餐额度或产生 API 费用，继续吗？'))await update(()=>modelApi.action(profile.id,'test'),'测试成功，模型已返回文字。')}}>测试连接</button>}
-            <button type="button" className="btn small" disabled={busy || (profile.provider==='chatgpt'&&!profile.signedOut)}
-              onClick={async () => { if (await confirmAction(`删除模型配置「${profile.name}」？`)) await update(() => modelApi.remove(profile.id), '已移除模型。'); }}>移除</button>
-          </p>)}
-        </section>;
-      })}
-      <section className="card">
-        <h2>添加远端模型</h2>
-        <form onSubmit={add} autoComplete="off">
-          <fieldset disabled={busy}>
-            <Field size="sm" label="类别"><select value={kind} onChange={event => {
-              setKind(event.target.value as ModelKind); setProviderId(''); setModel(''); setApiKey(''); setBaseUrl('');
-            }}>{categories.map(category => <option key={category.id} value={category.id}>{category.label}</option>)}</select></Field>
-            <Field size="md" label="服务商"><select value={provider?.id ?? ''} onChange={event => {
-              setProviderId(event.target.value); setModel(''); setApiKey(''); setBaseUrl('');
-            }}>{providers.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}</select></Field>
-            {provider?.kind === 'text' && <>
-              <Field size="full" label="基础地址"><Input type="url" value={provider.customBaseUrl ? baseUrl : provider.baseUrl ?? ''}
-                readOnly={!provider.customBaseUrl} required={provider.customBaseUrl} maxLength={500} spellCheck={false}
-                placeholder="https://api.example.com/v1" onChange={event => setBaseUrl(event.target.value)} /></Field>
-              {provider.customBaseUrl && <p className="muted">填写服务商提供的 HTTPS 基础地址（例如以 /v1 结尾），系统会拼接 /chat/completions。请使用该服务商的 API Key。</p>}
-            </>}
-            <Field size="full" label="模型"><Input value={model || provider?.model || ''} readOnly={provider?.fixed} required maxLength={160}
-              onChange={event => setModel(event.target.value)} /></Field>
-            {provider?.id === 'gptImage' && <p className="muted">使用 OpenAI 官方 API Key。已有参考图会随任务发送给 OpenAI。</p>}
-            {(provider?.id === 'seedream' || provider?.id === 'klingImage' || provider?.id === 'nanoBanana') && (
-              <p className="muted">使用 fal.ai API Key（可与 fal 视频模型共用同一密钥）。已有参考图会上传至 fal 存储用于本次生成。</p>
-            )}
-            <Field size="md" label="名称（选填）"><Input value={name} maxLength={60} onChange={event => setName(event.target.value)} /></Field>
-            <Field size="full" label="API Key"><Input.Password required autoComplete="new-password" spellCheck={false} value={apiKey} maxLength={512}
-              onChange={event => setApiKey(event.target.value)} /></Field>
-            <button className="btn primary" disabled={!provider || !apiKey.trim()}>保存模型</button>
-          </fieldset>
-        </form>
-      </section>
-    </>}
-    <CostBudgetPanel />
-  </div>;
+  const refresh = async () => {
+    if (await update(modelApi.get, '已更新连接列表。')) setPendingLogin(false);
+  };
+  const chatAccounts = view?.profiles.filter((p) => p.provider === 'chatgpt' && !p.signedOut).length || 0;
+  return (
+    <div className="model-settings model-hub">
+      <div className="mh-head">
+        <h1>模型管理</h1>
+        {page !== 'budget' && (
+          <button className="btn small" disabled={busy} onClick={() => void refresh()}>
+            {busy ? '处理中…' : pendingLogin ? '更新账号状态' : '刷新连接'}
+          </button>
+        )}
+      </div>
+      <nav className="mh-tabs" aria-label="模型管理分区">
+        {tabs.map(([id, label]) => (
+          <a
+            key={id}
+            aria-current={page === id ? 'page' : undefined}
+            href={id === 'current' ? href('models') : href('models', id)}
+          >
+            {label}
+          </a>
+        ))}
+      </nav>
+      {page === 'budget' ? (
+        <CostBudgetPanel />
+      ) : (
+        <>
+          {error && <Alert type="error" showIcon title={error} />}
+          {notice && <Alert type="success" showIcon title={notice} />}
+          {!view ? (
+            busy ? (
+              <Loading text="读取模型配置…" />
+            ) : (
+              <button className="btn" onClick={() => void refresh()}>
+                重新连接
+              </button>
+            )
+          ) : (
+            <>
+              {page === 'current' && (
+                <>
+                  <section className="card mh-routing">
+                    <div className="mh-head">
+                      <h2>任务使用的模型</h2>
+                      <a href={href('models', 'connections')}>管理连接 ›</a>
+                    </div>
+                    {categories.map((category) => {
+                      const profiles = view.profiles.filter((p) => p.kind === category.id && !p.signedOut);
+                      const active = profiles.find((p) => p.id === view.active[category.id]);
+                      const plan = active?.provider === 'chatgpt';
+                      return (
+                        <div className="mh-route" key={category.id}>
+                          <div>
+                            <strong>{category.label}</strong>
+                            <div className="muted small">{category.usage}</div>
+                          </div>
+                          <div className="mh-picker">
+                            <select
+                              aria-label={category.label + '当前模型'}
+                              disabled={busy}
+                              value={active?.id ?? 'local'}
+                              onChange={(e) =>
+                                void update(
+                                  () => modelApi.select(category.id, e.target.value),
+                                  category.label + '模型已切换，新任务将使用此配置。',
+                                )
+                              }
+                            >
+                              <option value="local">{category.local}</option>
+                              {profiles.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.name}
+                                  {p.provider !== 'chatgpt' && p.name !== p.model ? ' · ' + p.model : ''}
+                                </option>
+                              ))}
+                            </select>
+                            {plan && active.catalog && (
+                              <select
+                                aria-label="当前 ChatGPT 套餐模型"
+                                disabled={busy}
+                                value={active.model}
+                                onChange={(e) =>
+                                  void update(
+                                    () => modelApi.action(active.id, 'model', e.target.value),
+                                    '套餐模型已切换。',
+                                  )
+                                }
+                              >
+                                {active.catalog.map((m) => (
+                                  <option key={m.slug} value={m.slug}>
+                                    {m.display_name}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                          </div>
+                          <span className={'mh-badge ' + (!active ? 'is-local' : plan ? 'is-plan' : '')}>
+                            {!active ? '本地' : plan ? '订阅' : '远端 API'}
+                          </span>
+                        </div>
+                      );
+                    })}
+                    <div className="mh-note muted small">
+                      切换后对新任务生效。远端模型会接收相关提示词或参考图，可能产生费用。看图质检需要支持图片输入的文字模型。
+                    </div>
+                  </section>
+                  <h2>快捷连接</h2>
+                  <div className="mh-quick">
+                    <section className="card">
+                      <h2>
+                        ChatGPT{' '}
+                        <span className="muted small">
+                          {chatAccounts ? '已登录 ' + chatAccounts + ' 个账号' : '订阅'}
+                        </span>
+                      </h2>
+                      <p>使用 ChatGPT 套餐额度。额度用完后不会自动转用付费 API。</p>
+                      {view.allowChatGPT ? (
+                        <div className="mh-actions">
+                          <button className="btn" disabled={busy} onClick={() => void login()}>
+                            Continue with ChatGPT
+                          </button>
+                          {chatAccounts > 0 && <a href={href('models', 'connections')}>管理账号</a>}
+                        </div>
+                      ) : (
+                        <p>仅支持在本机登录。</p>
+                      )}
+                    </section>
+                    <section className="card">
+                      <h2>
+                        Gemini <span className="muted small">API</span>
+                      </h2>
+                      <p>使用 Google API Key 独立计费。本工作台暂不支持 Google AI 订阅。</p>
+                      <div className="mh-actions">
+                        <button
+                          className="btn"
+                          disabled={busy || !view.providers.some((p) => p.id === 'gemini')}
+                          onClick={configureGemini}
+                        >
+                          连接 Gemini API
+                        </button>
+                        {geminiKey}
+                      </div>
+                    </section>
+                  </div>
+                </>
+              )}
+              {page === 'connections' && (
+                <>
+                  <div className="mh-head">
+                    <h2>已存连接 · {view.profiles.length}</h2>
+                    <a className="btn primary" href={href('models', 'add')}>
+                      ＋ 添加模型
+                    </a>
+                  </div>
+                  {!view.profiles.length && (
+                    <p className="muted">还没有远端连接。本地模型可直接在「当前模型」使用。</p>
+                  )}
+                  {categories.map((category) => {
+                    const profiles = view.profiles.filter((p) => p.kind === category.id);
+                    if (!profiles.length) return null;
+                    return (
+                      <section className="card mh-list" key={category.id}>
+                        <h2>{category.label}</h2>
+                        {profiles.map((profile) => (
+                          <article key={profile.id}>
+                            <div className="mh-name">
+                              <strong>{profile.name}</strong>
+                              {view.active[profile.kind] === profile.id && (
+                                <span className="mh-badge is-local">使用中</span>
+                              )}
+                              {profile.signedOut && <span className="muted">已退出</span>}
+                            </div>
+                            <div className="muted small">
+                              {profile.model}
+                              {profile.baseUrl && profile.provider !== 'chatgpt' && ' · ' + profile.baseUrl}
+                            </div>
+                            <div className="mh-actions">
+                              {view.active[profile.kind] !== profile.id && !profile.signedOut && (
+                                <button
+                                  className="btn small"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    void update(
+                                      () => modelApi.select(profile.kind, profile.id),
+                                      '已设为当前' + category.label + '模型。',
+                                    )
+                                  }
+                                >
+                                  设为当前
+                                </button>
+                              )}
+                              {profile.provider === 'chatgpt' &&
+                                (profile.signedOut ? (
+                                  <button
+                                    className="btn small"
+                                    disabled={busy}
+                                    onClick={() => void login(profile.id)}
+                                  >
+                                    重新登录
+                                  </button>
+                                ) : (
+                                  <>
+                                    <select
+                                      aria-label="套餐模型"
+                                      value={profile.model}
+                                      disabled={busy}
+                                      onChange={(e) =>
+                                        void update(() => modelApi.action(profile.id, 'model', e.target.value))
+                                      }
+                                    >
+                                      {profile.catalog?.map((m) => (
+                                        <option key={m.slug} value={m.slug}>
+                                          {m.display_name}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <button
+                                      className="btn small"
+                                      disabled={busy}
+                                      onClick={() =>
+                                        void update(
+                                          () => modelApi.action(profile.id, 'refresh'),
+                                          '已刷新授权和模型列表',
+                                        )
+                                      }
+                                    >
+                                      刷新授权
+                                    </button>
+                                    <button
+                                      className="btn small"
+                                      disabled={busy}
+                                      onClick={async () => {
+                                        if (
+                                          await confirmAction('退出此 ChatGPT 账号？正在使用该账号的请求会中止。')
+                                        ) {
+                                          if (
+                                            !(await update(() => modelApi.action(profile.id, 'logout'), '已退出'))
+                                          )
+                                            await modelApi
+                                              .get()
+                                              .then(setView)
+                                              .catch(() => {});
+                                        }
+                                      }}
+                                    >
+                                      退出
+                                    </button>
+                                  </>
+                                ))}
+                              {profile.kind === 'text' && !profile.signedOut && (
+                                <button
+                                  className="btn small"
+                                  disabled={busy}
+                                  onClick={async () => {
+                                    if (
+                                      await confirmAction(
+                                        '发送一条简短测试消息，将消耗套餐额度或产生 API 费用，继续吗？',
+                                      )
+                                    )
+                                      await update(
+                                        () => modelApi.action(profile.id, 'test'),
+                                        '测试成功，模型已返回文字。',
+                                      );
+                                  }}
+                                >
+                                  测试连接
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn small ghost danger"
+                                hidden={profile.provider === 'chatgpt' && !profile.signedOut}
+                                disabled={busy}
+                                onClick={async () => {
+                                  if (await confirmAction(`删除模型配置「${profile.name}」？`))
+                                    await update(() => modelApi.remove(profile.id), '已移除模型。');
+                                }}
+                              >
+                                移除
+                              </button>
+                            </div>
+                          </article>
+                        ))}
+                      </section>
+                    );
+                  })}
+                </>
+              )}
+              {page === 'add' && (
+                <section className="card mh-form">
+                  <h2>添加 API 模型</h2>
+                  <p className="muted">密钥由后端加密保存。保存后，请在「当前模型」选择启用。</p>
+                  <form id="remote-model-form" onSubmit={add} autoComplete="off">
+                    <fieldset disabled={busy}>
+                      <Field size="full" label="类别">
+                        <select
+                          value={kind}
+                          onChange={(event) => {
+                            setKind(event.target.value as ModelKind);
+                            setName('');
+                            setProviderId('');
+                            setModel('');
+                            setApiKey('');
+                            setBaseUrl('');
+                          }}
+                        >
+                          {categories.map((category) => (
+                            <option key={category.id} value={category.id}>
+                              {category.label}
+                            </option>
+                          ))}
+                        </select>
+                      </Field>
+                      <Field size="full" label="服务商">
+                        <select
+                          value={provider?.id ?? ''}
+                          onChange={(event) => {
+                            setProviderId(event.target.value);
+                            setName('');
+                            setModel('');
+                            setApiKey('');
+                            setBaseUrl('');
+                          }}
+                        >
+                          {providers.map((item) => (
+                            <option key={item.id} value={item.id}>
+                              {item.label}
+                            </option>
+                          ))}
+                        </select>
+                      </Field>
+                      {provider?.customBaseUrl && (
+                        <>
+                          <Field size="full" label="基础地址">
+                            <Input
+                              type="url"
+                              value={provider.customBaseUrl ? baseUrl : (provider.baseUrl ?? '')}
+                              readOnly={!provider.customBaseUrl}
+                              required={provider.customBaseUrl}
+                              maxLength={500}
+                              spellCheck={false}
+                              placeholder="https://api.example.com/v1"
+                              onChange={(event) => setBaseUrl(event.target.value)}
+                            />
+                          </Field>
+                          {provider.customBaseUrl && (
+                            <p className="muted">
+                              填写服务商提供的 HTTPS 基础地址（例如以 /v1 结尾），系统会拼接
+                              /chat/completions。请使用该服务商的 API Key。
+                            </p>
+                          )}
+                        </>
+                      )}
+                      <Field size="full" label="模型">
+                        <Input
+                          value={model || provider?.model || ''}
+                          readOnly={provider?.fixed}
+                          required
+                          maxLength={160}
+                          onChange={(event) => setModel(event.target.value)}
+                        />
+                      </Field>
+                      {provider?.id === 'gptImage' && (
+                        <p className="muted">使用 OpenAI 官方 API Key。已有参考图会随任务发送给 OpenAI。</p>
+                      )}
+                      {(provider?.id === 'seedream' ||
+                        provider?.id === 'klingImage' ||
+                        provider?.id === 'nanoBanana') && (
+                        <p className="muted">
+                          使用 fal.ai API Key（可与 fal 视频模型共用同一密钥）。已有参考图会上传至 fal
+                          存储用于本次生成。
+                        </p>
+                      )}
+                      <Field size="full" label="名称（选填）">
+                        <Input value={name} maxLength={60} onChange={(event) => setName(event.target.value)} />
+                      </Field>
+                      {provider?.id === 'gemini' && (
+                        <p className="muted">
+                          Gemini 使用独立 API 计费，Google AI 订阅不适用于本工作台。云抵扣用完后可能扣费。{' '}
+                          {geminiKey} ·{' '}
+                          <a
+                            href="https://ai.google.dev/gemini-api/docs/google-ai-plans"
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            计费说明 ↗
+                          </a>
+                        </p>
+                      )}
+                      {provider?.kind === 'text' && !provider.customBaseUrl && (
+                        <p className="muted small">服务地址　{provider.baseUrl}</p>
+                      )}
+                      <Field size="full" label="API Key">
+                        <Input.Password
+                          id="remote-model-key"
+                          required
+                          autoComplete="new-password"
+                          spellCheck={false}
+                          value={apiKey}
+                          maxLength={512}
+                          onChange={(event) => setApiKey(event.target.value)}
+                        />
+                      </Field>
+                      <div className="form-span-full row wrap">
+                        <button className="btn primary" disabled={!provider || !apiKey.trim()}>
+                          保存模型
+                        </button>
+                        <a className="btn ghost" href={href('models')}>
+                          取消
+                        </a>
+                      </div>
+                    </fieldset>
+                  </form>
+                </section>
+              )}
+            </>
+          )}
+        </>
+      )}
+    </div>
+  );
 }
 
 function formatPricingRate(entry: ModelPricingEntry): string {
@@ -316,8 +724,8 @@ function CostBudgetPanel() {
     <section className="card stack">
       <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
         <div>
-          <h2 style={{ margin: 0 }}>用量统计与预算熔断</h2>
-          <span className="muted small">记录每次远端文字/图片/视频/动作/音色调用的预估费用；超限时自动拦截新任务。</span>
+          <h2 style={{ margin: 0 }}>API 用量与预算</h2>
+          <span className="muted small">显示按单价估算的 API 费用，超出预算会拦截新请求。ChatGPT 套餐用量请在 ChatGPT 查看。</span>
         </div>
         <button type="button" className="btn small" onClick={() => void loadCost()} disabled={loading}>
           刷新用量
@@ -380,7 +788,7 @@ function CostBudgetPanel() {
           )}
 
           <form className="stack tight" onSubmit={(e) => void saveBudget(e)}>
-            <strong>预算与熔断阈值设置</strong>
+            <strong>费用上限与预警</strong>
             <div className="form-row">
               <Field size="xs" label="日预算上限 ($)" hint="留空=不限">
                 <input type="number" min={0} step="0.1" placeholder="不限" value={dailyLimit} onChange={(e) => setDailyLimit(e.target.value)} />

@@ -27,6 +27,7 @@ import {
   type DanceOrientation,
 } from '../dance-api';
 import { go, href, useAsync, useToast } from '../hooks';
+import { readIntelDraft } from '../intelligence-handoff';
 import { SEGMENT_MODE_LABELS, vlogApi, type SegmentMode } from '../vlog-api';
 
 const MAX_BATCH_ITEMS = 50;
@@ -39,7 +40,8 @@ function fmtTime(iso?: string): string {
 }
 
 interface PresetTarget {
-  idea?:string;
+  idea?: string;
+  story?: string;
   kind: BatchKind;
   vlogProjectId?: string;
   dancePoolItemId?: string;
@@ -49,7 +51,11 @@ interface PresetTarget {
 function parsePreset(route: string[]): PresetTarget | null {
   if (route[0] !== 'new') return null;
   const mode = route[1];
-  if(mode==='vlog_topics' && route[2]==='idea')return {kind:'vlog_topics',idea:route[3]};
+  if (mode === 'vlog_topics' && route[2] === 'idea') return { kind: 'vlog_topics', idea: route[3] };
+  if (mode === 'vlog_topics' && route[2] === 'draft') {
+    const draft = readIntelDraft(route[3]);
+    return { kind: 'vlog_topics', idea: draft?.topic, story: draft?.story };
+  }
   const targetId = route[2];
   if (mode === 'vlog_topics') return { kind: 'vlog_topics', vlogProjectId: targetId };
   if (mode === 'vlog_template') return { kind: 'vlog_template', vlogProjectId: targetId };
@@ -577,7 +583,7 @@ function BatchCreateCard({
   const [topicsSegmentMode, setTopicsSegmentMode] = useState<SegmentMode>('auto');
   const [topicsSceneId, setTopicsSceneId] = useState('');
   const [bulkText, setBulkText] = useState('');
-  const [topics, setTopics] = useState<TopicDraftRow[]>([{ _key: 0, topic: preset?.idea || '', story: '' }]);
+  const [topics, setTopics] = useState<TopicDraftRow[]>([{ _key: 0, topic: preset?.idea || '', story: preset?.story || '' }]);
 
   // 2) vlog_template state
   const [templateProjectIds, setTemplateProjectIds] = useState<string[]>(
@@ -608,6 +614,9 @@ function BatchCreateCard({
   useEffect(() => {
     if (!preset) return;
     setKind(preset.kind);
+    if (preset.idea || preset.story) {
+      setTopics([{ _key: nextRowKey.current++, topic: preset.idea || '', story: preset.story || '' }]);
+    }
     if (preset.vlogProjectId) {
       setTopicsProjectId(preset.vlogProjectId);
       setTemplateProjectIds([preset.vlogProjectId]);

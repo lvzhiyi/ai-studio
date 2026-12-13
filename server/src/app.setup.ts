@@ -24,6 +24,30 @@ export function configureApp(app: NestExpressApplication): void {
   app.use(/^\/api\/dance-clone\/[0-9a-f-]{36}\/frame\/a\/?$/, raw({
     type: ['image/png', 'image/jpeg', 'image/webp'], limit: '5mb', inflate: false,
   }));
+  app.use(/^\/api\/explainer\/[0-9a-f-]{36}\/segments\/[a-zA-Z0-9_-]{1,32}\/recording\/?$/, raw({
+    type: [
+      'video/webm', 'video/mp4', 'video/quicktime',
+      'audio/webm', 'audio/mp4', 'audio/x-m4a', 'audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 'audio/ogg',
+      'application/octet-stream',
+    ],
+    limit: '40mb',
+    inflate: false,
+  }));
+  app.use(/^\/api\/explainer\/[0-9a-f-]{36}\/avatar-portrait\/?$/, raw({
+    type: ['image/png', 'image/jpeg', 'image/webp'],
+    limit: '10mb',
+    inflate: false,
+  }));
+  app.use(/^\/api\/explainer\/[0-9a-f-]{36}\/avatar-base-video\/?$/, raw({
+    type: ['video/mp4', 'video/quicktime', 'video/webm', 'application/octet-stream'],
+    limit: '50mb',
+    inflate: false,
+  }));
+  app.use(/^\/api\/explainer\/[0-9a-f-]{36}\/segments\/[a-zA-Z0-9_-]{1,32}\/broll\/?$/, raw({
+    type: ['image/png', 'image/jpeg', 'image/webp', 'video/mp4', 'video/quicktime', 'video/webm', 'application/octet-stream'],
+    limit: '30mb',
+    inflate: false,
+  }));
   app.use('/internal/model-media', (req: Request, res: Response, next: NextFunction) => (
     req.path === '/motion-control' ? motionJson : req.path === '/video' ? videoJson : req.path === '/image' ? imageJson : mediaJson
   )(req, res, next));

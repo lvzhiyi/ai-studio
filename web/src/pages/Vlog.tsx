@@ -1,5 +1,6 @@
 import { useConfirmAction } from "../components/WorkspaceTheme";
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { readIntelDraft } from '../intelligence-handoff';
 import { api, API_BASE, SUBJECT_LABELS } from '../api';
 import { VlogOpening } from './VlogOpening';
 import { CardDelete } from '../components/CardDelete';
@@ -36,9 +37,10 @@ import {
   type TargetPlatform,
 } from '../vlog-api';
 
-export function VlogCreate({idea}:{idea?:string}) {
+export function VlogCreate({ idea, draftId }: { idea?: string; draftId?: string }) {
   const { data: roles, error, reload } = useAsync(vlogApi.roles, []);
-  const [title, setTitle] = useState(idea?.slice(0,80)||'');
+  const draft = useMemo(() => readIntelDraft(draftId), [draftId]);
+  const [title, setTitle] = useState((draft?.topic || idea || '').slice(0, 80));
   const [role, setRole] = useState('');
   const [busy, setBusy] = useState(false);
   const toast = useToast();
@@ -46,7 +48,12 @@ export function VlogCreate({idea}:{idea?:string}) {
   async function create(event: FormEvent) {
     event.preventDefault();
     setBusy(true);
-    try { go('vlog', (await vlogApi.create(title, role)).id,...(idea?['idea',idea]:[])); }
+    try {
+      const created = await vlogApi.create(title, role);
+      if (draftId) go('vlog', created.id, 'draft', draftId);
+      else if (idea) go('vlog', created.id, 'idea', idea);
+      else go('vlog', created.id);
+    }
     catch (error) { toast((error as Error).message, 'fail'); }
     finally { setBusy(false); }
   }
@@ -106,25 +113,31 @@ export function VlogProjects({ data, reload }: { data: Awaited<ReturnType<typeof
   </div>;
 }
 
-export function VlogDetail({ id, episodeId,idea }: {idea?:string; id: string; episodeId?: string }) {
+export function VlogDetail({ id, episodeId, idea, draftId }: { idea?: string; draftId?: string; id: string; episodeId?: string }) {
   const { data, error, reload } = useAsync(() => vlogApi.detail(id), [id]);
   if (error) return <ErrorBox error={error} onRetry={reload} />;
   if (!data || data.project.id !== id) return <Loading />;
-  return <VlogWorkspace idea={idea} key={id} id={id} initial={data} episodeId={episodeId} />;
+  return <VlogWorkspace idea={idea} draftId={draftId} key={id} id={id} initial={data} episodeId={episodeId} />;
 }
 
-function VlogWorkspace({ id, initial, episodeId,idea }: {idea?:string; id: string; initial: Awaited<ReturnType<typeof vlogApi.detail>>; episodeId?: string }) {
+function VlogWorkspace({ id, initial, episodeId, idea, draftId }: { idea?: string; draftId?: string; id: string; initial: Awaited<ReturnType<typeof vlogApi.detail>>; episodeId?: string }) {
   const confirmAction = useConfirmAction();
+  const draft = useMemo(() => readIntelDraft(draftId), [draftId]);
   const [diary, setDiary] = useState(initial.diary);
   const receiveDiary = useCallback((next: Diary) => setDiary((current) => next.version > current.version ? next : current), []);
   const [episodes, setEpisodes] = useState(initial.project.episodes);
-  const [topic, setTopic] = useState(idea||'');
+  const [topic, setTopic] = useState(draft?.topic || idea || '');
   const [batch, setBatch] = useState(initial.project.storyBatch);
   const [selected, setSelected] = useState<number>();
   const [segmentMode, setSegmentMode] = useState<SegmentMode>('auto');
   const [busy, setBusy] = useState<'stories' | 'beats' | 'deleting' | 'manual-save' | 'manual-beats'>();
   const [savedManual, setSavedManual] = useState(initial.project.manualStory);
-  const [manual, setManual] = useState(initial.project.manualStory);
+  const [manual, setManual] = useState(() => {
+    if (initial.project.manualStory) return initial.project.manualStory;
+    if (draft?.story) return { title: draft.topic.slice(0, 80), story: draft.story.slice(0, 600) };
+    return undefined;
+  });
+  const [draftNoticeDismissed, setDraftNoticeDismissed] = useState(false);
   const manualDirty = manual?.title !== savedManual?.title || manual?.story !== savedManual?.story;
   const { data: scenes, error: sceneError, reload: reloadScenes } = useAsync(api.scenes, []);
   const roles = useAsync(vlogApi.roles, []);
@@ -279,6 +292,24 @@ function VlogWorkspace({ id, initial, episodeId,idea }: {idea?:string; id: strin
         </a>)}</div> : <span className="muted">还没有故事，可在下方新建一期。</span>}
     </section>
     <ChannelCard id={id} saved={channel} role={roleProfile} onSaved={setChannel} />
+    {draft?.story && initial.project.manualStory && !draftNoticeDismissed && (
+      <div className="card row wrap" style={{ justifyContent: 'space-between' }}>
+        <span className="small muted">检测到来自情报中心的选题脚本草稿，当前下方已有手写故事，未自动覆盖。</span>
+        <div className="row wrap">
+          <button
+            type="button"
+            className="btn small"
+            onClick={() => {
+              setManual({ ...initial.project.manualStory, title: draft.topic.slice(0, 80), story: draft.story!.slice(0, 600) });
+              setDraftNoticeDismissed(true);
+            }}
+          >
+            用情报选题脚本覆盖下方手写故事
+          </button>
+          <button type="button" className="btn small" onClick={() => setDraftNoticeDismissed(true)}>忽略</button>
+        </div>
+      </div>
+    )}
     <form className="card stack" onSubmit={proposeStories} onBlur={(e) => {
       if (!e.currentTarget.contains(e.relatedTarget)) setMenuOpen(false);
     }}>

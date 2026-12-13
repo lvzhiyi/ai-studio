@@ -1,4 +1,5 @@
-import { IntelligenceController } from './intelligence/intelligence.controller';
+import { ExplainerModule } from './explainer/explainer.module';
+import { IntelligenceModule } from './intelligence/intelligence.module';
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { APP_GUARD } from '@nestjs/core';
@@ -27,8 +28,10 @@ import { AuthModule } from './auth/auth.module';
     BatchModule,
     CostModule,
     PublishModule,
+    IntelligenceModule,
+    ExplainerModule,
   ],
-  controllers: [HealthController, IntelligenceController],
+  controllers: [HealthController],
   providers: [{ provide: APP_GUARD, useClass: DeviceThrottlerGuard }],
 })
 export class AppModule {}

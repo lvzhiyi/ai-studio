@@ -51,6 +51,7 @@ from .. import character_refs as CR
 from .. import dance_clone as D
 from .. import dance_outfits as DO
 from .. import dance_pool as DP
+from .. import explainer as EX
 from .. import packaging as PKG
 from .jobs import JobManager, ProjectBusy
 from .. import prompt_trace
@@ -1081,6 +1082,212 @@ async def media_transcode_spec(request: Request):
     }, 201)
 
 
+async def _read_body_limited(request: Request, max_bytes: int) -> bytes | None:
+    buf = bytearray()
+    async for chunk in request.stream():
+        if len(buf) + len(chunk) > max_bytes:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+@handle
+async def explainer_segment_recording(request: Request):
+    scope, ident, seg_id = (request.path_params[k] for k in ('scope', 'ident', 'seg_id'))
+    EX.folder(scope, ident)
+    EX.validate_seg_id(seg_id)
+    if manager().busy(f'explainer:{scope}:{ident}:compose'):
+        raise ProjectBusy('请等待当前口播合片任务结束后再更新录制')
+    data = await _read_body_limited(request, EX.MAX_RECORDING_BYTES)
+    if data is None:
+        return ok({'error': '录制文件不能超过 40 MB'}, 413)
+    content_type = request.headers.get('content-type', '')
+    return ok(await asyncio.to_thread(EX.save_segment_recording, scope, ident, seg_id, data, content_type))
+
+
+@handle
+async def explainer_segment_broll(request: Request):
+    scope, ident, seg_id = (request.path_params[k] for k in ('scope', 'ident', 'seg_id'))
+    EX.folder(scope, ident)
+    EX.validate_seg_id(seg_id)
+    if manager().busy(f'explainer:{scope}:{ident}:compose'):
+        raise ProjectBusy('请等待当前口播合片任务结束后再更新演示素材')
+    data = await _read_body_limited(request, EX.MAX_BROLL_BYTES)
+    if data is None:
+        return ok({'error': '演示素材不能超过 30 MB'}, 413)
+    content_type = request.headers.get('content-type', '')
+    return ok(await asyncio.to_thread(EX.save_segment_broll, scope, ident, seg_id, data, content_type))
+
+
+@handle
+async def explainer_segment_tts(request: Request):
+    scope, ident, seg_id = (request.path_params[k] for k in ('scope', 'ident', 'seg_id'))
+    EX.folder(scope, ident)
+    EX.validate_seg_id(seg_id)
+    if manager().busy(f'explainer:{scope}:{ident}:compose'):
+        raise ProjectBusy('请等待当前口播合片任务结束后再合成配音')
+    body = await request.json()
+    return ok(await asyncio.to_thread(EX.synthesize_segment_local_tts, load_config(), scope, ident, seg_id, body))
+
+
+@handle
+async def explainer_segment_media_delete(request: Request):
+    scope, ident, seg_id, slot = (request.path_params[k] for k in ('scope', 'ident', 'seg_id', 'slot'))
+    if manager().busy(f'explainer:{scope}:{ident}:compose'):
+        raise ProjectBusy('请等待当前口播合片任务结束后再删除素材')
+    return ok(await asyncio.to_thread(EX.delete_segment_media, scope, ident, seg_id, slot))
+
+
+@handle
+async def explainer_avatar_portrait_put(request: Request):
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    EX.folder(scope, ident)
+    if manager().busy(f'explainer:{scope}:{ident}:compose'):
+        raise ProjectBusy('请等待当前口播合片任务结束后再更新分身形象')
+    data = await _read_body_limited(request, EX.MAX_AVATAR_IMAGE_BYTES)
+    if data is None:
+        return ok({'error': '分身人像照不能超过 10 MB'}, 413)
+    content_type = request.headers.get('content-type', '')
+    return ok(await asyncio.to_thread(EX.save_avatar_portrait, scope, ident, data, content_type))
+
+
+@handle
+async def explainer_avatar_portrait_character(request: Request):
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    EX.folder(scope, ident)
+    if manager().busy(f'explainer:{scope}:{ident}:compose'):
+        raise ProjectBusy('请等待当前口播合片任务结束后再更新分身形象')
+    data = await request.json()
+    char_id = data.get('characterId') if isinstance(data, dict) else ''
+    return ok(await asyncio.to_thread(EX.save_avatar_from_character, scope, ident, char_id))
+
+
+@handle
+async def explainer_avatar_local_status(request: Request):
+    scope = request.path_params['scope']
+    return ok(await asyncio.to_thread(EX.local_avatar_status, scope))
+
+
+@handle
+async def explainer_avatar_portrait_delete(request: Request):
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    EX.folder(scope, ident)
+    if manager().busy(f'explainer:{scope}:{ident}:compose'):
+        raise ProjectBusy('请等待当前口播合片任务结束后再移除分身形象')
+    return ok(await asyncio.to_thread(EX.delete_avatar_portrait, scope, ident))
+
+
+@handle
+async def explainer_avatar_base_video_put(request: Request):
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    EX.folder(scope, ident)
+    if manager().busy(f'explainer:{scope}:{ident}:compose'):
+        raise ProjectBusy('请等待当前口播合片任务结束后再更新底片视频')
+    data = await _read_body_limited(request, EX.MAX_AVATAR_BASE_VIDEO_BYTES)
+    if data is None:
+        return ok({'error': '分身底片视频不能超过 50 MB'}, 413)
+    content_type = request.headers.get('content-type', 'video/mp4')
+    save_default = request.query_params.get('saveDefault') in ('1', 'true', 'yes')
+    return ok(await asyncio.to_thread(EX.save_avatar_base_video, scope, ident, data, content_type, save_default=save_default))
+
+
+@handle
+async def explainer_avatar_base_video_delete(request: Request):
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    EX.folder(scope, ident)
+    if manager().busy(f'explainer:{scope}:{ident}:compose'):
+        raise ProjectBusy('请等待当前口播合片任务结束后再移除底片视频')
+    return ok(await asyncio.to_thread(EX.delete_avatar_base_video, scope, ident))
+
+
+@handle
+async def explainer_avatar_save_default(request: Request):
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    EX.folder(scope, ident)
+    return ok(await asyncio.to_thread(EX.save_default_avatar, scope, ident))
+
+
+@handle
+async def explainer_avatar_apply_default(request: Request):
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    EX.folder(scope, ident)
+    if manager().busy(f'explainer:{scope}:{ident}:compose'):
+        raise ProjectBusy('请等待当前口播合片任务结束后再套用默认分身')
+    return ok(await asyncio.to_thread(EX.apply_default_avatar, scope, ident))
+
+
+@handle
+async def explainer_segment_local_avatar_post(request: Request):
+    scope, ident, seg_id = (request.path_params[k] for k in ('scope', 'ident', 'seg_id'))
+    EX.folder(scope, ident)
+    EX.validate_seg_id(seg_id)
+    if manager().busy(f'explainer:{scope}:{ident}:compose'):
+        raise ProjectBusy('请等待当前口播合片任务结束后再生成数字分身')
+    return ok(await asyncio.to_thread(EX.generate_segment_local_avatar, scope, ident, seg_id))
+
+
+@handle
+async def explainer_segment_avatar_video_put(request: Request):
+    scope, ident, seg_id = (request.path_params[k] for k in ('scope', 'ident', 'seg_id'))
+    EX.folder(scope, ident)
+    EX.validate_seg_id(seg_id)
+    if manager().busy(f'explainer:{scope}:{ident}:compose'):
+        raise ProjectBusy('请等待当前口播合片任务结束后再保存数字分身视频')
+    data = await _read_body_limited(request, EX.MAX_AVATAR_VIDEO_BYTES)
+    if data is None:
+        return ok({'error': '数字分身视频不能超过 96 MB'}, 413)
+    content_type = request.headers.get('content-type', 'video/mp4')
+    return ok(await asyncio.to_thread(EX.save_segment_avatar_video, scope, ident, seg_id, data, content_type))
+
+
+@handle
+async def explainer_compose(request: Request):
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    EX.folder(scope, ident)
+    owner = f'explainer:{scope}:{ident}:compose'
+    if manager().busy(owner):
+        raise ProjectBusy('口播合片任务正在执行，请稍候')
+    body = await request.json()
+    EX.prepare_compose_request(scope, ident, body)
+    job = manager().submit('explainer-compose', ['explainer-compose', scope, ident], 'AI 口播工坊 · 自动合片', owner)
+    return ok({'id': job.id, 'status': job.status, 'stage': job.stage, 'progress': job.progress}, 201)
+
+
+@handle
+async def explainer_export_pack(request: Request):
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    EX.folder(scope, ident)
+    if manager().busy(f'explainer:{scope}:{ident}:compose'):
+        raise ProjectBusy('请等待当前口播合片任务结束后再导出素材包')
+    body = await request.json()
+    return ok(await asyncio.to_thread(EX.export_chatcut_pack, scope, ident, body))
+
+
+@handle
+async def explainer_media(request: Request):
+    scope, ident, asset = (request.path_params[k] for k in ('scope', 'ident', 'asset'))
+    try:
+        path, media_type = EX.media_file_path(scope, ident, asset)
+    except FileNotFoundError as exc:
+        raise P.NotFound(str(exc)) from exc
+    if path.is_symlink() or not path.is_file():
+        raise P.NotFound('口播媒体文件尚未生成')
+    return FileResponse(path, media_type=media_type)
+
+
+@handle
+async def explainer_delete(request: Request):
+    import shutil
+
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    work = EX.folder(scope, ident)
+    if manager().busy_prefix(f'explainer:{scope}:{ident}:'):
+        raise ProjectBusy('请等待当前口播任务结束后再删除')
+    if work.exists():
+        shutil.rmtree(work)
+    return ok({'deleted': True})
+
+
 @handle
 async def media_bundle(request: Request):
     body = await request.json()
@@ -1153,6 +1360,24 @@ def create_app() -> Starlette:
         Route('/media/adapt-cover', media_adapt_cover, methods=['POST']),
         Route('/media/transcode-spec', media_transcode_spec, methods=['POST']),
         Route('/media/bundle', media_bundle, methods=['POST']),
+        Route('/explainer/{scope}/avatar/local-status', explainer_avatar_local_status, methods=['GET']),
+        Route('/explainer/{scope}/{ident}/avatar-portrait', explainer_avatar_portrait_put, methods=['PUT']),
+        Route('/explainer/{scope}/{ident}/avatar-portrait/character', explainer_avatar_portrait_character, methods=['POST']),
+        Route('/explainer/{scope}/{ident}/avatar-portrait', explainer_avatar_portrait_delete, methods=['DELETE']),
+        Route('/explainer/{scope}/{ident}/avatar-base-video', explainer_avatar_base_video_put, methods=['PUT']),
+        Route('/explainer/{scope}/{ident}/avatar-base-video', explainer_avatar_base_video_delete, methods=['DELETE']),
+        Route('/explainer/{scope}/{ident}/avatar/save-default', explainer_avatar_save_default, methods=['POST']),
+        Route('/explainer/{scope}/{ident}/avatar/apply-default', explainer_avatar_apply_default, methods=['POST']),
+        Route('/explainer/{scope}/{ident}/segments/{seg_id}/recording', explainer_segment_recording, methods=['PUT']),
+        Route('/explainer/{scope}/{ident}/segments/{seg_id}/avatar-video', explainer_segment_avatar_video_put, methods=['PUT']),
+        Route('/explainer/{scope}/{ident}/segments/{seg_id}/local-avatar', explainer_segment_local_avatar_post, methods=['POST']),
+        Route('/explainer/{scope}/{ident}/segments/{seg_id}/broll', explainer_segment_broll, methods=['PUT']),
+        Route('/explainer/{scope}/{ident}/segments/{seg_id}/tts', explainer_segment_tts, methods=['POST']),
+        Route('/explainer/{scope}/{ident}/segments/{seg_id}/{slot}', explainer_segment_media_delete, methods=['DELETE']),
+        Route('/explainer/{scope}/{ident}/compose', explainer_compose, methods=['POST']),
+        Route('/explainer/{scope}/{ident}/export-pack', explainer_export_pack, methods=['POST']),
+        Route('/explainer/{scope}/{ident}/media/{asset}', explainer_media),
+        Route('/explainer/{scope}/{ident}', explainer_delete, methods=['DELETE']),
         Route("/jobs", jobs_root, methods=["GET", "POST"]),
         Route("/jobs/{id}", job_detail), Route("/jobs/{id}/cancel", job_cancel, methods=["POST"]),
         Route("/jobs/{id}/events", job_events),

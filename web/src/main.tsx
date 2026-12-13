@@ -20,12 +20,14 @@ import { VlogCreate, VlogDetail, VlogList } from "./pages/Vlog";
 import { Batches } from "./pages/Batches";
 import { PublishCenter } from "./pages/Publish";
 import { DanceClone } from "./pages/DanceClone";
+import { Explainer } from "./pages/Explainer";
 import { Models } from "./pages/Models";
 import { MANAGED, SessionGate } from "./session";
 
 const NAV: [string, string, string][] = [
   ["", "总览", "◎"],
   ["intelligence","情报中心","◉"],
+  ["explainer", "口播工坊", "▶"],
   ["batches", "批量生产", "⊞"],
   ["publish", "发布中心", "↗"],
   ["dance", "动作复刻", "♫"],
@@ -66,7 +68,7 @@ function JobBar() {
   );
 }
 
-const MANAGED_PAGES = new Set(["", "intelligence", "batches", "publish", "dance", "drama", "agent", "projects", "p", "jobs", "assets", "vlog", "models"]);
+const MANAGED_PAGES = new Set(["", "intelligence", "explainer", "batches", "publish", "dance", "drama", "agent", "projects", "p", "jobs", "assets", "vlog", "models"]);
 
 function App({ user, logout }: { user?: string; logout?: () => void }) {
   const route = useRoute();
@@ -103,14 +105,15 @@ function App({ user, logout }: { user?: string; logout?: () => void }) {
   switch (selected) {
     case "": body = <Dashboard />; break;
     case "intelligence": body = <Intelligence />; break;
+    case "explainer": body = <Explainer route={rest} />; break;
     case "batches": body = <Batches route={rest} />; break;
     case "publish": body = <PublishCenter route={rest} />; break;
     case "dance": body = <DanceClone />; break;
     case "drama": body = <Projects user={user} />; break;
     case "agent": body = <Agent id={oldScriptLink ? undefined : rest[0]} user={user} />; break;
-    case "vlog": body = !rest[0] ? <VlogList /> : rest[0] === "new" ? <VlogCreate idea={rest[1]==="idea"?rest[2]:undefined} /> : <VlogDetail idea={rest[1]==="idea"?rest[2]:undefined} key={rest.join('/')} id={rest[0]} episodeId={rest[1] === 'story' ? rest[2] : undefined} />; break;
+    case "vlog": body = !rest[0] ? <VlogList /> : rest[0] === "new" ? <VlogCreate idea={rest[1]==="idea"?rest[2]:undefined} draftId={rest[1]==="draft"?rest[2]:undefined} /> : <VlogDetail idea={rest[1]==="idea"?rest[2]:undefined} draftId={rest[1]==="draft"?rest[2]:undefined} key={rest.join('/')} id={rest[0]} episodeId={rest[1] === 'story' ? rest[2] : undefined} />; break;
     case "assets": body = <Assets tab={rest[0]} />; break;
-    case "models": body = <Models />; break;
+    case "models": body = <Models section={rest[0]} />; break;
     case "p": body = <ProjectPage file={rest[0]} tab={rest[1] || "shots"} />; break;
     case "quick": body = <Quick />; break;
     case "jobs": body = rest[0] ? <JobDetail id={rest[0]} /> : <Jobs />; break;

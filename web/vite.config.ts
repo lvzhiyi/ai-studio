@@ -22,6 +22,7 @@ export default defineConfig(({ mode }) => {
         "/api/vlogs": { target: env.VITE_AGENT_PROXY_TARGET || "http://127.0.0.1:3000", changeOrigin: true },
         "/api/channels": { target: env.VITE_AGENT_PROXY_TARGET || "http://127.0.0.1:3000", changeOrigin: true },
         "/api/intelligence": { target: env.VITE_AGENT_PROXY_TARGET || "http://127.0.0.1:3000", changeOrigin: true },
+        "/api/explainer": { target: env.VITE_AGENT_PROXY_TARGET || "http://127.0.0.1:3000", changeOrigin: true },
         "/api/models": { target: env.VITE_AGENT_PROXY_TARGET || "http://127.0.0.1:3000", changeOrigin: true },
         "/api/local-model-jobs": { target: env.VITE_AGENT_PROXY_TARGET || "http://127.0.0.1:3000", changeOrigin: true },
         "/api/dance-clone": { target: env.VITE_AGENT_PROXY_TARGET || "http://127.0.0.1:3000", changeOrigin: true },

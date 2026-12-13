@@ -3,8 +3,8 @@
     "module": "commonjs",
     "target": "ES2022",
     "lib": ["ES2022"],
+    "rootDir": "./src",
     "outDir": "./dist",
-    "baseUrl": "./",
     "strict": true,
     "strictPropertyInitialization": false,
     "emitDecoratorMetadata": true,
@@ -15,6 +15,7 @@
     "removeComments": true,
     "sourceMap": true,
     "incremental": true,
+    "tsBuildInfoFile": "./dist/tsconfig.tsbuildinfo",
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true
   },
