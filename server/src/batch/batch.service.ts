@@ -154,6 +154,7 @@ export class BatchService implements OnModuleInit, OnModuleDestroy {
     const existing = this.running.get(lockKey);
     if (existing) return existing;
 
+    let finished = false;
     const promise = (async () => {
       try {
         const batch = this.store.get(owner, batchId);
@@ -166,11 +167,14 @@ export class BatchService implements OnModuleInit, OnModuleDestroy {
         await this.advanceDanceBatch(owner, batch);
         return this.toView(batch);
       } finally {
+        finished = true;
         this.running.delete(lockKey);
       }
     })();
 
-    this.running.set(lockKey, promise);
+    if (!finished) {
+      this.running.set(lockKey, promise);
+    }
     return promise;
   }
 

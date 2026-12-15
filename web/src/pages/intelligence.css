@@ -1,6 +1,5 @@
 .intel {
-  max-width: 1080px;
-  margin-inline: auto;
+  max-width: 100%;
   width: 100%;
 }
 

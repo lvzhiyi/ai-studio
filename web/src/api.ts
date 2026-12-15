@@ -122,6 +122,34 @@ export interface Calibration {
   summary: { verdict?: string; suggested?: number; separable?: boolean;
     compare?: { threshold: number; false_reject_rate: number; false_accept_rate: number; agreement?: number }[] };
 }
+export interface LabVideoItem {
+  name: string; url: string; created: number; prompt: string;
+  mode: string; duration: number | null; seed: number | null; source_label: string; elapsed_sec: number | null;
+}
+export interface LabAudioItem {
+  name: string; url: string; created: number; text: string;
+  mode: string; voice_label: string; instruct: string; duration: number | null; elapsed_sec: number | null;
+}
+export interface LabQaFace {
+  index: number; box: number[]; det_score: number; face_h: number; yaw: number;
+  similarity: number | null; best_ref_label: string | null;
+}
+export interface LabQaReport {
+  id: string; created: number; candidate_label: string; candidate_url: string;
+  ref_type: string; ref_label: string; ref_url: string | null; reference_error: string | null;
+  threshold: number; faces_found: number; faces: LabQaFace[];
+  best_similarity: number | null; best_ref_label: string | null;
+  vision: { match_score: number; defects: string[]; summary: string; extreme_expression: boolean } | null;
+  vision_error: string | null; description: string;
+}
+export type LabItemKind = "image" | "video" | "audio" | "qa";
+export interface LabItemsResponse {
+  directory: string;
+  images: string[];
+  videos: LabVideoItem[];
+  audios: LabAudioItem[];
+  qa_reports: LabQaReport[];
+}
 
 export class ApiError extends Error {}
 
@@ -291,6 +319,10 @@ export const api = {
   calibrations: () => req<Calibration[]>("GET", "/api/calibrations"),
   jobs: () => req<Job[]>("GET", "/api/jobs"),
   quickImages: () => req<{ directory: string; filenames: string[] }>('GET', '/api/quick-images'),
+  labItems: () => req<LabItemsResponse>('GET', '/api/lab/items'),
+  labDownloadUrl: (name: string) => `${API_BASE}/api/lab/download/${enc(name)}`,
+  deleteLabItem: (kind: LabItemKind, name: string) =>
+    req<{ deleted: boolean; kind: LabItemKind; name: string }>('DELETE', `/api/lab/items/${enc(kind)}/${enc(name)}`),
   job: (id: string) => req<Job>("GET", `/api/jobs/${enc(id)}`),
   submit: async (kind: string, file: string | null, options: Record<string, unknown> = {}) => {
     const remote = !MANAGED;

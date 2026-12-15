@@ -5,7 +5,7 @@ import { isIP } from 'node:net';
 import { join } from 'node:path';
 import { managedMode } from '../auth/session';
 
-export const kinds = ['text', 'image', 'video'] as const;
+export const kinds = ['text', 'image', 'video', 'voice'] as const;
 export type ModelKind = typeof kinds[number];
 export const providers = {
   openai: { kind: 'text', label: 'OpenAI', url: 'https://api.openai.com/v1', model: 'gpt-4.1-mini' },
@@ -21,10 +21,44 @@ export const providers = {
   kling: { kind: 'video', label: 'fal · Kling 2.6 Pro', url: 'https://queue.fal.run', model: 'fal-ai/kling-video/v2.6/pro/image-to-video', maxDurationSec: 10 },
   h3: { kind: 'video', label: 'fal · MiniMax H3 Max', url: 'https://queue.fal.run', model: 'minimax/h3-max/reference-to-video', maxDurationSec: 5 },
   h3Turbo: { kind: 'video', label: 'fal · MiniMax H3 Max Turbo', url: 'https://queue.fal.run', model: 'minimax/h3-max-turbo/image-to-video', maxDurationSec: 15 },
+  volcengineVoice2: {
+    kind: 'voice',
+    label: '火山引擎 · 声音复刻 2.0（seed-icl-2.0）',
+    url: 'https://openspeech.bytedance.com/api/v3/tts/unidirectional',
+    model: 'seed-icl-2.0',
+    apiVersion: 'v3',
+  },
+  volcengineVoice1: {
+    kind: 'voice',
+    label: '火山引擎 · 声音复刻 1.0（volcano_icl）',
+    url: 'https://openspeech.bytedance.com/api/v1/tts',
+    model: 'volcano_icl',
+    apiVersion: 'v1',
+  },
 } as const;
 type Provider = keyof typeof providers;
-type Profile = { signedOut?: boolean; catalog?: {slug:string; display_name:string}[]; id: string; name: string; provider: string; model: string; secret: string; baseUrl?: string };
+type Profile = {
+  signedOut?: boolean;
+  catalog?: { slug: string; display_name: string }[];
+  id: string;
+  name: string;
+  provider: string;
+  model: string;
+  secret: string;
+  baseUrl?: string;
+  appId?: string;
+  speakerId?: string;
+  speedRatio?: number;
+};
 type State = { host?: string; profiles: Profile[]; active: Partial<Record<ModelKind, string>> };
+
+function maskAppId(appId: string): string {
+  const trimmed = appId.trim();
+  if (!trimmed) return '';
+  if (trimmed.length <= 4) return '*'.repeat(trimmed.length);
+  if (trimmed.length <= 8) return `${trimmed.slice(0, 2)}***${trimmed.slice(-2)}`;
+  return `${trimmed.slice(0, 3)}***${trimmed.slice(-3)}`;
+}
 
 function isProvider(provider: string): provider is Provider {
   return Object.hasOwn(providers, provider);
@@ -99,34 +133,90 @@ export class ModelSettings {
         label: item.label,
         model: item.model,
         fixed: item.kind === 'video' || item.url === 'https://queue.fal.run',
+        voiceConfig: item.kind === 'voice',
+        ...('apiVersion' in item && { apiVersion: item.apiVersion }),
         ...('maxDurationSec' in item && { maxDurationSec: item.maxDurationSec }),
         ...(item.kind === 'text' && { baseUrl: item.url, customBaseUrl: id === 'openaiCompatible' }),
       })),
-      profiles: available.map(({ id, name, provider, model, baseUrl, catalog, signedOut }) => ({ catalog, signedOut, id, name, provider, model, kind: providers[provider].kind,
-        ...(providers[provider].kind === 'text' && { baseUrl: baseUrl ?? providers[provider].url }) })),
+      profiles: available.map(({ id, name, provider, model, baseUrl, catalog, signedOut, appId, speakerId, speedRatio }) => ({
+        catalog,
+        signedOut,
+        id,
+        name,
+        provider,
+        model,
+        kind: providers[provider].kind,
+        ...(providers[provider].kind === 'text' && { baseUrl: baseUrl ?? providers[provider].url }),
+        ...(providers[provider].kind === 'voice' && {
+          speakerId,
+          appIdMasked: appId ? maskAppId(appId) : undefined,
+          speedRatio: speedRatio ?? 1.0,
+        }),
+      })),
     };
   }
 
   add(owner: string, body: unknown) {
-    const fields = body as Partial<Record<'name' | 'provider' | 'model' | 'apiKey' | 'baseUrl', unknown>> | null;
+    const fields = body as Partial<Record<'name' | 'provider' | 'model' | 'apiKey' | 'baseUrl' | 'appId' | 'speakerId' | 'speedRatio', unknown>> | null;
     const provider = fields?.provider as Provider;
     if (provider === 'chatgpt' || typeof provider !== 'string' || !Object.hasOwn(providers, provider)) throw new BadRequestException('请选择支持的服务商');
     const preset = providers[provider];
     const name = typeof fields?.name === 'string' ? fields.name.trim() : '';
     const model = (preset.kind === 'video' || preset.url === 'https://queue.fal.run')
       ? preset.model
-      : typeof fields?.model === 'string' ? fields.model.trim() : preset.model;
+      : typeof fields?.model === 'string'
+        ? (preset.kind === 'voice' && !fields.model.trim() ? preset.model : fields.model.trim())
+        : preset.model;
     const apiKey = typeof fields?.apiKey === 'string' ? fields.apiKey.trim() : '';
     if (provider !== 'openaiCompatible' && fields?.baseUrl !== undefined) throw new BadRequestException('请选择自定义服务商填写基础地址');
     const baseUrl = provider === 'openaiCompatible' ? compatibleBaseUrl(fields?.baseUrl) : undefined;
-    if (name.length > 60 || !/^[a-zA-Z0-9._:/-]{1,160}$/.test(model) || !/^[\x21-\x7e]{1,512}$/.test(apiKey)) {
+    if (name.length > 60) throw new BadRequestException('模型名称最多 60 个字符');
+
+    let voiceExtras: Pick<Profile, 'appId' | 'speakerId' | 'speedRatio'> | undefined;
+    if (preset.kind === 'voice') {
+      const appId = typeof fields?.appId === 'string' ? fields.appId.trim() : '';
+      const speakerId = typeof fields?.speakerId === 'string' ? fields.speakerId.trim() : '';
+      if (!/^[a-zA-Z0-9._:/-]{1,160}$/.test(model)) {
+        throw new BadRequestException('请填写有效的 Resource ID 或 Cluster');
+      }
+      if (provider !== 'volcengineVoice2' && (!appId || !/^[\x21-\x7e]{1,128}$/.test(appId))) {
+        throw new BadRequestException('请填写有效的火山引擎 AppID');
+      }
+      if (appId && !/^[\x21-\x7e]{1,128}$/.test(appId)) {
+        throw new BadRequestException('请填写有效的火山引擎 AppID');
+      }
+      if (!speakerId || !/^[\x21-\x7e]{1,128}$/.test(speakerId)) {
+        throw new BadRequestException('请填写有效的 Speaker ID（例如 S_xxxxxxxx）');
+      }
+      if (!/^[\x21-\x7e]{1,512}$/.test(apiKey)) {
+        throw new BadRequestException('请填写有效的 API Key / Access Token');
+      }
+      let speedRatio = 1.0;
+      if (fields?.speedRatio !== undefined && fields?.speedRatio !== '') {
+        const parsedSpeed = Number(fields.speedRatio);
+        if (!Number.isFinite(parsedSpeed) || parsedSpeed < 0.5 || parsedSpeed > 2.0) {
+          throw new BadRequestException('语速须在 0.5 到 2.0 之间');
+        }
+        speedRatio = Math.round(parsedSpeed * 100) / 100;
+      }
+      voiceExtras = { ...(appId && { appId }), speakerId, speedRatio };
+    } else if (!/^[a-zA-Z0-9._:/-]{1,160}$/.test(model) || !/^[\x21-\x7e]{1,512}$/.test(apiKey)) {
       throw new BadRequestException('请填写有效的模型名和 API Key');
     }
+
     const state = this.state(owner);
     if (state.profiles.filter(profile => isProvider(profile.provider)).length >= 30) throw new BadRequestException('每个账号最多保存 30 个远端模型');
     const id = randomUUID();
-    const secret = this.seal(owner,id,apiKey);
-    state.profiles.push({ id, name: name || preset.label, provider, model, secret, ...(baseUrl && { baseUrl }) });
+    const secret = this.seal(owner, id, apiKey);
+    state.profiles.push({
+      id,
+      name: name || preset.label,
+      provider,
+      model,
+      secret,
+      ...(baseUrl && { baseUrl }),
+      ...voiceExtras,
+    });
     this.save(owner, state);
     return this.view(owner);
   }
@@ -139,6 +229,53 @@ export class ModelSettings {
       if (!state.profiles.some((p) => p.id === id && !p.signedOut && (p.provider !== 'chatgpt' || !managedMode()) && isProvider(p.provider) && providers[p.provider].kind === kind)) throw new NotFoundException('找不到该模型');
       state.active[kind as ModelKind] = id as string;
     }
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    this.save(owner, state);
+    return this.view(owner);
+  }
+
+  update(owner: string, id: string, body: unknown) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw new BadRequestException('请求体格式不正确');
+    }
+    const state = this.state(owner);
+    const profile = state.profiles.find((p) => p.id === id);
+    if (!profile || !isProvider(profile.provider)) throw new NotFoundException('找不到该模型');
+    if (profile.provider === 'chatgpt') throw new BadRequestException('不支持编辑该模型配置');
+
+    const fields = body as Partial<Record<'name' | 'model' | 'speakerId' | 'speedRatio', unknown>>;
+    if (fields.name !== undefined) {
+      const name = typeof fields.name === 'string' ? fields.name.trim() : '';
+      if (!name || name.length > 60) {
+        throw new BadRequestException('模型名称需为 1–60 个字符');
+      }
+      profile.name = name;
+    }
+
+    if (providers[profile.provider].kind === 'voice') {
+      if (fields.speedRatio !== undefined) {
+        const parsedSpeed = Number(fields.speedRatio);
+        if (!Number.isFinite(parsedSpeed) || parsedSpeed < 0.5 || parsedSpeed > 2.0) {
+          throw new BadRequestException('语速须在 0.5 到 2.0 之间');
+        }
+        profile.speedRatio = Math.round(parsedSpeed * 100) / 100;
+      }
+      if (fields.speakerId !== undefined) {
+        const speakerId = typeof fields.speakerId === 'string' ? fields.speakerId.trim() : '';
+        if (!speakerId || !/^[\x21-\x7e]{1,128}$/.test(speakerId)) {
+          throw new BadRequestException('请填写有效的 Speaker ID（例如 S_xxxxxxxx）');
+        }
+        profile.speakerId = speakerId;
+      }
+      if (fields.model !== undefined) {
+        const model = typeof fields.model === 'string' ? fields.model.trim() : '';
+        if (!/^[a-zA-Z0-9._:/-]{1,160}$/.test(model)) {
+          throw new BadRequestException('请填写有效的 Resource ID 或 Cluster');
+        }
+        profile.model = model;
+      }
+    }
+
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     this.save(owner, state);
     return this.view(owner);
@@ -166,7 +303,16 @@ export class ModelSettings {
     const apiKey = profile.provider==='chatgpt' ? profile.id : this.open(owner,profile);
     const preset = providers[profile.provider];
     const url = profile.provider === 'openaiCompatible' ? compatibleBaseUrl(profile.baseUrl) : preset.url;
-    return { ...preset, url, model: profile.model, apiKey, provider: profile.provider };
+    return {
+      ...preset,
+      url,
+      model: profile.model,
+      apiKey,
+      provider: profile.provider,
+      ...(profile.appId && { appId: profile.appId }),
+      ...(profile.speakerId && { speakerId: profile.speakerId }),
+      ...(typeof profile.speedRatio === 'number' && { speedRatio: profile.speedRatio }),
+    };
   }
 
   private seal(owner:string,id:string,apiKey:string){

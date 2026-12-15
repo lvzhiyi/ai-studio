@@ -52,6 +52,7 @@ from .. import dance_clone as D
 from .. import dance_outfits as DO
 from .. import dance_pool as DP
 from .. import explainer as EX
+from .. import lab as LAB
 from .. import packaging as PKG
 from .jobs import JobManager, ProjectBusy
 from .. import prompt_trace
@@ -874,8 +875,17 @@ async def jobs_root(request: Request):
             if not isinstance(request_id, str) or UUID(request_id).version != 4:
                 raise ValueError("无效的任务提交凭据")
             request_id = str(UUID(request_id))
-        kind, argv, title, file = build_job(body)
         env = media_environment(request, 'image', 'video', 'text')
+        if body.get("kind") in ("video", "tts", "qa-check"):
+            if request_id:
+                raise ValueError("实验室任务不支持重复提交凭据")
+            token, argv, title, _ = LAB.prepare_job(body["kind"], body.get("options") or {})
+            try:
+                return ok(manager().submit(body["kind"], argv, title, None, None, media_env=env).public(), 201)
+            except Exception:
+                LAB.cleanup_spec(token)
+                raise
+        kind, argv, title, file = build_job(body)
         if kind == 'image' and 'reference' in body.get('options', {}):
             source = body['options']['reference']
             if not isinstance(source, str) or len(source) > 4 * ((C.MAX_REFERENCE_BYTES + 2) // 3) + 32:
@@ -898,6 +908,70 @@ async def jobs_root(request: Request):
                                    media_env=env).public(), 201)
     projects = request.query_params.getlist("project")
     return ok(manager().list(int(request.query_params.get("limit", 50)), set(projects) if projects else None))
+
+
+@handle
+async def job_external_start(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise ValueError("请求体格式不正确")
+    kind = body.get("kind")
+    if kind not in ("explainer-voice", "explainer-avatar"):
+        raise ValueError("不支持的外部任务类型")
+    title = body.get("title")
+    if not isinstance(title, str) or not title.strip() or len(title.strip()) > 160:
+        raise ValueError("任务标题不能为空且不超过 160 字")
+    raw_argv = body.get("argv")
+    if not isinstance(raw_argv, list) or not all(isinstance(x, str) for x in raw_argv):
+        raise ValueError("任务参数格式不正确")
+    project = body.get("project")
+    if project is not None and not isinstance(project, str):
+        raise ValueError("项目标识格式不正确")
+    queue_name = body.get("queue") if body.get("queue") in ("local", "remote") else "remote"
+    raw_total = body.get("total")
+    total = int(raw_total) if isinstance(raw_total, int) and raw_total > 0 else None
+    raw_lines = body.get("lines")
+    lines = [str(x)[:500] for x in raw_lines[:50]] if isinstance(raw_lines, list) else None
+    job = manager().start_external(
+        kind,
+        title.strip(),
+        raw_argv[:20],
+        project,
+        queue_name=queue_name,
+        total=total,
+        lines=lines,
+    )
+    return ok(job.public(), 201)
+
+
+@handle
+async def job_external_update(request: Request):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise ValueError("请求体格式不正确")
+    status = body.get("status")
+    if status is not None and status not in ("succeeded", "failed", "cancelled"):
+        raise ValueError("无效的外部任务状态")
+    raw_lines = body.get("lines")
+    lines = [str(x)[:500] for x in raw_lines[:50]] if isinstance(raw_lines, list) else None
+    raw_prog = body.get("progress")
+    progress = (
+        [int(raw_prog[0]), int(raw_prog[1])]
+        if isinstance(raw_prog, list) and len(raw_prog) == 2 and all(isinstance(n, int) for n in raw_prog)
+        else None
+    )
+    stage = body.get("stage") if isinstance(body.get("stage"), str) else None
+    try:
+        job = manager().update_external(
+            request.path_params["id"],
+            lines=lines,
+            progress=progress,
+            stage=stage,
+            status=status,
+        )
+    except KeyError:
+        raise P.NotFound("任务不存在")
+    return ok(job.public())
 
 
 @handle
@@ -970,21 +1044,35 @@ async def index(request: Request):
 
 @handle
 async def quick_images(request: Request):
-    directory = ROOT / 'output' / '_quick'
-    filenames = sorted((p.name for p in directory.glob('*.png') if not p.is_symlink() and p.is_file()
-                        and re.fullmatch(r'\d{8}-\d{6}\.png', p.name)), reverse=True)
-    return ok({'directory': str(directory), 'filenames': filenames})
+    items = LAB.list_items()
+    return ok({'directory': items['directory'], 'filenames': items['images']})
 
 
 @handle
 async def download_quick_image(request: Request):
     name = request.path_params['name']
-    if not re.fullmatch(r'\d{8}-\d{6}\.png', name):
+    if not LAB.QUICK_IMAGE_RE.fullmatch(name):
         raise P.NotFound('试图原图不存在')
-    path = ROOT / 'output' / '_quick' / name
-    if path.is_symlink() or not path.is_file():
-        raise P.NotFound('试图原图不存在')
-    return FileResponse(path, filename=name, media_type='image/png')
+    path, mime = LAB.resolve_download(name)
+    return FileResponse(path, filename=name, media_type=mime)
+
+
+@handle
+async def lab_items(request: Request):
+    return ok(await asyncio.to_thread(LAB.list_items))
+
+
+@handle
+async def download_lab_file(request: Request):
+    path, mime = LAB.resolve_download(request.path_params['name'])
+    return FileResponse(path, filename=path.name, media_type=mime)
+
+
+@handle
+async def delete_lab_item(request: Request):
+    kind = request.path_params['kind']
+    name = request.path_params['name']
+    return ok(await asyncio.to_thread(LAB.delete_item, kind, name))
 
 
 @handle
@@ -1185,7 +1273,7 @@ async def explainer_avatar_base_video_put(request: Request):
         raise ProjectBusy('请等待当前口播合片任务结束后再更新底片视频')
     data = await _read_body_limited(request, EX.MAX_AVATAR_BASE_VIDEO_BYTES)
     if data is None:
-        return ok({'error': '分身底片视频不能超过 50 MB'}, 413)
+        return ok({'error': EX.AVATAR_BASE_TOO_LARGE}, 413)
     content_type = request.headers.get('content-type', 'video/mp4')
     save_default = request.query_params.get('saveDefault') in ('1', 'true', 'yes')
     return ok(await asyncio.to_thread(EX.save_avatar_base_video, scope, ident, data, content_type, save_default=save_default))
@@ -1216,14 +1304,32 @@ async def explainer_avatar_apply_default(request: Request):
     return ok(await asyncio.to_thread(EX.apply_default_avatar, scope, ident))
 
 
-@handle
-async def explainer_segment_local_avatar_post(request: Request):
+async def _local_avatar_post(request: Request, *, use_latentsync: bool):
     scope, ident, seg_id = (request.path_params[k] for k in ('scope', 'ident', 'seg_id'))
     EX.folder(scope, ident)
     EX.validate_seg_id(seg_id)
     if manager().busy(f'explainer:{scope}:{ident}:compose'):
         raise ProjectBusy('请等待当前口播合片任务结束后再生成数字分身')
-    return ok(await asyncio.to_thread(EX.generate_segment_local_avatar, scope, ident, seg_id))
+    raw = await _read_body_limited(request, 4096)
+    if raw is None:
+        raise ValueError('本地数字分身设置过大')
+    body = json.loads(raw) if raw else {}
+    if not isinstance(body, dict):
+        raise ValueError('本地数字分身请求格式不正确')
+    return ok(await asyncio.to_thread(
+        EX.generate_segment_local_avatar, scope, ident, seg_id, body.get('localAvatarOptions'),
+        use_latentsync=use_latentsync,
+    ))
+
+
+@handle
+async def explainer_segment_local_avatar_post(request: Request):
+    return await _local_avatar_post(request, use_latentsync=False)
+
+
+@handle
+async def explainer_segment_local_latentsync_post(request: Request):
+    return await _local_avatar_post(request, use_latentsync=True)
 
 
 @handle
@@ -1312,6 +1418,9 @@ def create_app() -> Starlette:
         Route("/history", get_history),
         Route('/quick-images', quick_images),
         Route('/quick-images/{name}/download', download_quick_image),
+        Route('/lab/items', lab_items),
+        Route('/lab/download/{name}', download_lab_file),
+        Route('/lab/items/{kind}/{name}', delete_lab_item, methods=['DELETE']),
         Route("/storyboards", storyboards, methods=["GET", "POST"]),
         Route("/storyboards/{file}", storyboard, methods=["GET", "PUT"]),
         Route('/vlog-opening/{file}', story_opening, methods=['GET', 'POST', 'PUT', 'DELETE']),
@@ -1371,6 +1480,7 @@ def create_app() -> Starlette:
         Route('/explainer/{scope}/{ident}/segments/{seg_id}/recording', explainer_segment_recording, methods=['PUT']),
         Route('/explainer/{scope}/{ident}/segments/{seg_id}/avatar-video', explainer_segment_avatar_video_put, methods=['PUT']),
         Route('/explainer/{scope}/{ident}/segments/{seg_id}/local-avatar', explainer_segment_local_avatar_post, methods=['POST']),
+        Route('/explainer/{scope}/{ident}/segments/{seg_id}/local-latentsync', explainer_segment_local_latentsync_post, methods=['POST']),
         Route('/explainer/{scope}/{ident}/segments/{seg_id}/broll', explainer_segment_broll, methods=['PUT']),
         Route('/explainer/{scope}/{ident}/segments/{seg_id}/tts', explainer_segment_tts, methods=['POST']),
         Route('/explainer/{scope}/{ident}/segments/{seg_id}/{slot}', explainer_segment_media_delete, methods=['DELETE']),
@@ -1379,6 +1489,8 @@ def create_app() -> Starlette:
         Route('/explainer/{scope}/{ident}/media/{asset}', explainer_media),
         Route('/explainer/{scope}/{ident}', explainer_delete, methods=['DELETE']),
         Route("/jobs", jobs_root, methods=["GET", "POST"]),
+        Route("/jobs/external", job_external_start, methods=["POST"]),
+        Route("/jobs/{id}/external", job_external_update, methods=["POST"]),
         Route("/jobs/{id}", job_detail), Route("/jobs/{id}/cancel", job_cancel, methods=["POST"]),
         Route("/jobs/{id}/events", job_events),
     ]

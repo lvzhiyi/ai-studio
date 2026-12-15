@@ -15,12 +15,13 @@ import {
 import './models.css';
 import { go, href, useToast } from '../hooks';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { modelApi, type ModelKind, type ModelSettingsView } from '../model-api';
+import { modelApi, VOICE_SPEED_OPTIONS, type ModelKind, type ModelSettingsView } from '../model-api';
 
 const categories = [
   { id: 'text', label: '文字', local: 'LM Studio', usage: '故事、分镜与看图质检' },
   { id: 'image', label: '图片', local: 'ComfyUI', usage: '生成图片与编辑参考图' },
   { id: 'video', label: '视频', local: 'LTX', usage: '图片生成视频' },
+  { id: 'voice', label: '声音', local: '本地 Qwen3-TTS', usage: '口播配音与声音复刻' },
 ] as const;
 
 const tabs = [
@@ -34,17 +35,24 @@ const geminiKey = (
     获取 Gemini API Key ↗
   </a>
 );
-export function Models({ section = 'current' }: { section?: string }) {
+export function Models({ section = 'current', defaultKind }: { section?: string; defaultKind?: string }) {
   const page = tabs.some(([id]) => id === section) ? section : 'current';
   const [pendingLogin, setPendingLogin] = useState(false);
   const confirmAction = useConfirmAction();
   const [view, setView] = useState<ModelSettingsView>();
-  const [kind, setKind] = useState<ModelKind>('text');
+  const [kind, setKind] = useState<ModelKind>(
+    defaultKind === 'text' || defaultKind === 'image' || defaultKind === 'video' || defaultKind === 'voice'
+      ? defaultKind
+      : 'text',
+  );
   const [providerId, setProviderId] = useState('');
   const [model, setModel] = useState('');
   const [name, setName] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [baseUrl, setBaseUrl] = useState('');
+  const [appId, setAppId] = useState('');
+  const [speakerId, setSpeakerId] = useState('');
+  const [speedRatio, setSpeedRatio] = useState('1');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -57,6 +65,13 @@ export function Models({ section = 'current' }: { section?: string }) {
       document.getElementById('remote-model-key')?.focus({ preventScroll: true });
     window.scrollTo(0, 0);
   }, [page]);
+
+  useEffect(() => {
+    if (page === 'add' && (defaultKind === 'text' || defaultKind === 'image' || defaultKind === 'video' || defaultKind === 'voice')) {
+      setKind(defaultKind);
+      setProviderId('');
+    }
+  }, [page, defaultKind]);
 
   async function update(action: () => Promise<ModelSettingsView>, message = '') {
     setBusy(true);
@@ -105,6 +120,9 @@ export function Models({ section = 'current' }: { section?: string }) {
     setName('');
     setApiKey('');
     setBaseUrl('');
+    setAppId('');
+    setSpeakerId('');
+    setSpeedRatio('1');
     go('models', 'add');
   }
 
@@ -120,12 +138,20 @@ export function Models({ section = 'current' }: { section?: string }) {
             name,
             apiKey,
             ...(provider.customBaseUrl && { baseUrl }),
+            ...(provider.voiceConfig && {
+              appId,
+              speakerId,
+              speedRatio: Number(speedRatio) || 1,
+            }),
           }),
         '已保存。选择该模型后开始使用。',
       ))
     ) {
       setApiKey('');
       setName('');
+      setAppId('');
+      setSpeakerId('');
+      setSpeedRatio('1');
       go('models');
     }
   }
@@ -203,8 +229,9 @@ export function Models({ section = 'current' }: { section?: string }) {
                               <option value="local">{category.local}</option>
                               {profiles.map((p) => (
                                 <option key={p.id} value={p.id}>
-                                  {p.name}
-                                  {p.provider !== 'chatgpt' && p.name !== p.model ? ' · ' + p.model : ''}
+                                  {p.kind === 'voice'
+                                    ? `${p.name}${p.speakerId ? ' · ' + p.speakerId : ''}${p.speedRatio && p.speedRatio !== 1 ? ' · ' + p.speedRatio + 'x' : ''}`
+                                    : `${p.name}${p.provider !== 'chatgpt' && p.name !== p.model ? ' · ' + p.model : ''}`}
                                 </option>
                               ))}
                             </select>
@@ -307,6 +334,9 @@ export function Models({ section = 'current' }: { section?: string }) {
                             <div className="muted small">
                               {profile.model}
                               {profile.baseUrl && profile.provider !== 'chatgpt' && ' · ' + profile.baseUrl}
+                              {profile.speakerId && ' · Speaker ' + profile.speakerId}
+                              {profile.appIdMasked && ' · AppID ' + profile.appIdMasked}
+                              {profile.speedRatio && profile.speedRatio !== 1 ? ` · ${profile.speedRatio}x 语速` : ''}
                             </div>
                             <div className="mh-actions">
                               {view.active[profile.kind] !== profile.id && !profile.signedOut && (
@@ -322,6 +352,33 @@ export function Models({ section = 'current' }: { section?: string }) {
                                 >
                                   设为当前
                                 </button>
+                              )}
+                              {profile.kind === 'voice' && (
+                                <>
+                                  <select
+                                    aria-label="默认语速"
+                                    disabled={busy}
+                                    value={String(profile.speedRatio ?? 1)}
+                                    onChange={(e) =>
+                                      void update(
+                                        () => modelApi.update(profile.id, { speedRatio: Number(e.target.value) }),
+                                        '默认语速已更新。',
+                                      )
+                                    }
+                                  >
+                                    {!VOICE_SPEED_OPTIONS.some((o) => Number(o.value) === (profile.speedRatio ?? 1)) && (
+                                      <option value={String(profile.speedRatio ?? 1)}>{profile.speedRatio}x（自定义）</option>
+                                    )}
+                                    {VOICE_SPEED_OPTIONS.map((opt) => (
+                                      <option key={opt.value} value={opt.value}>
+                                        {opt.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <a className="btn small" href={href('assets', 'voices')}>
+                                    去音色库管理/试听
+                                  </a>
+                                </>
                               )}
                               {profile.provider === 'chatgpt' &&
                                 (profile.signedOut ? (
@@ -436,6 +493,9 @@ export function Models({ section = 'current' }: { section?: string }) {
                             setModel('');
                             setApiKey('');
                             setBaseUrl('');
+                            setAppId('');
+                            setSpeakerId('');
+                            setSpeedRatio('1');
                           }}
                         >
                           {categories.map((category) => (
@@ -454,6 +514,9 @@ export function Models({ section = 'current' }: { section?: string }) {
                             setModel('');
                             setApiKey('');
                             setBaseUrl('');
+                            setAppId('');
+                            setSpeakerId('');
+                            setSpeedRatio('1');
                           }}
                         >
                           {providers.map((item) => (
@@ -485,15 +548,72 @@ export function Models({ section = 'current' }: { section?: string }) {
                           )}
                         </>
                       )}
-                      <Field size="full" label="模型">
-                        <Input
-                          value={model || provider?.model || ''}
-                          readOnly={provider?.fixed}
-                          required
-                          maxLength={160}
-                          onChange={(event) => setModel(event.target.value)}
-                        />
-                      </Field>
+                      {provider?.voiceConfig ? (
+                        <>
+                          <Field size="full" label={provider.apiVersion === 'v3' ? 'AppID（选填）' : 'AppID'}>
+                            <Input
+                              required={provider.apiVersion !== 'v3'}
+                              autoComplete="off"
+                              spellCheck={false}
+                              maxLength={128}
+                              placeholder={
+                                provider.apiVersion === 'v3'
+                                  ? '新版统一 API Key 可留空；旧版 Access Token 需填写'
+                                  : '输入火山引擎豆包语音 AppID'
+                              }
+                              value={appId}
+                              onChange={(event) => setAppId(event.target.value)}
+                            />
+                          </Field>
+                          <Field size="full" label="Speaker ID（声音复刻音色 ID）">
+                            <Input
+                              required
+                              autoComplete="off"
+                              spellCheck={false}
+                              maxLength={128}
+                              placeholder="例如 S_5YSOBVvj2"
+                              value={speakerId}
+                              onChange={(event) => setSpeakerId(event.target.value)}
+                            />
+                          </Field>
+                          <Field
+                            size="full"
+                            label={provider.apiVersion === 'v3' ? 'Resource ID' : 'Cluster'}
+                          >
+                            <Input
+                              value={model || provider.model || ''}
+                              required
+                              maxLength={160}
+                              spellCheck={false}
+                              onChange={(event) => setModel(event.target.value)}
+                            />
+                          </Field>
+                          <Field size="full" label="默认语速">
+                            <select value={speedRatio} onChange={(event) => setSpeedRatio(event.target.value)}>
+                              {VOICE_SPEED_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </Field>
+                          <p className="muted">
+                            {provider.apiVersion === 'v3'
+                              ? '声音复刻 2.0 走 v3 流式接口（seed-icl-2.0），按合成台词字数扣减「声音复刻 2.0」额度。'
+                              : '声音复刻 1.0 走 v1 接口（volcano_icl），按合成台词字数扣减旧版声音复刻额度。'}
+                          </p>
+                        </>
+                      ) : (
+                        <Field size="full" label="模型">
+                          <Input
+                            value={model || provider?.model || ''}
+                            readOnly={provider?.fixed}
+                            required
+                            maxLength={160}
+                            onChange={(event) => setModel(event.target.value)}
+                          />
+                        </Field>
+                      )}
                       {provider?.id === 'gptImage' && (
                         <p className="muted">使用 OpenAI 官方 API Key。已有参考图会随任务发送给 OpenAI。</p>
                       )}
@@ -524,7 +644,16 @@ export function Models({ section = 'current' }: { section?: string }) {
                       {provider?.kind === 'text' && !provider.customBaseUrl && (
                         <p className="muted small">服务地址　{provider.baseUrl}</p>
                       )}
-                      <Field size="full" label="API Key">
+                      <Field
+                        size="full"
+                        label={
+                          provider?.voiceConfig
+                            ? provider.apiVersion === 'v3'
+                              ? 'API Key / Access Token'
+                              : 'Access Token'
+                            : 'API Key'
+                        }
+                      >
                         <Input.Password
                           id="remote-model-key"
                           required
@@ -536,7 +665,15 @@ export function Models({ section = 'current' }: { section?: string }) {
                         />
                       </Field>
                       <div className="form-span-full row wrap">
-                        <button className="btn primary" disabled={!provider || !apiKey.trim()}>
+                        <button
+                          className="btn primary"
+                          disabled={
+                            !provider ||
+                            !apiKey.trim() ||
+                            (Boolean(provider.voiceConfig) &&
+                              (!speakerId.trim() || (provider.apiVersion !== 'v3' && !appId.trim())))
+                          }
+                        >
                           保存模型
                         </button>
                         <a className="btn ghost" href={href('models')}>

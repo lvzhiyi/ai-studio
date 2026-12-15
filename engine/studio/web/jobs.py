@@ -83,10 +83,12 @@ def classify_job_queue(kind: str, argv: list[str], media_env: dict[str, str] | N
         if "sample" in argv:
             return "local"
         return "remote" if has_image else "local"
-    if kind in ("dance-motion", "i2v", "vlog-shot", "vlog-export"):
+    if kind in ("dance-motion", "i2v", "vlog-shot", "vlog-export", "video"):
         return "remote" if has_video else "local"
-    if kind in ("vlog-variant", "calibrate", "voice-sample", "voice-design", "dance-compose", "dance-pool-import", "media-transcode", "explainer-compose"):
+    if kind in ("tts", "vlog-variant", "calibrate", "voice-sample", "voice-design", "dance-compose", "dance-pool-import", "media-transcode", "explainer-compose"):
         return "local"
+    if kind == "qa-check":
+        return ("remote" if has_text else "local") if "--with-vision" in argv else "remote"
     if kind in ("qa", "plan"):
         return "remote" if has_text else "local"
     if kind == "run":
@@ -204,6 +206,70 @@ class JobManager:
                 self.q.put(job.id)
         return job
 
+    def start_external(
+        self,
+        kind: str,
+        title: str,
+        argv: list[str],
+        project: str | None = None,
+        *,
+        queue_name: str = "remote",
+        total: int | None = None,
+        lines: list[str] | None = None,
+    ) -> Job:
+        """登记由 Server 等外部模块直接执行的任务，使其出现在任务列表并支持日志与状态追踪。"""
+        now = time.time()
+        job = Job(
+            id=time.strftime("%m%d-%H%M%S-") + uuid.uuid4().hex,
+            kind=kind,
+            title=title,
+            argv=list(argv),
+            project=project,
+            status="running",
+            created=now,
+            started=now,
+            progress=[0, int(total)] if total and total > 0 else None,
+            queue=queue_name if queue_name in ("local", "remote") else "remote",
+        )
+        with self.lock:
+            self.jobs[job.id] = job
+            self.order.append(job.id)
+            for line in lines or []:
+                self._append(job, str(line)[:500])
+            if total and total > 0 and job.progress is None:
+                job.progress = [0, int(total)]
+            self._persist(job)
+        return job
+
+    def update_external(
+        self,
+        job_id: str,
+        *,
+        lines: list[str] | None = None,
+        progress: list[int] | None = None,
+        stage: str | None = None,
+        status: str | None = None,
+    ) -> Job:
+        """追加外部任务日志并更新进度或终态。"""
+        with self.lock:
+            job = self.jobs[job_id]
+            if stage is not None:
+                job.stage = str(stage)[:60] or None
+            for line in lines or []:
+                self._append(job, str(line)[:500])
+            if progress is not None and len(progress) == 2:
+                job.progress = [int(progress[0]), int(progress[1])]
+            if status in ("succeeded", "failed", "cancelled"):
+                job.status = status
+                job.finished = time.time()
+                job.returncode = 0 if status == "succeeded" else 1
+                if status == "failed":
+                    job.error_kind, job.retryable = classify_failure(job.lines)
+                else:
+                    job.error_kind, job.retryable = None, False
+            self._persist(job)
+            return job
+
     @staticmethod
     def _quick_reference(job: Job) -> Path:
         return ROOT / 'tmp' / 'quick-references' / f'{job.id}.png'
@@ -211,6 +277,10 @@ class JobManager:
     def _clear_reference(self, job: Job) -> None:
         if job.kind == 'image' and '--with-reference' in job.argv:
             self._quick_reference(job).unlink(missing_ok=True)
+        from .. import lab
+        token = lab.extract_spec_token(job.argv)
+        if token:
+            lab.cleanup_spec(token)
 
     def cancel(self, job_id: str) -> Job:
         with self.lock:
@@ -306,6 +376,12 @@ class JobManager:
             cur = self.jobs.get(self.current) if self.current else None
             if cur is None:
                 cur = next((self.jobs[jid] for jid in self.procs if jid in self.jobs), None)
+            if cur is None:
+                cur = next(
+                    (self.jobs[jid] for jid in reversed(self.order)
+                     if jid in self.jobs and self.jobs[jid].status == "running"),
+                    None,
+                )
             queued = sum(1 for j in self.jobs.values() if j.status == "queued")
             running_count = sum(1 for j in self.jobs.values() if j.status == "running")
             local_queued = sum(1 for j in self.jobs.values() if j.status == "queued" and j.queue == "local")

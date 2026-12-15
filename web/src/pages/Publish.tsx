@@ -1226,7 +1226,7 @@ function PublishPackWorkbench({
             {missingPlatforms.length > 0 && (
               <div className="row" style={{ gap: 6 }}>
                 <select
-                  className="ctrl-sm"
+                  className="ctrl-sm ctrl-compact"
                   aria-label="添加平台"
                   value={addingPlatform}
                   onChange={(e) => {

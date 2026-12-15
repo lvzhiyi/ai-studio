@@ -1,8 +1,11 @@
 .model-hub.model-settings {
-  max-width: 1024px;
+  max-width: 100%;
   gap: 18px;
   scroll-margin-top: 65px;
   overflow-wrap: anywhere;
+}
+#remote-model-form {
+  max-width: 760px;
 }
 .model-hub h2 { margin: 0; font-size: 16px; }
 .mh-head, .mh-actions, .mh-name, .mh-quick h2 {

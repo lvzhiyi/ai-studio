@@ -42,18 +42,24 @@ export class WorkspaceController {
   constructor(private readonly store: RunStore, private readonly config: ConfigService, private readonly adapter: StudioEngineAdapter) {}
 
   @Post('api/local-model-jobs')
-  async submitLocal(@Body() body: { kind?: unknown; options?: { only?: unknown; i2v?: unknown } }) {
+  async submitLocal(@Body() body: { kind?: unknown; options?: { only?: unknown; i2v?: unknown; with_vision?: unknown } }) {
     if (managedMode()) throw new NotFoundException();
     const kinds: Array<'text' | 'image' | 'video'> = [];
     const only = body?.options?.only;
     if (['image', 'cast', 'qa', 'calibrate'].includes(String(body?.kind)) || (body?.kind === 'run' && (!only || only === 'images'))) kinds.push('image');
-    if (body?.kind === 'i2v' || (body?.kind === 'run' && (only === 'i2v' || (!only && body.options?.i2v)))) kinds.push('video');
-    if (['plan', 'qa', 'calibrate'].includes(String(body?.kind)) || (body?.kind === 'run' && (!only || only === 'images'))) kinds.push('text');
-    if (body.kind === 'image' && body.options && 'reference' in body.options) {
-      const response = await this.engine('/api/jobs', { method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...this.adapter.mediaHeaders('local', 'image') },
+    if (body?.kind === 'i2v' || body?.kind === 'video' || (body?.kind === 'run' && (only === 'i2v' || (!only && body.options?.i2v)))) kinds.push('video');
+    if (
+      ['plan', 'qa', 'calibrate'].includes(String(body?.kind))
+      || (body?.kind === 'qa-check' && Boolean(body?.options?.with_vision))
+      || (body?.kind === 'run' && (!only || only === 'images'))
+    ) kinds.push('text');
+    const isLabJob = ['video', 'tts', 'qa-check'].includes(String(body?.kind));
+    if ((body?.kind === 'image' && body.options && 'reference' in body.options) || isLabJob) {
+      const response = await this.engine('/api/jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...this.adapter.mediaHeaders('local', ...kinds) },
         body: JSON.stringify(body),
-      }, true);
+      }, isLabJob ? 'ref' : true);
       return response.json();
     }
     return this.json('/api/jobs', 'POST', body, this.adapter.mediaHeaders('local', ...kinds));

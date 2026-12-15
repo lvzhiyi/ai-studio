@@ -8,20 +8,25 @@ import {
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { StudioEngineAdapter, type EnginePreviewJob } from '../agent/studio-engine.adapter';
 import { BudgetExceededException } from '../cost/cost.types';
 import { extractJsonObject } from '../intelligence/ai-research';
 import { LlmService, UpstreamError } from '../llm/llm.service';
+import { ModelSettings } from '../llm/model-settings';
 import type { ChatMessage } from '../storyboard/storyboard.prompt';
 import {
   AvatarVideoService,
+  COLAB_AVATAR_MODEL_SPEC,
   DEFAULT_LOCAL_AVATAR_STATUS,
+  LOCAL_LATENTSYNC_MODEL_SPEC,
+  MISSING_LOCAL_LATENTSYNC,
   isLocalAvatarModel,
   listAvatarModels,
   normalizeAvatarModel,
 } from './avatar-video.service';
 import { ChatCutMcpClient } from './chatcut-mcp.client';
+import { ColabAvatarService } from './colab-avatar.service';
 import { ExplainerStore } from './explainer.store';
 import type {
   ChatCutSendResult,
@@ -48,6 +53,7 @@ import type {
   ExplainerVisualType,
   GenerateAvatarItemResult,
   GenerateAvatarResult,
+  LocalAvatarOptions,
   SynthesizeVoiceItemResult,
   SynthesizeVoiceResult,
   VolcengineVoiceStatus,
@@ -97,6 +103,83 @@ function parseDuration(value: unknown): ExplainerDuration | undefined {
   return value === 60 || value === 90 || value === 180 || value === 300 ? value : undefined;
 }
 
+function parseLocalAvatarOptions(value: unknown): LocalAvatarOptions {
+  if (value === undefined) return { enhance: true, shortenPauses: true, tempo: 1 };
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new BadRequestException('本机分身参数格式不正确');
+  }
+  const { enhance, shortenPauses, tempo } = value as Record<string, unknown>;
+  if (typeof enhance !== 'boolean' || typeof shortenPauses !== 'boolean' ||
+      Object.keys(value).some(key => !['enhance', 'shortenPauses', 'tempo'].includes(key))) {
+    throw new BadRequestException('本机分身参数仅支持画面增强、缩短停顿和节奏，前两项须为布尔值');
+  }
+  if (typeof tempo !== 'number' || !Number.isFinite(tempo) || tempo < 0.9 || tempo > 1.25) {
+    throw new BadRequestException('本机分身节奏须为 0.9 到 1.25 之间的数字');
+  }
+  return { enhance, shortenPauses, tempo };
+}
+
+function projectAvatarOptions(project: ExplainerProject, model: ExplainerAvatarModel, value: unknown) {
+  const options = parseLocalAvatarOptions(value === undefined ? project.localAvatarOptions : value);
+  // LatentSync 只使用节奏设置，保留单独的 MuseTalk 画面增强偏好。
+  if (model === 'local_latentsync') options.enhance = project.localAvatarOptions?.enhance ?? true;
+  return options;
+}
+
+type VoiceEndpoint = ReturnType<ModelSettings['endpoint']>;
+
+function voiceTarget(project: Pick<ExplainerProject, 'voiceId' | 'builtinVoice'>, ep: VoiceEndpoint) {
+  // 只比较影响发声的模型和音色，配置改名或轮换密钥不触发付费重配。
+  const identity = ep ? [ep.provider, ep.model, ep.speakerId]
+    : project.voiceId ? ['asset', project.voiceId] : ['builtin', project.builtinVoice || 'Vivian'];
+  const modelKey = createHash('sha256').update(JSON.stringify(identity)).digest('hex');
+  const speedRatio = ep?.speedRatio ?? 1;
+  return {
+    provider: ep ? 'volcengine' as const : 'local' as const,
+    model: ep?.model ?? 'Qwen3-TTS',
+    modelKey,
+    speedRatio,
+    key: `${modelKey}:${speedRatio}`,
+  };
+}
+
+function voiceMismatch(seg: ExplainerSegment, target: ReturnType<typeof voiceTarget>) {
+  // 实录和外部上传没有合成来源，绝不自动覆盖。老项目只比较确实有记录的字段。
+  if (!seg.recordingAsset || !seg.voiceProvider) return '';
+  const reasons: string[] = [];
+  if (seg.voiceProvider !== target.provider) {
+    reasons.push(seg.voiceProvider === 'local' ? '本地配音' : '火山配音');
+  } else if (seg.voiceModelKey && seg.voiceModelKey !== target.modelKey) {
+    reasons.push('模型或音色已变化');
+  }
+  const speed = seg.voiceSpeedRatio ?? 1;
+  if (Math.abs(speed - target.speedRatio) > 0.001) reasons.push(`原语速 ${speed}×`);
+  return reasons.join(' · ');
+}
+
+function voiceSnapshot(seg: ExplainerSegment) {
+  return {
+    ...(seg.voiceProvider && { voiceProvider: seg.voiceProvider }),
+    ...(seg.voiceSpeedRatio !== undefined && { voiceSpeedRatio: seg.voiceSpeedRatio }),
+    ...(seg.voiceModelKey && { voiceModelKey: seg.voiceModelKey }),
+  };
+}
+
+function clearAvatarSnapshot(seg: ExplainerSegment) {
+  delete seg.avatarModel;
+  delete seg.avatarGeneratedAt;
+  delete seg.localAvatarOptions;
+  delete seg.sourceAudioDurationSec;
+}
+
+function localAvatarSnapshot(seg: ExplainerSegment) {
+  if (!seg.recordingHasVideo || !isLocalAvatarModel(seg.avatarModel)) return {};
+  return {
+    ...(seg.localAvatarOptions && { localAvatarOptions: seg.localAvatarOptions }),
+    ...(seg.sourceAudioDurationSec !== undefined && { sourceAudioDurationSec: seg.sourceAudioDurationSec }),
+  };
+}
+
 function parseFormatPreset(value: unknown): ExplainerFormatPreset | undefined {
   return value === 'tutorial_16_9' || value === 'short_9_16' ? value : undefined;
 }
@@ -113,10 +196,28 @@ function parseThemeAccent(value: unknown): ExplainerThemeAccent | undefined {
 
 function safeVoiceErrorMessage(err: unknown): string {
   if (err && typeof err === 'object' && 'message' in err && typeof (err as { message: unknown }).message === 'string') {
-    const msg = (err as { message: string }).message.trim();
-    if (msg && msg.length <= 120) return msg;
+    const msg = (err as { message: string }).message.replace(/\s+/g, ' ').trim();
+    if (msg && msg.length <= 200) return msg;
   }
   return '配音合成失败，请检查配置或重试';
+}
+
+function jobTimestamp(): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `[${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}]`;
+}
+
+function parseExternalJobBatch(f: Record<string, unknown>, defaultTotal: number) {
+  const rawJobId = typeof f.jobId === 'string' ? f.jobId.trim() : '';
+  const jobId = /^[\w-]{6,64}$/.test(rawJobId) ? rawJobId : undefined;
+  const total =
+    typeof f.jobTotal === 'number' && Number.isInteger(f.jobTotal) && f.jobTotal > 0 ? f.jobTotal : defaultTotal;
+  const baseIndex =
+    typeof f.jobIndex === 'number' && Number.isInteger(f.jobIndex) && f.jobIndex >= 1 ? f.jobIndex - 1 : 0;
+  const finalizeJob = f.finalizeJob !== false;
+  const priorFailed = Boolean(f.priorFailed);
+  return { jobId, total, baseIndex, finalizeJob, priorFailed };
 }
 
 function defaultSegments(topic: string, context: string, mode: ExplainerMode): ExplainerSegment[] {
@@ -471,9 +572,10 @@ function normalizeSegments(raw: unknown, fallback: ExplainerSegment[]): Explaine
     const graphNodes = normalizeGraphNodes(r.graphNodes);
     const screenTask = cleanStr(r.screenTask, 180);
     const calloutBox = normalizeCalloutBox(r.calloutBox);
-    const voiceProvider = r.voiceProvider === 'local' || r.voiceProvider === 'volcengine' ? r.voiceProvider : undefined;
     const avatarModel = normalizeAvatarModel(r.avatarModel);
     const avatarGeneratedAt = cleanStr(r.avatarGeneratedAt, 48);
+    // 生成快照只取自已保存的视频，避免脚本或客户端把偏好写成处理结果。
+    const previous = fallback.find(s => s.id === id);
 
     out.push({
       id,
@@ -495,9 +597,11 @@ function normalizeSegments(raw: unknown, fallback: ExplainerSegment[]): Explaine
       ...(cleanStr(r.recordingAsset, 80) && { recordingAsset: cleanStr(r.recordingAsset, 80) }),
       ...(r.recordingHasVideo !== undefined && { recordingHasVideo: Boolean(r.recordingHasVideo) }),
       ...(typeof r.recordingDurationSec === 'number' && { recordingDurationSec: r.recordingDurationSec }),
-      ...(voiceProvider && { voiceProvider }),
+      ...(previous?.recordingAsset && previous.recordingAsset === r.recordingAsset && voiceSnapshot(previous)),
       ...(avatarModel && { avatarModel }),
       ...(avatarGeneratedAt && { avatarGeneratedAt }),
+      ...(isLocalAvatarModel(avatarModel) && r.recordingHasVideo === true &&
+        previous?.avatarModel === avatarModel && previous.recordingAsset === r.recordingAsset && localAvatarSnapshot(previous)),
       ...(cleanStr(r.brollAsset, 80) && { brollAsset: cleanStr(r.brollAsset, 80) }),
       ...(r.brollKind === 'image' || r.brollKind === 'video' ? { brollKind: r.brollKind } : {}),
     });
@@ -516,6 +620,8 @@ export class ExplainerService {
     @Optional() private readonly chatcut?: ChatCutMcpClient,
     @Optional() private readonly volcengineTts?: VolcengineTtsService,
     @Optional() private readonly avatarVideo?: AvatarVideoService,
+    @Optional() private readonly colabAvatar?: ColabAvatarService,
+    @Optional() private readonly models?: ModelSettings,
   ) {}
 
   list(owner: string): ExplainerProject[] {
@@ -553,6 +659,39 @@ export class ExplainerService {
       throw new ServiceUnavailableException('未启用火山引擎声音复刻服务');
     }
     return this.volcengineTts.remove(owner);
+  }
+
+  async previewVolcengineVoice(owner: string, body: unknown, signal?: AbortSignal): Promise<Buffer> {
+    if (!this.volcengineTts) {
+      throw new ServiceUnavailableException('未启用火山引擎声音复刻服务');
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw new BadRequestException('请求体格式不正确');
+    }
+    const f = body as Record<string, unknown>;
+    const text = cleanStr(f.text, 200);
+    if (!text) {
+      throw new BadRequestException('请输入试听文本');
+    }
+    let profileId: string | undefined;
+    if (f.profileId !== undefined && f.profileId !== null && f.profileId !== '') {
+      if (typeof f.profileId !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(f.profileId.trim())) {
+        throw new BadRequestException('无效的声音配置 ID');
+      }
+      profileId = f.profileId.trim();
+    }
+    let speedRatio: number | undefined;
+    if (f.speedRatio !== undefined && f.speedRatio !== null && f.speedRatio !== '') {
+      if (typeof f.speedRatio !== 'number' || !Number.isFinite(f.speedRatio) || f.speedRatio < 0.5 || f.speedRatio > 2.0) {
+        throw new BadRequestException('语速须在 0.5 到 2.0 之间');
+      }
+      speedRatio = Math.round(f.speedRatio * 100) / 100;
+    }
+    return this.volcengineTts.synthesize(owner, text, {
+      ...(profileId && { profileId }),
+      ...(speedRatio !== undefined && { speedRatio }),
+      signal,
+    });
   }
 
   async create(owner: string, body: unknown): Promise<ExplainerProject> {
@@ -617,6 +756,7 @@ export class ExplainerService {
       ...(initialChapters && { chapters: initialChapters }),
       ...(cleanStr(f.voiceId, 64) && { voiceId: cleanStr(f.voiceId, 64) }),
       builtinVoice: cleanStr(f.builtinVoice, 40) || 'Vivian',
+      ...(f.localAvatarOptions !== undefined && { localAvatarOptions: parseLocalAvatarOptions(f.localAvatarOptions) }),
       trimSilence: f.trimSilence === undefined ? true : Boolean(f.trimSilence),
       coverTitle: cleanStr(f.coverTitle, 24) || title.slice(0, 14),
       coverSubtitle: cleanStr(f.coverSubtitle, 32) || (formatPreset === 'tutorial_16_9' ? '深度实操教程' : 'AI 前沿实测拆解'),
@@ -641,6 +781,9 @@ export class ExplainerService {
     const current = this.store.get(owner, id);
     const f = body as Record<string, unknown>;
 
+    if (f.expectedUpdatedAt !== undefined && f.expectedUpdatedAt !== current.updatedAt) {
+      throw new BadRequestException('检查配音后项目已更新，请刷新后重试');
+    }
     const nextMode: ExplainerMode =
       f.mode === 'talking_head' || f.mode === 'voice_clone' ? f.mode : current.mode;
     const nextFormat = parseFormatPreset(f.formatPreset) ?? current.formatPreset;
@@ -654,6 +797,7 @@ export class ExplainerService {
         : current.aspectRatio);
     const nextDur: ExplainerDuration = parseDuration(f.targetDuration) ?? current.targetDuration;
     const nextTheme = parseThemeAccent(f.themeAccent) ?? current.themeAccent;
+    const avatarModel = normalizeAvatarModel(f.avatarModel) ?? current.avatarModel;
 
     const updated: ExplainerProject = {
       ...current,
@@ -669,7 +813,8 @@ export class ExplainerService {
       ...(f.chapters !== undefined && { chapters: normalizeChapters(f.chapters, current.chapters) }),
       ...(f.voiceId !== undefined && { voiceId: cleanStr(f.voiceId, 64) || undefined }),
       ...(f.builtinVoice !== undefined && { builtinVoice: cleanStr(f.builtinVoice, 40) || 'Vivian' }),
-      ...(normalizeAvatarModel(f.avatarModel) && { avatarModel: normalizeAvatarModel(f.avatarModel) }),
+      ...(avatarModel && { avatarModel }),
+      ...(f.localAvatarOptions !== undefined && { localAvatarOptions: parseLocalAvatarOptions(f.localAvatarOptions) }),
       ...(f.avatarPrompt !== undefined && { avatarPrompt: cleanStr(f.avatarPrompt, 500) || undefined }),
       ...(f.trimSilence !== undefined && { trimSilence: Boolean(f.trimSilence) }),
       ...(f.coverTitle !== undefined && { coverTitle: cleanStr(f.coverTitle, 24) }),
@@ -960,27 +1105,67 @@ export class ExplainerService {
         ...(prev.recordingAsset && { recordingAsset: prev.recordingAsset }),
         ...(prev.recordingHasVideo !== undefined && { recordingHasVideo: prev.recordingHasVideo }),
         ...(prev.recordingDurationSec !== undefined && { recordingDurationSec: prev.recordingDurationSec }),
-        ...(prev.voiceProvider && { voiceProvider: prev.voiceProvider }),
+        ...voiceSnapshot(prev),
         ...(prev.avatarModel && { avatarModel: prev.avatarModel }),
         ...(prev.avatarGeneratedAt && { avatarGeneratedAt: prev.avatarGeneratedAt }),
+        ...localAvatarSnapshot(prev),
         ...(prev.brollAsset && { brollAsset: prev.brollAsset }),
         ...(prev.brollKind && { brollKind: prev.brollKind }),
       };
     });
   }
 
+  checkVoice(owner: string, id: string, body: unknown) {
+    const project = this.store.get(owner, id);
+    const f = (body ?? {}) as Record<string, unknown>;
+    if (f.updatedAt !== undefined && f.updatedAt !== project.updatedAt) {
+      throw new BadRequestException('项目已更新，请刷新后重新检查配音');
+    }
+    if (!Array.isArray(f.segIds) || !f.segIds.length || f.segIds.length > 20) {
+      throw new BadRequestException('请选择要检查的口播段落');
+    }
+    const target = voiceTarget({
+      voiceId: f.voiceId === undefined ? project.voiceId : cleanStr(f.voiceId, 64),
+      builtinVoice: f.builtinVoice === undefined ? project.builtinVoice : cleanStr(f.builtinVoice, 40),
+    }, this.models?.endpoint(owner, 'voice'));
+    const mismatches = [];
+    for (const segId of new Set(f.segIds)) {
+      const seg = project.segments.find(s => s.id === segId);
+      if (!seg) throw new BadRequestException('口播段落已变化，请保存后重新检查配音');
+      const reason = voiceMismatch(seg, target);
+      if (reason) mismatches.push({ segId: seg.id, reason });
+    }
+    return { provider: target.provider, model: target.model, speedRatio: target.speedRatio, key: target.key, mismatches };
+  }
+
   async synthesizeVoice(owner: string, id: string, body: unknown): Promise<SynthesizeVoiceResult> {
     const project = this.store.get(owner, id);
     const f = body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
-    const strategy: 'local_first' | 'local_only' | 'volcengine_only' =
+    const voiceEp = this.models?.endpoint(owner, 'voice');
+    const checked = f.expectedVoiceKey !== undefined;
+    if (checked && f.expectedUpdatedAt !== undefined && f.expectedUpdatedAt !== project.updatedAt) {
+      throw new BadRequestException('项目已更新，本段未重配，请刷新后重试');
+    }
+    if (checked && (f.expectedVoiceKey !== voiceTarget(project, voiceEp).key ||
+        f.strategy !== undefined || f.speedRatio !== undefined || !Array.isArray(f.segIds) || f.segIds.length !== 1)) {
+      throw new BadRequestException('配音设置已变化，请重新检查后再合成');
+    }
+    const explicitStrategy =
       f.strategy === 'local_only' || f.strategy === 'volcengine_only' || f.strategy === 'local_first'
         ? f.strategy
-        : 'local_first';
+        : undefined;
+    const strategy: 'local_first' | 'local_only' | 'volcengine_only' =
+      explicitStrategy ?? (voiceEp ? 'volcengine_only' : 'local_only');
+    const speedRatio =
+      typeof f.speedRatio === 'number' && Number.isFinite(f.speedRatio) && f.speedRatio >= 0.5 && f.speedRatio <= 2.0
+        ? f.speedRatio
+        : undefined;
     const overwrite = Boolean(f.overwrite);
     const segIdsFilter = Array.isArray(f.segIds)
       ? f.segIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim())
       : null;
     const filterSet = segIdsFilter && segIdsFilter.length ? new Set(segIdsFilter) : null;
+    if (checked && !filterSet) throw new BadRequestException('请指定需要重配的段落');
 
     const results: SynthesizeVoiceItemResult[] = [];
     const updatedSegments = project.segments.map((s) => ({ ...s }));
@@ -988,24 +1173,75 @@ export class ExplainerService {
     let anySuccess = false;
 
     const targetIds = segIdsFilter && segIdsFilter.length ? segIdsFilter : updatedSegments.map((s) => s.id);
+    const batch = parseExternalJobBatch(f, targetIds.length);
+    let jobId = batch.jobId;
+    if (!jobId && targetIds.length > 0) {
+      const engineMeta = voiceEp
+        ? `模型 ${voiceEp.model}${voiceEp.speakerId ? ` · Speaker ${voiceEp.speakerId}` : ''}${typeof voiceEp.speedRatio === 'number' && voiceEp.speedRatio !== 1 ? ` · ${voiceEp.speedRatio}x` : ''}`
+        : '本地 Qwen3-TTS';
+      const created = await this.engine.startExternalJob?.({
+        kind: 'explainer-voice',
+        title: `${project.title} · 配音合成（${batch.total} 段）`,
+        argv: ['explainer-voice', id, strategy],
+        project: `explainer:${owner}:${id}:voice`,
+        queue: strategy === 'volcengine_only' ? 'remote' : 'local',
+        total: batch.total,
+        lines: [`${jobTimestamp()} 配音：开始合成（共 ${batch.total} 段 · ${engineMeta}）`],
+      });
+      jobId = created?.id;
+    }
+
+    let stepOffset = 0;
+    const reportStep = async (segLabel: string, item: SynthesizeVoiceItemResult, charCount = 0) => {
+      const curr = Math.min(batch.total, batch.baseIndex + stepOffset + 1);
+      stepOffset += 1;
+      if (!jobId) return;
+      const line =
+        item.status === 'ok'
+          ? `${jobTimestamp()} 配音：[${curr}/${batch.total}] ${segLabel} 成功（${item.provider === 'volcengine' ? '火山引擎' : '本地克隆'} · ${item.durationSec ?? 0}s · ${charCount} 字）`
+          : item.status === 'skipped'
+            ? `${jobTimestamp()} 配音：[${curr}/${batch.total}] ${segLabel} 跳过（${item.message || ''}）`
+            : `${jobTimestamp()} 配音：[${curr}/${batch.total}] ${segLabel} 失败：${item.message || '未知错误'}`;
+      await this.engine.updateExternalJob?.(jobId, {
+        stage: '配音',
+        progress: [curr, batch.total],
+        lines: [line],
+      });
+    };
 
     for (const segId of targetIds) {
       const idx = byIdIndex.get(segId);
       if (idx === undefined) {
-        results.push({ segId, status: 'failed', message: '找不到该口播段落' });
+        const item: SynthesizeVoiceItemResult = { segId, status: 'failed', message: '找不到该口播段落' };
+        results.push(item);
+        await reportStep(segId, item);
         continue;
       }
       if (filterSet && !filterSet.has(segId)) continue;
       const seg = updatedSegments[idx];
 
+      if (checked) {
+        const current = this.store.get(owner, id);
+        const target = voiceTarget(current, this.models?.endpoint(owner, 'voice'));
+        if (project.updatedAt !== current.updatedAt || target.key !== f.expectedVoiceKey || !voiceMismatch(seg, target)) {
+          const item: SynthesizeVoiceItemResult = { segId, status: 'failed', message: '配音设置或段落已变化，请重新检查后再合成' };
+          results.push(item);
+          await reportStep(seg.label, item);
+          continue;
+        }
+      }
       if (seg.recordingAsset && !overwrite) {
-        results.push({ segId: seg.id, status: 'skipped', message: '已有录制或配音' });
+        const item: SynthesizeVoiceItemResult = { segId: seg.id, status: 'skipped', message: '已有录制或配音' };
+        results.push(item);
+        await reportStep(seg.label, item);
         continue;
       }
 
       const narration = seg.narration?.trim() ?? '';
       if (!narration) {
-        results.push({ segId: seg.id, status: 'skipped', message: '口播台词为空' });
+        const item: SynthesizeVoiceItemResult = { segId: seg.id, status: 'skipped', message: '口播台词为空' };
+        results.push(item);
+        await reportStep(seg.label, item);
         continue;
       }
 
@@ -1023,26 +1259,31 @@ export class ExplainerService {
             recordingHasVideo: localRes.hasVideo,
             recordingDurationSec: localRes.durationSec,
             voiceProvider: 'local',
+            voiceModelKey: voiceTarget(project, undefined).modelKey,
           };
-          delete nextSeg.avatarModel;
-          delete nextSeg.avatarGeneratedAt;
+          delete nextSeg.voiceSpeedRatio;
+          clearAvatarSnapshot(nextSeg);
           updatedSegments[idx] = nextSeg;
           anySuccess = true;
-          results.push({
+          const item: SynthesizeVoiceItemResult = {
             segId: seg.id,
             status: 'ok',
             provider: 'local',
             durationSec: localRes.durationSec,
-          });
+          };
+          results.push(item);
+          await reportStep(seg.label, item, narration.length);
           continue;
         } catch (err) {
           localErr = err;
           if (strategy === 'local_only') {
-            results.push({
+            const item: SynthesizeVoiceItemResult = {
               segId: seg.id,
               status: 'failed',
               message: safeVoiceErrorMessage(err),
-            });
+            };
+            results.push(item);
+            await reportStep(seg.label, item, narration.length);
             continue;
           }
         }
@@ -1050,43 +1291,62 @@ export class ExplainerService {
 
       if (strategy === 'local_first' || strategy === 'volcengine_only') {
         if (!this.volcengineTts) {
-          results.push({
+          const item: SynthesizeVoiceItemResult = {
             segId: seg.id,
             status: 'failed',
             message: localErr ? safeVoiceErrorMessage(localErr) : '未启用火山引擎声音复刻服务',
-          });
+          };
+          results.push(item);
+          await reportStep(seg.label, item, narration.length);
           continue;
         }
         try {
-          const wavBuf = await this.volcengineTts.synthesize(owner, narration);
+          const wavBuf =
+            speedRatio !== undefined
+              ? await this.volcengineTts.synthesize(owner, narration, { speedRatio })
+              : await this.volcengineTts.synthesize(owner, narration);
           const uploaded = await this.engine.uploadExplainerRecording(owner, id, seg.id, wavBuf, 'audio/wav');
+          const rawEffectiveSpeed =
+            speedRatio ??
+            (typeof voiceEp?.speedRatio === 'number' &&
+            Number.isFinite(voiceEp.speedRatio) &&
+            voiceEp.speedRatio >= 0.5 &&
+            voiceEp.speedRatio <= 2.0
+              ? voiceEp.speedRatio
+              : 1);
+          const effectiveSpeed = Math.round(rawEffectiveSpeed * 100) / 100;
           const nextSeg: ExplainerSegment = {
             ...seg,
             recordingAsset: uploaded.asset,
             recordingHasVideo: uploaded.hasVideo,
             recordingDurationSec: uploaded.durationSec,
             voiceProvider: 'volcengine',
+            voiceModelKey: voiceEp ? voiceTarget(project, voiceEp).modelKey : undefined,
+            voiceSpeedRatio: effectiveSpeed,
           };
-          delete nextSeg.avatarModel;
-          delete nextSeg.avatarGeneratedAt;
+          clearAvatarSnapshot(nextSeg);
           updatedSegments[idx] = nextSeg;
           anySuccess = true;
-          results.push({
+          const item: SynthesizeVoiceItemResult = {
             segId: seg.id,
             status: 'ok',
             provider: 'volcengine',
             durationSec: uploaded.durationSec,
-          });
+          };
+          results.push(item);
+          await reportStep(seg.label, item, narration.length);
         } catch (volcErr) {
           const volcMsg = safeVoiceErrorMessage(volcErr);
           const combinedMsg = localErr
             ? `本地 TTS 失败（${safeVoiceErrorMessage(localErr)}）；火山引擎兜底失败（${volcMsg}）`
             : volcMsg;
-          results.push({
+          const item: SynthesizeVoiceItemResult = {
             segId: seg.id,
             status: 'failed',
             message: combinedMsg,
-          });
+          };
+          results.push(item);
+          await reportStep(seg.label, item, narration.length);
         }
       }
     }
@@ -1095,7 +1355,17 @@ export class ExplainerService {
       ? this.store.save(owner, { ...project, segments: updatedSegments, finalReady: false })
       : project;
 
-    return { project: saved, results };
+    if (jobId && batch.finalizeJob) {
+      const failedCount = results.filter((r) => r.status === 'failed').length;
+      const okCount = results.filter((r) => r.status === 'ok').length;
+      const hasFailed = batch.priorFailed || failedCount > 0;
+      await this.engine.updateExternalJob?.(jobId, {
+        status: hasFailed ? 'failed' : 'succeeded',
+        lines: [`${jobTimestamp()} 配音：任务结束（本批成功 ${okCount} · 失败 ${failedCount}）`],
+      });
+    }
+
+    return { project: saved, results, ...(jobId && { jobId }) };
   }
 
   async uploadRecording(owner: string, id: string, segId: string, body: Buffer, mime: string) {
@@ -1113,8 +1383,9 @@ export class ExplainerService {
         ...(uploaded.hasVideo && s.visualType === 'info_card' ? { visualType: 'talking_head' as const } : {}),
       };
       delete next.voiceProvider;
-      delete next.avatarModel;
-      delete next.avatarGeneratedAt;
+      delete next.voiceSpeedRatio;
+      delete next.voiceModelKey;
+      clearAvatarSnapshot(next);
       return next;
     });
     const saved = this.store.save(owner, { ...project, segments: updatedSegments, finalReady: false });
@@ -1155,8 +1426,9 @@ export class ExplainerService {
         delete rest.recordingHasVideo;
         delete rest.recordingDurationSec;
         delete rest.voiceProvider;
-        delete rest.avatarModel;
-        delete rest.avatarGeneratedAt;
+        delete rest.voiceSpeedRatio;
+        delete rest.voiceModelKey;
+        clearAvatarSnapshot(rest);
         return rest;
       }
       const rest = { ...s };
@@ -1168,7 +1440,7 @@ export class ExplainerService {
     return { project: saved };
   }
 
-  async getAvatarStatus(owner: string): Promise<ExplainerAvatarStatus> {
+  async getAvatarStatus(owner: string, checkColab = false): Promise<ExplainerAvatarStatus> {
     const cloud = this.avatarVideo
       ? this.avatarVideo.status(owner)
       : {
@@ -1177,12 +1449,16 @@ export class ExplainerService {
           local: { ...DEFAULT_LOCAL_AVATAR_STATUS },
           models: listAvatarModels(),
         };
-    const local = await this.engine.getExplainerLocalAvatarStatus(owner);
+    const [local, colab] = await Promise.all([
+      this.engine.getExplainerLocalAvatarStatus(owner),
+      checkColab ? this.colabAvatar?.status(owner) : undefined,
+    ]);
     return {
       configured: cloud.configured,
       ...(cloud.providerLabel && { providerLabel: cloud.providerLabel }),
-      defaultModel: local.available ? 'local_musetalk' : 'kling_avatar_v2_std',
-      local,
+      defaultModel: 'local_musetalk',
+      local: { ...local, latentsync: local.latentsync ?? MISSING_LOCAL_LATENTSYNC },
+      ...(colab && { colab }),
       models: cloud.models,
     };
   }
@@ -1294,16 +1570,40 @@ export class ExplainerService {
   async generateAvatar(owner: string, id: string, body: unknown): Promise<GenerateAvatarResult> {
     let project = this.store.get(owner, id);
     const f = body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
-    const model: ExplainerAvatarModel =
-      normalizeAvatarModel(f.model) ?? project.avatarModel ?? 'local_musetalk';
+    const model = normalizeAvatarModel(f.model === undefined ? project.avatarModel ?? 'local_musetalk' : f.model);
+    if (!model) throw new BadRequestException('不支持的数字分身模型，请重新选择');
     const useLocal = isLocalAvatarModel(model);
+    const useLocalLatentSync = model === 'local_latentsync';
+    if (!useLocal && f.localAvatarOptions !== undefined) {
+      throw new BadRequestException('本机分身参数仅适用于 MuseTalk 或本地 LatentSync');
+    }
+    const localAvatarOptions = useLocal ? projectAvatarOptions(project, model, f.localAvatarOptions) : undefined;
+    const renderOptions = useLocalLatentSync && localAvatarOptions
+      ? { ...localAvatarOptions, enhance: false }
+      : localAvatarOptions;
 
-    if (!useLocal && !this.avatarVideo) {
+    const useColab = model === 'colab_latentsync';
+    const latentSyncSpec = useLocalLatentSync ? LOCAL_LATENTSYNC_MODEL_SPEC : useColab ? COLAB_AVATAR_MODEL_SPEC : undefined;
+    const useFal = !useLocal && !useColab;
+    if (useFal && !this.avatarVideo) {
       throw new ServiceUnavailableException('当前服务未启用云端数字分身生成模块');
     }
-    if (useLocal) {
+    if (latentSyncSpec && !project.avatarBaseVideoAsset) {
+      throw new BadRequestException('LatentSync 1.6 需要动态底片，请先录制或上传视频');
+    }
+    if (useLocalLatentSync) {
+      const status = (await this.engine.getExplainerLocalAvatarStatus(owner)).latentsync ?? MISSING_LOCAL_LATENTSYNC;
+      if (status.available !== true || status.cached !== true) {
+        throw new ServiceUnavailableException(status.reason || '本地 LatentSync 尚未就绪，请检查运行环境与本地模型权重');
+      }
+    } else if (useLocal) {
       if (!project.avatarBaseVideoAsset && !project.avatarImageAsset) {
         throw new BadRequestException('请先在「数字分身出镜栏」录制动态底片或上传人像照');
+      }
+    } else if (useColab) {
+      if (!this.colabAvatar) throw new ServiceUnavailableException('当前服务未启用 Colab');
+      if (f.model !== model || f.colabConfirmed !== true) {
+        throw new BadRequestException('请明确选择 LatentSync 并确认上传底片与配音、使用 Colab 计算单元');
       }
     } else if (!project.avatarImageAsset) {
       throw new BadRequestException('云端数字人需要静态人像照，请先上传人像照、拍照或从角色库套用形象');
@@ -1317,15 +1617,7 @@ export class ExplainerService {
       ? f.segIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim())
       : null;
 
-    const portraitPng = useLocal
-      ? null
-      : await this.readProjectAssetBuffer(
-          owner,
-          id,
-          project.avatarImageAsset!,
-          '找不到分身人像照文件，请重新上传或套用角色',
-        );
-
+    let source: Buffer | undefined;
     const byIdIndex = new Map(project.segments.map((s, idx) => [s.id, idx]));
     const targetIds =
       segIdsFilter && segIdsFilter.length
@@ -1349,79 +1641,118 @@ export class ExplainerService {
     const results: GenerateAvatarItemResult[] = [];
     const updatedSegments = project.segments.map((s) => ({ ...s }));
     let anySuccess = false;
+    const checkProjectVersion = () => {
+      if (this.store.get(owner, id).updatedAt !== project.updatedAt) {
+        throw new BadRequestException('推理期间项目已更新，已保留最新内容，请刷新后重新生成');
+      }
+    };
+    const batch = parseExternalJobBatch(f, targetIds.length);
+    let jobId = batch.jobId;
+    if (!jobId && targetIds.length > 0) {
+      const created = await this.engine.startExternalJob?.({
+        kind: 'explainer-avatar',
+        title: `${project.title} · 数字分身（${model}）`,
+        argv: ['explainer-avatar', id, model],
+        project: `explainer:${owner}:${id}:avatar`,
+        queue: useLocal ? 'local' : 'remote',
+        total: batch.total,
+        lines: [`${jobTimestamp()} 口播：开始生成数字分身（共 ${batch.total} 段 · 模型 ${model}）`],
+      });
+      jobId = created?.id;
+    }
+
+    let stepOffset = 0;
+    const reportAvatarStep = async (segLabel: string, item: GenerateAvatarItemResult) => {
+      const curr = Math.min(batch.total, batch.baseIndex + stepOffset + 1);
+      stepOffset += 1;
+      if (!jobId) return;
+      const line =
+        item.status === 'ok'
+          ? `${jobTimestamp()} 口播：[${curr}/${batch.total}] ${segLabel} 数字分身完成（${model} · ${item.durationSec ?? 0}s）`
+          : item.status === 'skipped'
+            ? `${jobTimestamp()} 口播：[${curr}/${batch.total}] ${segLabel} 跳过（${item.message || ''}）`
+            : `${jobTimestamp()} 口播：[${curr}/${batch.total}] ${segLabel} 失败：${item.message || '未知错误'}`;
+      await this.engine.updateExternalJob?.(jobId, {
+        stage: '数字分身',
+        progress: [curr, batch.total],
+        lines: [line],
+      });
+    };
 
     for (const segId of targetIds) {
       const idx = byIdIndex.get(segId);
       if (idx === undefined) {
-        results.push({ segId, status: 'failed', message: '找不到该口播段落' });
+        const item: GenerateAvatarItemResult = { segId, status: 'failed', message: '找不到该口播段落' };
+        results.push(item);
+        await reportAvatarStep(segId, item);
         continue;
       }
       const seg = updatedSegments[idx];
       if (!seg.recordingAsset) {
-        results.push({ segId, status: 'failed', message: '该段尚未配音，请先合成声音' });
+        const item: GenerateAvatarItemResult = { segId, status: 'failed', message: '该段尚未配音，请先合成声音' };
+        results.push(item);
+        await reportAvatarStep(seg.label, item);
         continue;
       }
       if (seg.recordingHasVideo && !overwrite) {
-        results.push({ segId, status: 'skipped', message: '已有出镜视频' });
+        const item: GenerateAvatarItemResult = { segId, status: 'skipped', message: '已有出镜视频' };
+        results.push(item);
+        await reportAvatarStep(seg.label, item);
         continue;
       }
 
-      let savedVid: { asset: string; hasVideo: boolean; durationSec: number };
-      if (useLocal) {
-        try {
-          await this.readProjectAssetBuffer(
+      let savedVid: { asset: string; hasVideo: boolean; durationSec: number; sourceAudioDurationSec?: number };
+      try {
+        // 切换模型仍使用原 WAV，不能按上一版本加速、缩短停顿后的时长校验和估价。
+        const sourceDuration = seg.sourceAudioDurationSec ?? seg.recordingDurationSec;
+        if (latentSyncSpec && (sourceDuration ?? 0) > latentSyncSpec.maxDurationSec) {
+          throw new BadRequestException(`LatentSync 单段配音最长 ${latentSyncSpec.maxDurationSec} 秒，请拆分段落`);
+        }
+        const audioWav = await this.readProjectAssetBuffer(
+          owner,
+          id,
+          `seg_${seg.id}_rec.wav`,
+          `第「${seg.label}」段缺少原始音频 .wav（可能被真人录像覆盖），请先勾选「重新合成已配音段落」重建音频`,
+        );
+        if (renderOptions) {
+          checkProjectVersion();
+          savedVid = useLocalLatentSync
+            ? await this.engine.generateExplainerSegmentLocalLatentSync(owner, id, seg.id, renderOptions)
+            : await this.engine.generateExplainerSegmentLocalAvatar(owner, id, seg.id, renderOptions);
+          if (!savedVid.hasVideo || !savedVid.asset || !Number.isFinite(savedVid.durationSec) || savedVid.durationSec <= 0) {
+            throw new BadGatewayException('本机分身未返回有效视频');
+          }
+        } else {
+          source ??= await this.readProjectAssetBuffer(
             owner,
             id,
-            `seg_${seg.id}_rec.wav`,
-            `第「${seg.label}」段缺少原始音频 .wav（可能被真人录像覆盖），请先勾选「重新合成已配音段落」重建音频`,
+            useColab ? project.avatarBaseVideoAsset! : project.avatarImageAsset!,
+            useColab ? '找不到动态底片文件，请重新录制或上传' : '找不到分身人像照文件，请重新上传或套用角色',
           );
-        } catch (err) {
-          results.push({ segId, status: 'failed', message: safeVoiceErrorMessage(err) });
-          continue;
+          let video: Buffer;
+          if (useColab) {
+            video = await this.colabAvatar!.generate(owner, source, audioWav);
+          } else {
+            const generated = await this.avatarVideo!.generate(owner, {
+              portraitPng: source,
+              audioWav,
+              durationSec: sourceDuration ?? 5,
+              model,
+              prompt,
+              projectId: id,
+              segId: seg.id,
+            });
+            video = generated.video;
+          }
+          checkProjectVersion();
+          savedVid = await this.engine.uploadExplainerSegmentAvatarVideo(owner, id, seg.id, video, 'video/mp4');
         }
-        try {
-          savedVid = await this.engine.generateExplainerSegmentLocalAvatar(owner, id, seg.id);
-        } catch (err) {
-          results.push({
-            segId: seg.id,
-            status: 'failed',
-            message: safeVoiceErrorMessage(err),
-          });
-          continue;
-        }
-      } else {
-        let audioWav: Buffer;
-        try {
-          audioWav = await this.readProjectAssetBuffer(
-            owner,
-            id,
-            `seg_${seg.id}_rec.wav`,
-            `第「${seg.label}」段缺少原始音频 .wav（可能被真人录像覆盖），请先勾选「重新合成已配音段落」重建音频`,
-          );
-        } catch (err) {
-          results.push({ segId, status: 'failed', message: safeVoiceErrorMessage(err) });
-          continue;
-        }
-
-        try {
-          const gen = await this.avatarVideo!.generate(owner, {
-            portraitPng: portraitPng!,
-            audioWav,
-            durationSec: seg.recordingDurationSec ?? 5,
-            model,
-            prompt,
-            projectId: id,
-            segId: seg.id,
-          });
-          savedVid = await this.engine.uploadExplainerSegmentAvatarVideo(owner, id, seg.id, gen.video, 'video/mp4');
-        } catch (err) {
-          results.push({
-            segId: seg.id,
-            status: 'failed',
-            message: safeVoiceErrorMessage(err),
-          });
-          continue;
-        }
+        checkProjectVersion();
+      } catch (err) {
+        const item: GenerateAvatarItemResult = { segId, status: 'failed', message: safeVoiceErrorMessage(err) };
+        results.push(item);
+        await reportAvatarStep(seg.label, item);
+        continue;
       }
 
       const promoteToFull =
@@ -1443,32 +1774,61 @@ export class ExplainerService {
         avatarGeneratedAt: new Date().toISOString(),
         ...(needsPip && { pipCamera: true }),
       };
+      if (renderOptions) {
+        nextSeg.localAvatarOptions = renderOptions;
+        const duration = savedVid.sourceAudioDurationSec;
+        if (typeof duration === 'number' && Number.isFinite(duration) && duration > 0) {
+          nextSeg.sourceAudioDurationSec = duration;
+        }
+      } else {
+        delete nextSeg.localAvatarOptions;
+        delete nextSeg.sourceAudioDurationSec;
+      }
       updatedSegments[idx] = nextSeg;
       anySuccess = true;
       project = this.store.save(owner, {
         ...project,
         avatarModel: model,
-        ...(!useLocal && prompt && { avatarPrompt: prompt }),
+        ...(localAvatarOptions && { localAvatarOptions }),
+        ...(useFal && prompt && { avatarPrompt: prompt }),
         segments: updatedSegments,
         finalReady: false,
       });
-      results.push({
+      const item: GenerateAvatarItemResult = {
         segId: seg.id,
         status: 'ok',
         model,
         durationSec: savedVid.durationSec,
+      };
+      results.push(item);
+      await reportAvatarStep(seg.label, item);
+    }
+
+    if (!anySuccess) {
+      const latest = this.store.get(owner, id);
+      const remember = !useColab && latest.updatedAt === project.updatedAt &&
+        (f.model !== undefined || f.prompt !== undefined || f.localAvatarOptions !== undefined);
+      project = remember
+        ? this.store.save(owner, {
+            ...latest,
+            avatarModel: model,
+            ...(localAvatarOptions && { localAvatarOptions }),
+            ...(prompt && { avatarPrompt: prompt }),
+          })
+        : latest;
+    }
+
+    if (jobId && batch.finalizeJob) {
+      const failedCount = results.filter((r) => r.status === 'failed').length;
+      const okCount = results.filter((r) => r.status === 'ok').length;
+      const hasFailed = batch.priorFailed || failedCount > 0;
+      await this.engine.updateExternalJob?.(jobId, {
+        status: hasFailed ? 'failed' : 'succeeded',
+        lines: [`${jobTimestamp()} 口播：数字分身结束（本批成功 ${okCount} · 失败 ${failedCount}）`],
       });
     }
 
-    if (!anySuccess && (f.model !== undefined || f.prompt !== undefined)) {
-      project = this.store.save(owner, {
-        ...project,
-        avatarModel: model,
-        ...(prompt && { avatarPrompt: prompt }),
-      });
-    }
-
-    return { project, results };
+    return { project, results, ...(jobId && { jobId }) };
   }
 
   private mapSegmentForEngine(s: ExplainerSegment) {
@@ -1478,6 +1838,8 @@ export class ExplainerService {
       label: s.label,
       narration: s.narration,
       visualType: s.visualType,
+      ...(s.recordingHasVideo && isLocalAvatarModel(s.avatarModel) && s.localAvatarOptions?.shortenPauses === true &&
+        { localPausesShortened: true }),
       ...(s.chapterId && { chapterId: s.chapterId }),
       ...(s.pipCamera !== undefined && { pipCamera: s.pipCamera }),
       ...(s.callout && { callout: s.callout }),

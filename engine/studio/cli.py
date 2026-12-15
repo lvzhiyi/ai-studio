@@ -38,8 +38,9 @@ def cmd_check(cfg: dict, _args) -> int:
 def cmd_image(cfg: dict, args) -> int:
     import os
     from .comfy import make_editor, make_image
+    from .lab import next_quick_path
 
-    out = ROOT / "output" / "_quick" / f"{time.strftime('%Y%m%d-%H%M%S')}.png"
+    out = next_quick_path("png")
     t0 = time.time()
     if args.with_reference:
         ref = os.environ.get('STUDIO_QUICK_REFERENCE')
@@ -52,6 +53,82 @@ def cmd_image(cfg: dict, args) -> int:
     else:
         make_image(cfg['comfy']).generate(args.prompt, out, seed=args.seed)
     print(f"✅ {out}（用时 {time.time() - t0:.0f}s）")
+    return 0
+
+
+def cmd_video(cfg: dict, args) -> int:
+    from . import lab
+
+    if args.lab_spec:
+        try:
+            lab.run_video_from_spec(cfg, args.lab_spec)
+        finally:
+            lab.cleanup_spec(args.lab_spec)
+        return 0
+    if not args.prompt or not args.prompt.strip():
+        raise ValueError("请提供视频描述 prompt")
+    img = Path(args.image).expanduser() if args.image else None
+    if img is not None and not img.is_file():
+        raise FileNotFoundError(f"找不到输入图片：{img}")
+    lab.run_video(
+        cfg,
+        prompt=args.prompt.strip(),
+        image=img,
+        duration=float(args.duration),
+        seed=args.seed,
+        character_reference=bool(args.character_reference),
+    )
+    return 0
+
+
+def cmd_tts(cfg: dict, args) -> int:
+    from . import lab
+
+    if args.lab_spec:
+        try:
+            lab.run_tts_from_spec(cfg, args.lab_spec)
+        finally:
+            lab.cleanup_spec(args.lab_spec)
+        return 0
+    if not args.text or not args.text.strip():
+        raise ValueError("请提供配音台词 text")
+    lab.run_tts(
+        cfg,
+        text=args.text.strip(),
+        mode="design" if args.design else "builtin",
+        voice=args.voice,
+        instruct=args.instruct or "",
+        lang_code=args.lang,
+        design_prompt=args.design or "",
+    )
+    return 0
+
+
+def cmd_qa_check(cfg: dict, args) -> int:
+    from . import lab
+
+    if args.lab_spec:
+        try:
+            lab.run_qa_check_from_spec(cfg, args.lab_spec)
+        finally:
+            lab.cleanup_spec(args.lab_spec)
+        return 0
+    if not args.candidate:
+        raise ValueError("请提供待测图片路径")
+    candidate = Path(args.candidate).expanduser()
+    if not candidate.is_file():
+        raise FileNotFoundError(f"找不到待测图片：{candidate}")
+    ref_img = Path(args.ref).expanduser() if args.ref else None
+    if ref_img is not None and not ref_img.is_file():
+        raise FileNotFoundError(f"找不到基准图片：{ref_img}")
+    lab.run_qa_check(
+        cfg,
+        candidate=candidate,
+        ref_type="image" if ref_img else "none",
+        ref_image=ref_img,
+        with_vision=bool(args.with_vision),
+        description=args.description or "",
+    )
     return 0
 
 
@@ -326,6 +403,29 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--seed", type=int)
     s.add_argument('--with-reference', action='store_true', help=argparse.SUPPRESS)
 
+    s = sub.add_parser("video", help="试一段视频（文生 / 图生 / 角色参考）")
+    s.add_argument("prompt", nargs="?")
+    s.add_argument("--image", help="可选首帧图或人物参考图")
+    s.add_argument("--duration", type=float, default=5.0)
+    s.add_argument("--seed", type=int)
+    s.add_argument("--character-reference", action="store_true")
+    s.add_argument("--lab-spec", help=argparse.SUPPRESS)
+
+    s = sub.add_parser("tts", help="试一段配音")
+    s.add_argument("text", nargs="?")
+    s.add_argument("--voice", default="Vivian")
+    s.add_argument("--instruct", default="")
+    s.add_argument("--design", help="用文本捏音色的描述")
+    s.add_argument("--lang", default="chinese", choices=["chinese", "english", "japanese", "korean"])
+    s.add_argument("--lab-spec", help=argparse.SUPPRESS)
+
+    s = sub.add_parser("qa-check", help="单图人脸与看图质检诊断")
+    s.add_argument("candidate", nargs="?")
+    s.add_argument("--ref", help="可选基准图路径")
+    s.add_argument("--with-vision", action="store_true", help="同时跑看图模型打分与瑕疵诊断")
+    s.add_argument("--description", default="", help="可选画面描述")
+    s.add_argument("--lab-spec", help=argparse.SUPPRESS)
+
     s = sub.add_parser("plan", help="剧本 → 分镜表（本地优先，可选云端兜底）")
     s.add_argument("script", help="剧本文本文件")
     s.add_argument("--max-shots", type=int, default=12)
@@ -434,7 +534,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg.setdefault("qa", {})["enabled"] = False
     if getattr(args, "no_edit", False):
         cfg["comfy"]["disable_edit"] = True
-    if args.cmd in {"plan", "import", "run", "qa", "calibrate", "i2v"}:
+    if args.cmd in {"plan", "import", "run", "qa", "calibrate", "i2v", "video"} or (args.cmd == "qa-check" and getattr(args, "with_vision", False)):
         mode = cfg["lmstudio"].get("routing_mode", "auto")
         label = {"local": "仅本地", "cloud": "仅云端", "auto": "本地优先、云端兜底"}.get(mode, "未知模式")
         from .remote_media import describe, enabled
@@ -447,7 +547,8 @@ def main(argv: list[str] | None = None) -> int:
             else f"本地 · {cfg.get('i2v', {}).get('model', 'LTX')}"
         )
         print(f"[{time.strftime('%H:%M:%S')}] 模型路由：{label}（用于引擎拆分镜和看图质检；出图由 {image_engine} 执行；图生视频由 {video_engine} 执行）", flush=True)
-    handler = {"check": cmd_check, "image": cmd_image, "plan": cmd_plan, "import": cmd_import, "run": cmd_run,
+    handler = {"check": cmd_check, "image": cmd_image, "video": cmd_video, "tts": cmd_tts, "qa-check": cmd_qa_check,
+               "plan": cmd_plan, "import": cmd_import, "run": cmd_run,
                "cast": cmd_cast, "qa": cmd_qa, "calibrate": cmd_calibrate, "label": cmd_label, "runs": cmd_runs,
                "i2v": cmd_i2v, "web": cmd_web, 'character': cmd_character,
                'voice-sample': cmd_voice_sample, 'voice-design': cmd_voice_design, 'scene-image': cmd_scene_image,

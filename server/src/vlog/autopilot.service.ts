@@ -265,6 +265,7 @@ export class AutopilotService implements OnModuleInit, OnModuleDestroy {
     const active = this.running.get(lockKey);
     if (active) return active;
 
+    let finished = false;
     const promise = (async () => {
       try {
         let task = this.loadTask(owner, taskId);
@@ -309,11 +310,14 @@ export class AutopilotService implements OnModuleInit, OnModuleDestroy {
         current.lastError = reason;
         return this.failTask(current, `自动出片异常中止（${reason}）`);
       } finally {
+        finished = true;
         this.running.delete(lockKey);
       }
     })();
 
-    this.running.set(lockKey, promise);
+    if (!finished) {
+      this.running.set(lockKey, promise);
+    }
     return promise;
   }
 

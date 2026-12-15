@@ -8,6 +8,7 @@ import {
   Get,
   Header,
   Param,
+  Patch,
   Post,
   Put,
   Req,
@@ -62,6 +63,11 @@ export class ModelsController {
   @Post()
   add(@Req() req: StudioRequest, @Body() body: unknown) {
     return this.models.add(modelOwner(req.studioUser), body);
+  }
+
+  @Patch(':id')
+  update(@Req() req: StudioRequest, @Param('id') id: string, @Body() body: unknown) {
+    return this.models.update(modelOwner(req.studioUser), id, body);
   }
 
   @Put('active/:kind')

@@ -1,4 +1,4 @@
-import { Modal } from 'antd';
+import { Image, Modal } from 'antd';
 import { useEffect, useMemo, useState } from "react";
 import {
   API_BASE,
@@ -43,13 +43,13 @@ function normalizeFields(profile?: CharacterProfile): CharacterFields {
   };
 }
 
-export function Characters() {
+export function Characters({ embedded = false }: { embedded?: boolean }) {
   const { data, error, reload } = useAsync(api.characters, []);
   const [selected, select] = useState<string>();
   const [activeJob, setActiveJob] = useState<{ character: string; id: string }>();
   const profile = data?.find((item) => item.id === selected);
   return <div className="stack">
-    <div className="page-head"><div><h1>角色管理</h1><p className="muted">定妆照、音色和语气可以在多个项目的镜头里复用。</p></div></div>
+    {!embedded && <div className="page-head"><div><h1>角色管理</h1><p className="muted">定妆照、音色和语气可以在多个项目的镜头里复用。</p></div></div>}
     {error ? <ErrorBox error={error} onRetry={reload} /> : !data ? <Loading /> : <div className="split">
       <aside className="card stack side-list character-picker">
         <button className="btn" onClick={() => select(undefined)}>＋ 新建角色</button>
@@ -188,11 +188,16 @@ function CharacterForm({
   function portraitCard(view: PortraitView, label: string) {
     const url = portrait(view);
     const btnPrefix = refSource ? '按参考图' : '';
-    return <div key={view} className="stack tight">
+    return <div key={view} className="sub-panel stack tight">
       <h4>{label}</h4>
       <div className="portrait-frame">
-        {url ? <a href={API_BASE + url} target="_blank" rel="noreferrer"><img src={API_BASE + url} alt={`${profile?.name} · ${label}`} /></a>
-          : <span className="muted small">尚未生成</span>}
+        {url ? (
+          <Image
+            src={API_BASE + url}
+            alt={`${profile?.name} · ${label}`}
+            styles={{ root: { width: '100%', height: '100%' }, image: { width: '100%', height: '100%', objectFit: 'contain' } }}
+          />
+        ) : <span className="muted small">尚未生成</span>}
       </div>
       <button className="btn small" disabled={locked} onClick={() => generate('portrait', view)}>
         {btnPrefix}{url ? '重画' : '生成'}{label}
@@ -385,7 +390,9 @@ function CharacterForm({
           ? '选图后即保存。左右以画面方向为准，Vlog 自拍优先用正面半身照。'
           : '选图后即保存。非人主体优先生成首张「正面肖像 / 主视图」即可开拍首期视频。'}
       </p>
-      <div className="portrait-grid">{portraitViews.map(([view, label]) => portraitCard(view, label))}</div>
+      <Image.PreviewGroup>
+        <div className="portrait-grid">{portraitViews.map(([view, label]) => portraitCard(view, label))}</div>
+      </Image.PreviewGroup>
       {portrait('close') && <details>
         <summary>旧版面部特写</summary>
         {portraitCard('close', '面部特写')}

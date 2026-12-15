@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import threading
 import time
+from collections.abc import Sequence
+from contextlib import ExitStack
 from pathlib import Path
 
 import cv2
@@ -14,14 +16,18 @@ import numpy as np
 
 from . import face as face_mod
 from .artifacts import artifact_path
+from .avatar_audio import mouth_activity
 from .musetalk_mlx import default_repo_id, get_pipeline, is_model_cached
+from .musetalk_mlx.pipeline import load_audio_16k_mono
 
 _GPU_LOCK = threading.Lock()
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 _VIDEO_SUFFIXES = {".mp4", ".mov", ".webm"}
 _MAX_SIDE = 1280
-_MAX_BASE_FRAMES = 500  # 最长 20s @ 25fps
-_LATENT_CACHE_VERSION = 3
+BASE_VIDEO_FPS = 25
+MAX_BASE_VIDEO_SECONDS = 60
+_MAX_BASE_FRAMES = BASE_VIDEO_FPS * MAX_BASE_VIDEO_SECONDS
+_LATENT_CACHE_VERSION = 5  # 恢复对称裁切，旧版非对称裁切生成的缓存必须重建。
 
 
 def local_avatar_status(repo_id: str | None = None) -> dict:
@@ -242,13 +248,21 @@ def build_oval_lower_mask(crop_h: int, crop_w: int) -> np.ndarray:
     return blurred.astype(np.float32)
 
 
-def _color_match_lab(src_bgr: np.ndarray, dst_bgr: np.ndarray, alpha: np.ndarray) -> np.ndarray:
+def _color_match_lab(
+    src_bgr: np.ndarray, dst_bgr: np.ndarray, alpha: np.ndarray, *, stable: bool = False
+) -> np.ndarray:
     """在掩码过渡环带用 LAB 色彩空间对齐明暗与肤色分布，消除低频色差台阶。"""
     ring = (alpha > 0.05) & (alpha < 0.75)
     if int(ring.sum()) < 50:
         return src_bgr
     s_lab = cv2.cvtColor(src_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
     d_lab = cv2.cvtColor(dst_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    if stable:
+        # 环带内逐像素估计色偏，避免嘴角或牙齿进入采样区时整张嘴的对比度忽高忽低。
+        shift = np.median(d_lab[ring] - s_lab[ring], axis=0)
+        shift = np.clip(shift, [-7, -4, -4], [7, 4, 4]).astype(np.float32)
+        corrected = np.clip(s_lab + shift, 0, 255).astype(np.uint8)
+        return cv2.cvtColor(corrected, cv2.COLOR_LAB2BGR)
     out = s_lab.copy()
     for ch in range(3):
         s_vals = s_lab[:, :, ch][ring]
@@ -300,6 +314,26 @@ def _laplacian_blend(src_bgr: np.ndarray, dst_bgr: np.ndarray, alpha: np.ndarray
     return np.clip(out[:h0, :w0], 0, 255).astype(np.uint8)
 
 
+def _rest_confidence(frame: np.ndarray, landmarks: np.ndarray | tuple[float, ...]) -> float:
+    """底片张嘴时不回贴原嘴。用唇线暗带相对嘴宽的厚度作保守估计。"""
+    _, _, x1, y1, x2, y2 = (float(v) for v in landmarks[:6])
+    width = abs(x2 - x1)
+    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+    if width < 20:
+        return 0.0
+    left, right = round(cx - width * 0.22), round(cx + width * 0.22)
+    top, bottom = round(cy - width * 0.18), round(cy + width * 0.21)
+    if left < 0 or top < 0 or bottom > frame.shape[0] or right > frame.shape[1]:
+        return 0.0
+    # 与本帧唇周亮度比较。红通道受唇色干扰较少，取列中位数以容忍头部倾斜。
+    red = frame[top:bottom, left:right, 2]
+    reference = float(np.percentile(red, 80))
+    if reference < 24:
+        return 0.0
+    thickness = float(np.median((red < 0.50 * reference).sum(axis=0))) / width
+    return float(np.clip((0.08 - thickness) / 0.045, 0, 1))
+
+
 def paste_face_seamless(
     frame_bgr: np.ndarray,
     gen_face_256_bgr: np.ndarray,
@@ -307,8 +341,14 @@ def paste_face_seamless(
     mask_cache: dict[tuple[int, int], np.ndarray],
     *,
     lm: np.ndarray | tuple[float, ...] | None = None,
+    enhance: bool = False,
+    activity: float = 1.0,
 ) -> np.ndarray:
     """将 MuseTalk 生成的 256x256 下半脸通过 LAB 校色 + 拉普拉斯金字塔无缝贴回原帧。"""
+    if enhance and activity < 1.0 and lm is not None and len(lm) >= 6:
+        activity = 1.0 - (1.0 - activity) * _rest_confidence(frame_bgr, lm)
+        if activity <= 0:
+            return frame_bgr
     out = frame_bgr.copy()
     fh, fw = out.shape[:2]
     x1, y1, x2, y2 = [int(round(float(v))) for v in box]
@@ -336,8 +376,12 @@ def paste_face_seamless(
     blur_s = cv2.GaussianBlur(src, (0, 0), 1.0)
     src = cv2.addWeighted(src, 1.18, blur_s, -0.18, 0)
     dst = _crop_padded(out, (x1, y1, x2, y2))
-    src = _color_match_lab(src, dst, alpha)
+    src = _color_match_lab(src, dst, alpha, stable=enhance)
     blended = _laplacian_blend(src, dst, alpha, levels=4)
+    if enhance:
+        # 拉普拉斯低频分量会越过掩码。限制在过渡带内，保留原鼻翼、外颊和下巴边缘。
+        mix = np.minimum(1.0, alpha * 3.0)[..., None] * activity
+        blended = np.rint(dst + mix * (blended.astype(np.float32) - dst)).astype(np.uint8)
 
     vx1, vy1 = max(0, x1), max(0, y1)
     vx2, vy2 = min(fw, x2), min(fh, y2)
@@ -405,6 +449,44 @@ def _read_video_frames(path: Path, max_frames: int = _MAX_BASE_FRAMES) -> list[n
     return frames
 
 
+class _SequentialFrames(Sequence):
+    """顺序解码底片。缓存命中时只读取本段需要的帧，首次分析时从头重读。"""
+
+    def __init__(self, cap: cv2.VideoCapture, count: int):
+        self.cap = cap
+        self.count = count
+        self.last_index = -1
+        self.last_frame: np.ndarray | None = None
+
+    def __len__(self) -> int:
+        return self.count
+
+    def __getitem__(self, index: int) -> np.ndarray:
+        if not 0 <= index < self.count:
+            raise IndexError(index)
+        if self.last_frame is not None and self.last_index == index:
+            return self.last_frame
+        if index != self.last_index + 1 and not self.cap.set(cv2.CAP_PROP_POS_FRAMES, index):
+            raise ValueError("底片帧定位失败，请重新上传视频")
+        ok, frame = self.cap.read()
+        if not ok or frame is None:
+            raise ValueError(f"底片第 {index + 1} 帧无法读取，请重新上传视频")
+        self.last_frame = _even_limit_frame(frame)
+        self.last_index = index
+        return self.last_frame
+
+
+def _open_video_frames(path: Path, required: int, stack: ExitStack) -> Sequence[np.ndarray]:
+    cap = cv2.VideoCapture(str(path))
+    stack.callback(cap.release)
+    count = min(int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0), _MAX_BASE_FRAMES)
+    if count >= required:
+        return _SequentialFrames(cap, count)
+    # 长配音往返复用时需反向读帧。保留列表，避免每一帧都从关键帧重新解码。
+    cap.release()
+    return _read_video_frames(path)
+
+
 def _probe_video_duration(path: Path) -> tuple[bool, bool, float]:
     res = subprocess.run(
         [
@@ -438,7 +520,7 @@ def _probe_video_duration(path: Path) -> tuple[bool, bool, float]:
 
 def _load_or_build_video_latents(
     pipe,
-    frames: list[np.ndarray],
+    frames: Sequence[np.ndarray],
     source_path: Path,
     detector_path: Path,
     cache_dir: Path | None,
@@ -533,7 +615,9 @@ def _load_or_build_video_latents(
     return latents_arr, boxes_arr, lms_arr
 
 
-def _start_ffmpeg_mux_pipe(width: int, height: int, fps: int, audio_wav: Path, out_mp4: Path) -> subprocess.Popen:
+def _start_ffmpeg_mux_pipe(
+    width: int, height: int, fps: int, audio_wav: Path, out_mp4: Path, *, enhance: bool = False
+) -> subprocess.Popen:
     return subprocess.Popen(
         [
             "ffmpeg",
@@ -557,20 +641,21 @@ def _start_ffmpeg_mux_pipe(width: int, height: int, fps: int, audio_wav: Path, o
             "-map",
             "1:a:0",
             "-vf",
-            "fps=30,format=yuv420p",
+            "format=yuv420p" if enhance else "fps=30,format=yuv420p",
             "-c:v",
             "libx264",
             "-preset",
-            "veryfast",
+            "fast" if enhance else "veryfast",
             "-crf",
-            "19",
+            "16" if enhance else "19",
             "-c:a",
             "aac",
+            "-b:a",
+            "192k",
             "-ar",
             "48000",
             "-ac",
             "2",
-            "-shortest",
             "-movflags",
             "+faststart",
             str(out_mp4),
@@ -585,12 +670,13 @@ def generate_local_avatar_video(
     audio_wav: Path,
     out_mp4: Path,
     *,
-    fps: int = 25,
+    fps: int = BASE_VIDEO_FPS,
     batch_size: int = 4,
     repo_id: str | None = None,
     cache_dir: Path | None = None,
+    enhance: bool = False,
 ) -> dict:
-    """用本地 MuseTalk 1.5 MLX 把人像照或底片视频 + 配音合成为 30fps 有声口型同步视频。"""
+    """增强模式保持模型原生帧率，经典模式沿用 30fps 封装。"""
     status = local_avatar_status(repo_id)
     if not status["available"]:
         raise RuntimeError(status["reason"] or "本机不支持本地数字分身推理")
@@ -610,14 +696,16 @@ def generate_local_avatar_video(
     models = face_mod.ensure_models()
     t0 = time.monotonic()
 
-    with _GPU_LOCK:
+    with _GPU_LOCK, ExitStack() as stack:
         import mlx.core as mx
 
         pipe = get_pipeline(repo_id)
-        chunks = pipe.extract_audio_chunks(audio_wav, fps=fps)
+        waveform = load_audio_16k_mono(audio_wav)
+        chunks = pipe.extract_audio_chunks(waveform, fps=fps)
         n_frames = int(chunks.shape[0])
         if n_frames <= 0:
             raise ValueError("音频过短，无法生成口型同步视频")
+        activity = mouth_activity(waveform, n_frames, fps) if enhance else np.ones(n_frames)
 
         if source_kind == "image":
             base_img = _read_image_bgr(source_path)
@@ -629,13 +717,13 @@ def generate_local_avatar_video(
             img_lm = feat[1]
             crop = cv2.resize(_crop_padded(base_img, box), (256, 256), interpolation=cv2.INTER_AREA)
             ref_lat = pipe.get_latents_for_unet(crop)
-            frames: list[np.ndarray] | None = None
+            frames: Sequence[np.ndarray] | None = None
             latents_arr = None
             boxes_arr = None
             lms_arr = None
             cycle = None
         else:
-            frames = _read_video_frames(source_path)
+            frames = _open_video_frames(source_path, n_frames, stack)
             h, w = frames[0].shape[:2]
             latents_arr, boxes_arr, lms_arr = _load_or_build_video_latents(
                 pipe, frames, source_path, models["detector"], cache_dir
@@ -649,7 +737,7 @@ def generate_local_avatar_video(
         mask_cache: dict[tuple[int, int], np.ndarray] = {}
         out_mp4.parent.mkdir(parents=True, exist_ok=True)
         with artifact_path(out_mp4) as temp_mp4:
-            proc = _start_ffmpeg_mux_pipe(w, h, fps, audio_wav, temp_mp4)
+            proc = _start_ffmpeg_mux_pipe(w, h, fps, audio_wav, temp_mp4, enhance=enhance)
             stderr_bytes = b""
             try:
                 assert proc.stdin is not None
@@ -663,7 +751,10 @@ def generate_local_avatar_video(
                         lat_b = mx.repeat(ref_lat, cur_b, axis=0)
                         gen_faces = pipe.generate_faces_batch(lat_b, aud_b)
                         for bi in range(cur_b):
-                            comp = paste_face_seamless(base_img, gen_faces[bi], box, mask_cache, lm=img_lm)
+                            comp = paste_face_seamless(
+                                base_img, gen_faces[bi], box, mask_cache, lm=img_lm,
+                                enhance=enhance, activity=float(activity[start + bi]),
+                            )
                             proc.stdin.write(np.ascontiguousarray(comp).tobytes())
                     else:
                         assert (
@@ -678,7 +769,10 @@ def generate_local_avatar_video(
                         gen_faces = pipe.generate_faces_batch(lat_b, aud_b)
                         for bi, fid in enumerate(frame_ids):
                             bx = tuple(int(v) for v in boxes_arr[fid])
-                            comp = paste_face_seamless(frames[fid], gen_faces[bi], bx, mask_cache, lm=lms_arr[fid])
+                            comp = paste_face_seamless(
+                                frames[fid], gen_faces[bi], bx, mask_cache, lm=lms_arr[fid],
+                                enhance=enhance, activity=float(activity[start + bi]),
+                            )
                             proc.stdin.write(np.ascontiguousarray(comp).tobytes())
 
                     if end % 100 < batch_size and hasattr(mx, "clear_cache"):

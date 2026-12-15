@@ -8,6 +8,7 @@ dependencies = [
     "soundfile",   # 读取音频时长、合并音频
     "opencv-python-headless",  # 人脸检测/比对（YuNet + SFace）、图片缩放
     "numpy",
+    "safetensors>=0.8,<1",  # 合并本地 LatentSync 小批次底片特征
     "jsonschema>=4.26,<5",  # 校验模型结构化输出，失败后可云端兜底
     "starlette",   # 网页控制台（studio web）
     "uvicorn",

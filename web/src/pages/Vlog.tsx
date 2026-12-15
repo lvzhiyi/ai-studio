@@ -325,7 +325,7 @@ function VlogWorkspace({ id, initial, episodeId, idea, draftId }: { idea?: strin
             if (e.key === 'Enter') { e.preventDefault(); if (matches[0]) insert(matches[0]); }
           }} />
       </Field>
-      {mention && <div className="stack tight" aria-label="可引用的资产">
+      {mention && <div className="mention-menu stack tight" aria-label="可引用的资产">
         {matches.slice(0, 8).map((asset) => <button type="button" className="list-row" key={`${asset.kind}:${asset.id}`}
           disabled={!!busy} onClick={() => insert(asset)}>
           {asset.kind === 'scene' ? '场景' : '角色 · 本档主角'} · {asset.name}
@@ -367,7 +367,7 @@ function VlogWorkspace({ id, initial, episodeId, idea, draftId }: { idea?: strin
     {batch && <form className="card stack" onSubmit={generateBeats}>
       <fieldset className="stack" disabled={!!busy}>
         <legend>选择本期故事</legend>
-        {batch.stories.map((story, i) => <div className="card stack tight" key={story.title}>
+        {batch.stories.map((story, i) => <div className={`sub-panel selectable-card stack tight ${selected === i ? 'on' : ''}`} key={story.title}>
           <label className="stack tight">
             <span className="row wrap">
               <input type="radio" name="vlog-story" checked={selected === i} onChange={() => setSelected(i)} />
@@ -466,7 +466,7 @@ function ClipField({ label, value, assets, required, maxLength, change }: {
         if (e.key === 'Enter') { e.preventDefault(); if (options[active]) choose(options[active]); }
         if (options.length && ['ArrowUp', 'ArrowDown'].includes(e.key)) { e.preventDefault(); setActive((active + (e.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length); }
       }} /></Field>
-    {mention && <div className="stack tight" aria-label="片段素材候选">{options.map((asset, i) => <button type="button" className="list-row" key={`${asset.kind}:${asset.id}`} onMouseDown={e => e.preventDefault()} onClick={() => choose(asset)}>{active === i ? '› ' : ''}{asset.kind} · {asset.name}</button>)}{!options.length && <small>没有匹配的素材</small>}</div>}
+    {mention && <div className="mention-menu stack tight" aria-label="片段素材候选">{options.map((asset, i) => <button type="button" className="list-row" key={`${asset.kind}:${asset.id}`} onMouseDown={e => e.preventDefault()} onClick={() => choose(asset)}>{active === i ? '› ' : ''}{asset.kind} · {asset.name}</button>)}{!options.length && <small className="muted" style={{ padding: '4px 8px' }}>没有匹配的素材</small>}</div>}
   </div>;
 }
 
@@ -713,7 +713,7 @@ function EpisodeEditor({ project, initial, channel, diary, onDiary, onDelete, sc
     <section className="stack">
       <header className="stack tight">
         <small className="muted">全故事分镜</small>
-        <h2 style={{ margin: 0, fontSize: 'clamp(1.5rem, 3vw, 2rem)' }}>{draft.beats.length} 段 · 共 {total} 秒</h2>
+        <h2 style={{ margin: 0, fontSize: '18px' }}>{draft.beats.length} 段 · 共 {total} 秒</h2>
         <small className="muted">主角入镜 {percentage}% · POV 空镜 {100 - percentage}%{draft.snapshot.scene ? ` · 场景：${draft.snapshot.scene.name}` : ''}{confirmed ? ' · 已记入日记' : ''}{draft.source === 'demo' ? ' · 演示模板（未配置文本模型）' : ''}</small>
       </header>
       <VlogOpening project={project} episode={draft} disabled={!!(busy || filming)} />
@@ -1047,7 +1047,7 @@ function ChannelCard({ id, saved, role, onSaved }: {
         <Field size="lg" label="开篇钩子公式（选填）">
           <input maxLength={300} value={draft.hookFormula ?? ''} onChange={(e) => setDraft({ ...draft, hookFormula: e.target.value })} />
         </Field>
-        <div className="stack tight">
+        <div className="sub-panel stack tight">
           <strong>默认成片后期包装</strong>
           <PackagingFields value={draft.packaging ?? DEFAULT_PACKAGING} onChange={(packaging) => setDraft({ ...draft, packaging })} />
         </div>

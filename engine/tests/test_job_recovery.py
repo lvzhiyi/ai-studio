@@ -185,3 +185,47 @@ class JobRecoveryTest(unittest.TestCase):
         self.assertEqual(jobs.classify_failure(["❌ TimeoutError: timed out"]), ("timeout", True))
         self.assertEqual(jobs.classify_failure(["❌ ValueError: 缺少参考图"]), (None, False))
 
+    def test_external_job_lifecycle(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(jobs, "JOBS_DIR", Path(directory)), \
+                patch.object(jobs.threading.Thread, "start"):
+            manager = jobs.JobManager()
+            job = manager.start_external(
+                "explainer-voice",
+                "测试口播 · 配音合成（2 段）",
+                ["explainer-voice", "proj-1", "volcengine_only"],
+                "explainer:local:proj-1:voice",
+                queue_name="remote",
+                total=2,
+                lines=["[12:00:00] 配音：开始合成（共 2 段）"],
+            )
+            self.assertEqual(job.status, "running")
+            self.assertEqual(job.progress, [0, 2])
+            self.assertTrue(manager.q.empty())
+            self.assertTrue(manager.remote_q.empty())
+            self.assertEqual(manager.active()["current"]["id"], job.id)
+
+            manager.update_external(
+                job.id,
+                stage="配音",
+                progress=[1, 2],
+                lines=["[12:00:01] 配音：[1/2] 开篇钩子 失败：HTTP 429"],
+            )
+            manager.update_external(
+                job.id,
+                status="failed",
+                lines=["[12:00:02] 配音：任务结束（本批成功 0 · 失败 1）"],
+            )
+            done = manager.get(job.id)
+            self.assertEqual(done.status, "failed")
+            self.assertEqual(done.returncode, 1)
+            self.assertEqual(done.error_kind, "rate_limit")
+            self.assertTrue(done.retryable)
+
+            restored = jobs.JobManager()
+            restored_job = restored.get(job.id)
+            self.assertEqual(restored_job.status, "failed")
+            restored.load_lines(restored_job)
+            self.assertIn("HTTP 429", "\n".join(restored_job.lines))
+
+

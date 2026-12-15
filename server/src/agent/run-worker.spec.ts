@@ -19,7 +19,16 @@ describe('RunWorker（指数退避重试与细粒度恢复）', () => {
     shots: [{ id: 1, image: '雨夜街道', characters: [], line: '', duration: 3, motion: '固定' }],
   };
 
+  let now: number;
+
+  const flushMicrotasks = async () => {
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+  };
+
   beforeEach(() => {
+    now = 1_700_000_000_000;
+    jest.spyOn(Date, 'now').mockImplementation(() => now);
     store = new RunStore();
     drama = { execute: jest.fn() };
     engine = { submitPreview: jest.fn(), previewStatus: jest.fn() };
@@ -39,6 +48,7 @@ describe('RunWorker（指数退避重试与细粒度恢复）', () => {
 
   afterEach(() => {
     worker.onModuleDestroy();
+    jest.restoreAllMocks();
   });
 
   it('预览提交遇到超时 / 5xx / 429 时记录指数退避并在窗口期后重放同一 requestId', async () => {
@@ -55,14 +65,16 @@ describe('RunWorker（指数退避重试与细粒度恢复）', () => {
     expect(state1).toMatchObject({ attempts: 1, requestId: reqId });
 
     // 退避窗口内 tick() 不重复请求
+    now += 5;
     worker.tick();
+    await flushMicrotasks();
     expect(engine.submitPreview).toHaveBeenCalledTimes(1);
 
     // 等退避窗口到期，tick() 自动重试并成功
-    await new Promise((r) => setTimeout(r, 15));
+    now += 15;
     engine.submitPreview.mockResolvedValueOnce({ id: 'job-ok', status: 'queued', stage: null, progress: null } satisfies EnginePreviewJob);
     worker.tick();
-    await new Promise((r) => setTimeout(r, 5));
+    await flushMicrotasks();
 
     const updated = store.get(created.id)!;
     expect(engine.submitPreview).toHaveBeenCalledTimes(2);
@@ -103,11 +115,11 @@ describe('RunWorker（指数退避重试与细粒度恢复）', () => {
     });
 
     worker.tick();
-    await new Promise((r) => setTimeout(r, 5));
+    await flushMicrotasks();
     expect(store.get(created.id)).toMatchObject({ status: 'failed', errorCode: 'engine_unavailable', storyboard });
     expect(worker.getRetryState(created.id).draft?.attempts).toBe(1);
 
-    await new Promise((r) => setTimeout(r, 15));
+    now += 20;
     drama.execute.mockImplementationOnce(async (id: string) => {
       // 细粒度恢复：store 中的 storyboard 仍保留，可直接交给引擎而不重调 LLM
       expect(store.get(id)?.storyboard).toEqual(storyboard);
@@ -116,9 +128,36 @@ describe('RunWorker（指数退避重试与细粒度恢复）', () => {
     });
 
     worker.tick();
-    await new Promise((r) => setTimeout(r, 5));
+    await flushMicrotasks();
     expect(store.get(created.id)?.status).toBe('succeeded');
     expect(worker.getRetryState(created.id).draft).toBeUndefined();
+  });
+
+  it('draftRetries 在任务转为不可重试或已成功时自动清理；reconcile 保存状态异常时降级返回', async () => {
+    const created = store.create({ story: '一段至少十个字的故事正文', characters: [], title: '雨夜', file: '' });
+    drama.execute.mockImplementationOnce(async (id: string) => {
+      store.finish(id, { status: 'failed', tools: [], errorCode: 'engine_unavailable' });
+      throw new ToolLoopError('engine_unavailable');
+    });
+    worker.tick();
+    await flushMicrotasks();
+    expect(worker.getRetryState(created.id).draft?.attempts).toBe(1);
+
+    // 外部将状态改成 succeeded 后，退避到期 tick() 会清理 draftRetries
+    store.retryDraft(created.id, store.get(created.id)!.updatedAt);
+    store.tryStart(created.id);
+    store.finish(created.id, { status: 'succeeded', tools: [], storyboard, file: `agent-run-${created.id}.json` });
+    now += 20;
+    worker.tick();
+    expect(worker.getRetryState(created.id).draft).toBeUndefined();
+
+    const req = store.requestPreview(created.id);
+    jest.spyOn(store, 'updatePreview').mockImplementationOnce(() => {
+      throw new Error('disk full');
+    });
+    engine.submitPreview.mockResolvedValueOnce({ id: 'job-x', status: 'queued', stage: null, progress: null });
+    const fallback = await worker.reconcile(req);
+    expect(fallback.id).toBe(created.id);
   });
 
   it('引擎任务返回 failed 且 retryable=true 时自动安排退避重试', async () => {

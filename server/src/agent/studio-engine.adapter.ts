@@ -1,8 +1,11 @@
 import { BadGatewayException, BadRequestException, ConflictException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
 import { ModelSettings, type GrantContext } from '../llm/model-settings';
 import { ConfigService } from '@nestjs/config';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import type {
   ExplainerAspectRatio,
+  ExplainerAvatarLocalStatus,
   ExplainerCalloutBox,
   ExplainerChapter,
   ExplainerFormatPreset,
@@ -10,6 +13,7 @@ import type {
   ExplainerGraphNode,
   ExplainerPackSummary,
   ExplainerThemeAccent,
+  LocalAvatarOptions,
 } from '../explainer/explainer.types';
 import type { ChannelLanguage, Character, PackagingConfig, SceneReference, SubjectType } from '../vlog/vlog.store';
 import {
@@ -816,7 +820,7 @@ export class StudioEngineAdapter implements EngineAdapter {
     return response.json() as Promise<{ asset: string; hasVideo: boolean; durationSec: number }>;
   }
 
-  async getExplainerLocalAvatarStatus(scope: string) {
+  async getExplainerLocalAvatarStatus(scope: string): Promise<ExplainerAvatarLocalStatus> {
     try {
       const result = await this.send(
         'GET',
@@ -833,14 +837,7 @@ export class StudioEngineAdapter implements EngineAdapter {
           reason: result.status === 404 ? '执行引擎尚未加载本地数字分身接口，请重启 studio web 引擎' : '获取本机数字分身状态失败',
         };
       }
-      return this.parseJson<{
-        available: boolean;
-        cached: boolean;
-        modelRepo: string;
-        hasDefaultPortrait: boolean;
-        hasDefaultBaseVideo: boolean;
-        reason?: string;
-      }>(result.text, '本地数字分身状态格式不正确');
+      return this.parseJson<ExplainerAvatarLocalStatus>(result.text, '本地数字分身状态格式不正确');
     } catch {
       return {
         available: false,
@@ -942,16 +939,56 @@ export class StudioEngineAdapter implements EngineAdapter {
     scope: string,
     id: string,
     segId: string,
+    localAvatarOptions: LocalAvatarOptions,
     signal = AbortSignal.timeout(600_000),
-  ): Promise<{ asset: string; hasVideo: boolean; durationSec: number; sourceKind?: 'image' | 'video'; frames?: number; elapsedSec?: number }> {
+  ) {
     const result = await this.send(
       'POST',
       `/api/explainer/${scope}/${encodeURIComponent(id)}/segments/${encodeURIComponent(segId)}/local-avatar`,
       signal,
-      {},
+      { localAvatarOptions },
       undefined,
       600_000,
     );
+    return this.localAvatarResult(result);
+  }
+
+  async generateExplainerSegmentLocalLatentSync(
+    scope: string,
+    id: string,
+    segId: string,
+    localAvatarOptions: LocalAvatarOptions,
+    signal = AbortSignal.timeout(90 * 60_000),
+  ) {
+    // 推理结束才会收到响应头。为此长请求单独控制整个等待期限，避免 fetch 的响应头超时提前中断。
+    const url = new URL(`${this.baseUrl}/api/explainer/${scope}/${encodeURIComponent(id)}/segments/${encodeURIComponent(segId)}/local-latentsync`);
+    const request = url.protocol === 'https:' ? httpsRequest : httpRequest;
+    const result = await new Promise<HttpResult>((resolve, reject) => {
+      const req = request(url, {
+        method: 'POST', agent: false, signal,
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+      }, (res) => {
+        const status = res.statusCode ?? 0;
+        let text = '';
+        res.setEncoding('utf8');
+        res.on('data', (part: string) => {
+          text += part;
+          if (text.length > 65_536) res.destroy(new Error('invalid response'));
+        });
+        res.once('error', reject);
+        res.once('end', () => resolve({ ok: status >= 200 && status < 300, status, text }));
+      });
+      req.once('error', reject);
+      req.end(JSON.stringify({ localAvatarOptions }));
+    }).catch(() => {
+      throw new BadGatewayException(signal.aborted
+        ? '本地 LatentSync 等待超时，请先刷新项目确认生成结果'
+        : '本地 LatentSync 与执行引擎连接中断，请检查引擎状态');
+    });
+    return this.localAvatarResult(result);
+  }
+
+  private localAvatarResult(result: HttpResult) {
     if (result.status === 409) throw new ConflictException('当前有口播合片任务正在执行，请稍后再试');
     if (result.status === 404) {
       const msg = (() => { try { return (JSON.parse(result.text) as { error?: string }).error; } catch { return undefined; } })();
@@ -969,6 +1006,7 @@ export class StudioEngineAdapter implements EngineAdapter {
       asset: string;
       hasVideo: boolean;
       durationSec: number;
+      sourceAudioDurationSec?: number;
       sourceKind?: 'image' | 'video';
       frames?: number;
       elapsedSec?: number;
@@ -1000,6 +1038,7 @@ export class StudioEngineAdapter implements EngineAdapter {
         label: string;
         narration: string;
         visualType: string;
+        localPausesShortened?: boolean;
         chapterId?: string;
         pipCamera?: boolean;
         callout?: string;
@@ -1070,6 +1109,7 @@ export class StudioEngineAdapter implements EngineAdapter {
         label: string;
         narration: string;
         visualType: string;
+        localPausesShortened?: boolean;
         chapterId?: string;
         pipCamera?: boolean;
         callout?: string;
@@ -1199,6 +1239,49 @@ export class StudioEngineAdapter implements EngineAdapter {
     await response.body?.cancel();
     if (response.status === 404) throw new NotFoundException('发布包媒体文件不存在');
     throw new BadGatewayException('读取发布包媒体文件失败');
+  }
+
+  async startExternalJob(body: {
+    kind: 'explainer-voice' | 'explainer-avatar';
+    title: string;
+    argv: string[];
+    project: string;
+    queue?: 'local' | 'remote';
+    total?: number;
+    lines?: string[];
+  }): Promise<{ id: string } | null> {
+    try {
+      const result = await this.send('POST', '/api/jobs/external', AbortSignal.timeout(3_000), body, undefined, 3_000);
+      if (!result.ok) return null;
+      const parsed = JSON.parse(result.text) as { id?: unknown };
+      return typeof parsed?.id === 'string' && parsed.id ? { id: parsed.id } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async updateExternalJob(
+    jobId: string,
+    body: {
+      lines?: string[];
+      progress?: [number, number];
+      stage?: string;
+      status?: 'succeeded' | 'failed' | 'cancelled';
+    },
+  ): Promise<void> {
+    if (!jobId) return;
+    try {
+      await this.send(
+        'POST',
+        `/api/jobs/${encodeURIComponent(jobId)}/external`,
+        AbortSignal.timeout(3_000),
+        body,
+        undefined,
+        3_000,
+      );
+    } catch {
+      // 引擎未重启或离线时忽略任务日志上报失败，不影响主流程
+    }
   }
 
   mediaHeaders(owner: string, ...kinds: Array<'text' | 'image' | 'video'>) {

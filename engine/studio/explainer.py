@@ -12,7 +12,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
-from . import avatar_local, config, packaging, subtitle, tts, tutorial_mg, video
+from . import avatar_audio, avatar_local, config, latentsync_local, packaging, subtitle, tts, tutorial_mg, video
 from .artifacts import artifact_path
 from .web import assets as A
 from .web import characters as C
@@ -24,7 +24,9 @@ ASSET_RE = re.compile(r"^seg_([a-zA-Z0-9_-]{1,32})_(rec\.(?:mp4|wav)|broll\.(?:p
 MAX_RECORDING_BYTES = 40 * 1024 * 1024
 MAX_BROLL_BYTES = 30 * 1024 * 1024
 MAX_AVATAR_IMAGE_BYTES = 10 * 1024 * 1024
-MAX_AVATAR_BASE_VIDEO_BYTES = 50 * 1024 * 1024
+MAX_AVATAR_BASE_VIDEO_MB = 128
+MAX_AVATAR_BASE_VIDEO_BYTES = MAX_AVATAR_BASE_VIDEO_MB * 1024 * 1024
+AVATAR_BASE_TOO_LARGE = f"分身底片视频不能超过 {MAX_AVATAR_BASE_VIDEO_MB} MB"
 MAX_AVATAR_VIDEO_BYTES = 96 * 1024 * 1024
 
 RECORDING_MIME_EXT = {
@@ -321,6 +323,7 @@ def default_avatar_info(scope: str) -> dict:
 def local_avatar_status(scope: str) -> dict:
     return {
         **avatar_local.local_avatar_status(),
+        "latentsync": latentsync_local.status(),
         **default_avatar_info(scope),
     }
 
@@ -378,11 +381,11 @@ def save_avatar_base_video(
     *,
     save_default: bool = False,
 ) -> dict:
-    """标准化并保存可复用真人动态底片 avatar_base.mp4（25fps、最长 20s、含清晰正脸校验）。"""
+    """将动态底片转为本地口型推理的帧率，限制时长并校验清晰正脸。"""
     if not data:
         raise ValueError("分身底片视频不能为空")
     if len(data) > MAX_AVATAR_BASE_VIDEO_BYTES:
-        raise ValueError("分身底片视频不能超过 50 MB")
+        raise ValueError(AVATAR_BASE_TOO_LARGE)
     mime = (content_type or "").split(";", 1)[0].strip().lower()
     ext = BROLL_VIDEO_MIME_EXT.get(mime) or RECORDING_MIME_EXT.get(mime)
     if mime.startswith("audio/") or not ext:
@@ -403,10 +406,11 @@ def save_avatar_base_video(
         norm_vid = Path(tmp) / "norm_base.mp4"
         video._run([
             "ffmpeg", "-v", "error", "-y", "-i", str(raw_vid),
-            "-t", "20",
+            "-t", str(avatar_local.MAX_BASE_VIDEO_SECONDS),
             "-an",
-            "-vf", "scale='min(1280,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2,fps=25,format=yuv420p",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
+            "-vf", "scale='min(1920,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease,"
+                   f"pad=ceil(iw/2)*2:ceil(ih/2)*2,fps={avatar_local.BASE_VIDEO_FPS},format=yuv420p",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
             "-movflags", "+faststart",
             str(norm_vid),
         ])
@@ -419,14 +423,14 @@ def save_avatar_base_video(
         with artifact_path(out_mp4) as temp_mp4:
             shutil.copy2(norm_vid, temp_mp4)
 
-    (work / "avatar_base_latents.npz").unlink(missing_ok=True)
+    _invalidate_avatar_cache(work)
 
     probe_wh = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", str(out_mp4)],
         capture_output=True,
         text=True,
     )
-    width, height = 1280, 720
+    width, height = 1920, 1080
     if probe_wh.returncode == 0 and "," in (probe_wh.stdout or ""):
         parts = probe_wh.stdout.strip().splitlines()[0].split(",")
         if len(parts) >= 2:
@@ -448,10 +452,15 @@ def save_avatar_base_video(
     }
 
 
+def _invalidate_avatar_cache(work: Path) -> None:
+    (work / "avatar_base_latents.npz").unlink(missing_ok=True)
+    latentsync_local.invalidate(work)
+
+
 def delete_avatar_base_video(scope: str, ident: str) -> dict:
     work = folder(scope, ident)
     (work / "avatar_base.mp4").unlink(missing_ok=True)
-    (work / "avatar_base_latents.npz").unlink(missing_ok=True)
+    _invalidate_avatar_cache(work)
     return {"deleted": True}
 
 
@@ -471,7 +480,7 @@ def apply_default_avatar(scope: str, ident: str) -> dict:
     work.mkdir(parents=True, exist_ok=True)
     dst_portrait = work / "avatar_portrait.png"
     dst_base = work / "avatar_base.mp4"
-    (work / "avatar_base_latents.npz").unlink(missing_ok=True)
+    _invalidate_avatar_cache(work)
 
     base_dur: float | None = None
     if src_base.is_file():
@@ -497,9 +506,12 @@ def apply_default_avatar(scope: str, ident: str) -> dict:
     }
 
 
-def generate_segment_local_avatar(scope: str, ident: str, seg_id: str) -> dict:
-    """使用本机免费 MuseTalk 1.5 MLX 为单段配音生成对口型数字分身视频，并保留 .wav 原声。"""
+def generate_segment_local_avatar(
+    scope: str, ident: str, seg_id: str, options: object = None, *, use_latentsync: bool = False
+) -> dict:
+    """本地口型引擎共用原始配音、节奏处理与并发保护。"""
     validate_seg_id(seg_id)
+    settings = avatar_audio.LocalAvatarOptions.parse(options)
     work = folder(scope, ident)
     wav_keep = work / f"seg_{seg_id}_rec.wav"
     if not wav_keep.is_file():
@@ -509,18 +521,40 @@ def generate_segment_local_avatar(scope: str, ident: str, seg_id: str) -> dict:
     portrait_img = work / "avatar_portrait.png"
     if base_vid.is_file():
         source = base_vid
+    elif use_latentsync:
+        raise ValueError("本地 LatentSync 1.6 需要动态底片，请先上传视频")
     elif portrait_img.is_file():
         source = portrait_img
     else:
         raise ValueError("请先在「数字分身出镜栏」录制动态底片或上传人像照")
 
     mp4_out = work / f"seg_{seg_id}_rec.mp4"
-    return avatar_local.generate_local_avatar_video(
-        source,
-        wav_keep,
-        mp4_out,
-        cache_dir=work,
-    )
+    # 推理可持续数分钟。期间若重录、换底片或另一任务已写入，不能覆盖更新的结果。
+    def revision(path: Path) -> tuple[int, int, int] | None:
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            return None
+        return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    watched = (wav_keep, source, mp4_out) if source == base_vid else (wav_keep, source, base_vid, mp4_out)
+    before = [revision(p) for p in watched]
+    with tempfile.TemporaryDirectory(dir=work) as tmp:
+        stage = Path(tmp)
+        _, _, source_duration = _probe_streams(wav_keep)
+        if use_latentsync and source_duration > 60:
+            raise ValueError("本地 LatentSync 单段原始配音最长 60 秒，请拆分段落")
+        drive = avatar_audio.prepare_audio(wav_keep, stage, settings)
+        if use_latentsync:
+            result = latentsync_local.render(source, drive, stage / mp4_out.name, cache_dir=work)
+        else:
+            result = avatar_local.generate_local_avatar_video(
+                source, drive, stage / mp4_out.name, cache_dir=work, enhance=settings.enhance,
+            )
+        if before != [revision(p) for p in watched]:
+            raise ValueError("生成期间配音、底片或视频已更新，请刷新后重试")
+        (stage / mp4_out.name).replace(mp4_out)
+    return {**result, "sourceAudioDurationSec": round(source_duration, 3)}
 
 
 def save_segment_avatar_video(scope: str, ident: str, seg_id: str, data: bytes, content_type: str = "video/mp4") -> dict:
@@ -550,7 +584,7 @@ def save_segment_avatar_video(scope: str, ident: str, seg_id: str, data: bytes, 
                 video._run([
                     "ffmpeg", "-v", "error", "-y", "-i", str(raw_vid),
                     "-vf", "fps=30,format=yuv420p",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
                     "-c:a", "aac", "-ar", "48000", "-ac", "2",
                     "-movflags", "+faststart",
                     str(temp_mp4),
@@ -560,7 +594,7 @@ def save_segment_avatar_video(scope: str, ident: str, seg_id: str, data: bytes, 
                     "ffmpeg", "-v", "error", "-y", "-i", str(raw_vid), "-i", str(wav_keep),
                     "-map", "0:v:0", "-map", "1:a:0",
                     "-vf", "fps=30,format=yuv420p",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
                     "-c:a", "aac", "-ar", "48000", "-ac", "2",
                     "-shortest", "-movflags", "+faststart",
                     str(temp_mp4),
@@ -1528,7 +1562,10 @@ def compose(cfg: dict, scope: str, ident: str) -> dict:
 
             if rec_mp4.is_file():
                 trimmed_mp4 = temp_dir / f"trimmed_{seg_id}.mp4"
-                dur = trim_recording_media(rec_mp4, trimmed_mp4, has_video=True, trim_silence=trim_silence)
+                dur = trim_recording_media(
+                    rec_mp4, trimmed_mp4, has_video=True,
+                    trim_silence=trim_silence and not seg.get("localPausesShortened"),
+                )
                 rec_video_path = trimmed_mp4
                 video._run([
                     "ffmpeg", "-v", "error", "-y", "-i", str(trimmed_mp4),
@@ -1917,7 +1954,10 @@ def export_chatcut_pack(scope: str, ident: str, payload: dict) -> dict:
 
             if rec_mp4.is_file():
                 out_clip = clips_dir / f"{idx:02d}_{seg_id}.mp4"
-                duration_sec = trim_recording_media(rec_mp4, out_clip, has_video=True, trim_silence=trim_silence)
+                duration_sec = trim_recording_media(
+                    rec_mp4, out_clip, has_video=True,
+                    trim_silence=trim_silence and not seg.get("localPausesShortened"),
+                )
                 norm_clip = norm_dir / f"{idx:02d}_{seg_id}.mp4"
                 _normalize_pack_video(out_clip, norm_clip, width=canvas_w, height=canvas_h)
                 norm_videos.append(norm_clip)

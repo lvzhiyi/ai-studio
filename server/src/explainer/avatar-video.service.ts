@@ -8,6 +8,7 @@ import type {
   ExplainerAvatarModel,
   ExplainerAvatarModelInfo,
   ExplainerAvatarStatus,
+  LocalAvatarModel,
 } from './explainer.types';
 
 const MAX_VIDEO_BYTES = 96 * 1024 * 1024;
@@ -15,7 +16,16 @@ const MAX_JSON_BYTES = 262_144;
 const DEFAULT_KLING_AVATAR_PROMPT =
   'Natural presenter speaking clearly to the camera with subtle head movement and authentic facial expressions.';
 
-export type CloudAvatarModel = Exclude<ExplainerAvatarModel, 'local_musetalk'>;
+export type CloudAvatarModel = Exclude<ExplainerAvatarModel, LocalAvatarModel | 'colab_latentsync'>;
+
+const LOCAL_LATENTSYNC_REPO = 'mlpupil/latentsync-1.6-mlx';
+
+export const MISSING_LOCAL_LATENTSYNC = {
+  available: false,
+  cached: false,
+  modelRepo: LOCAL_LATENTSYNC_REPO,
+  reason: '执行引擎未提供本地 LatentSync 状态，请检查引擎版本和连接并刷新。',
+};
 
 export const DEFAULT_LOCAL_AVATAR_STATUS: ExplainerAvatarLocalStatus = {
   available: false,
@@ -32,7 +42,27 @@ export const LOCAL_AVATAR_MODEL_SPEC: ExplainerAvatarModelInfo = {
   endpoint: 'local/mlx-community/MuseTalk-1.5-fp16',
   pricePerSecUsd: 0,
   maxDurationSec: 600,
-  description: '完全离线运行在 Apple Silicon，永久 $0 费用；支持静态人像照或 5~15 秒可复用真人底片视频。',
+  description: '在 Apple Silicon 上本地离线运行，支持静态人像照或最长 60 秒的动态底片。',
+};
+
+export const LOCAL_LATENTSYNC_MODEL_SPEC: ExplainerAvatarModelInfo = {
+  id: 'local_latentsync',
+  provider: 'local',
+  label: '本地 LatentSync 1.6 MLX',
+  endpoint: `local/${LOCAL_LATENTSYNC_REPO}`,
+  pricePerSecUsd: 0,
+  maxDurationSec: 60,
+  description: '在 Apple Silicon 上本地运行，需动态底片，单段原始配音最长 60 秒。',
+};
+
+export const COLAB_AVATAR_MODEL_SPEC: ExplainerAvatarModelInfo = {
+  id: 'colab_latentsync',
+  provider: 'colab',
+  label: 'LatentSync 1.6（Google Colab）',
+  endpoint: 'ByteDance/LatentSync-1.6',
+  pricePerSecUsd: 0,
+  maxDurationSec: 60,
+  description: '在个人 Colab A100/L4 上运行 512×512 时序扩散对口型（建议使用 1080p 闭嘴自然微动底片），单段最长 60 秒。',
 };
 
 interface AvatarModelSpec extends ExplainerAvatarModelInfo {
@@ -78,13 +108,13 @@ export const AVATAR_MODEL_SPECS: Readonly<Record<CloudAvatarModel, AvatarModelSp
   },
 };
 
-export function isLocalAvatarModel(model: ExplainerAvatarModel): model is 'local_musetalk' {
-  return model === 'local_musetalk';
+export function isLocalAvatarModel(model: unknown): model is LocalAvatarModel {
+  return model === 'local_musetalk' || model === 'local_latentsync';
 }
 
 export function normalizeAvatarModel(value: unknown): ExplainerAvatarModel | undefined {
   if (typeof value !== 'string') return undefined;
-  if (value === 'local_musetalk') return 'local_musetalk';
+  if (isLocalAvatarModel(value) || value === 'colab_latentsync') return value;
   return Object.hasOwn(AVATAR_MODEL_SPECS, value) ? (value as CloudAvatarModel) : undefined;
 }
 
@@ -101,7 +131,7 @@ export function listAvatarModels(): ExplainerAvatarModelInfo[] {
       description: spec.description,
     };
   });
-  return [LOCAL_AVATAR_MODEL_SPEC, ...cloudModels];
+  return [LOCAL_AVATAR_MODEL_SPEC, LOCAL_LATENTSYNC_MODEL_SPEC, COLAB_AVATAR_MODEL_SPEC, ...cloudModels];
 }
 
 async function readBounded(response: Response, limit: number): Promise<Buffer> {
@@ -293,7 +323,10 @@ export class AvatarVideoService {
     },
   ): Promise<{ video: Buffer; endpoint: string; model: ExplainerAvatarModel }> {
     if (isLocalAvatarModel(opts.model)) {
-      throw new BadRequestException('本地 MuseTalk 模型请走本机推理管线');
+      throw new BadRequestException('本地数字分身模型请走本机推理管线');
+    }
+    if (opts.model === 'colab_latentsync') {
+      throw new BadRequestException('LatentSync 1.6 需通过 Colab 会话生成');
     }
     const spec = AVATAR_MODEL_SPECS[opts.model];
     if (!spec) {

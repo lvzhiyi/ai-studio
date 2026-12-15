@@ -8,8 +8,10 @@ import { StudioEngineAdapter } from '../agent/studio-engine.adapter';
 import type { StudioRequest } from '../auth/session';
 import { BudgetExceededException } from '../cost/cost.types';
 import { LlmService, UpstreamError } from '../llm/llm.service';
+import { ModelSettings } from '../llm/model-settings';
 import { AvatarVideoService } from './avatar-video.service';
 import type { ChatCutMcpClient } from './chatcut-mcp.client';
+import { ColabAvatarService } from './colab-avatar.service';
 import { ExplainerController } from './explainer.controller';
 import { ExplainerService } from './explainer.service';
 import { ExplainerStore } from './explainer.store';
@@ -19,14 +21,18 @@ import { VolcengineTtsService } from './volcengine-tts.service';
 describe('ExplainerModule 口播工坊', () => {
   const prevDir = process.env.EXPLAINER_DATA_DIR;
   const prevVoiceDir = process.env.VOLCENGINE_VOICE_DIR;
+  const prevModelDir = process.env.MODEL_DATA_DIR;
   let dir: string;
   let voiceDir: string;
+  let modelDir: string;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'studio-explainer-'));
     voiceDir = mkdtempSync(join(tmpdir(), 'studio-explainer-voice-'));
+    modelDir = mkdtempSync(join(tmpdir(), 'studio-explainer-model-'));
     process.env.EXPLAINER_DATA_DIR = dir;
     process.env.VOLCENGINE_VOICE_DIR = voiceDir;
+    process.env.MODEL_DATA_DIR = modelDir;
   });
 
   afterEach(() => {
@@ -35,8 +41,11 @@ describe('ExplainerModule 口播工坊', () => {
     else process.env.EXPLAINER_DATA_DIR = prevDir;
     if (prevVoiceDir === undefined) delete process.env.VOLCENGINE_VOICE_DIR;
     else process.env.VOLCENGINE_VOICE_DIR = prevVoiceDir;
+    if (prevModelDir === undefined) delete process.env.MODEL_DATA_DIR;
+    else process.env.MODEL_DATA_DIR = prevModelDir;
     rmSync(dir, { recursive: true, force: true });
     rmSync(voiceDir, { recursive: true, force: true });
+    rmSync(modelDir, { recursive: true, force: true });
   });
 
   function createHarness(options?: {
@@ -45,6 +54,8 @@ describe('ExplainerModule 口播工坊', () => {
     chatcut?: Partial<Pick<ChatCutMcpClient, 'getStatus' | 'createAndPopulateProject' | 'openProject'>>;
     volcengineTts?: Partial<VolcengineTtsService>;
     avatarVideo?: Partial<Pick<AvatarVideoService, 'status' | 'generate'>>;
+    colab?: Pick<ColabAvatarService, 'status' | 'generate'>;
+    models?: ModelSettings;
   }) {
     const store = new ExplainerStore();
     const mockPack: ExplainerPackSummary = {
@@ -188,6 +199,8 @@ describe('ExplainerModule 口播工坊', () => {
       chatcut,
       volcengineTts,
       avatarVideo,
+      options?.colab as ColabAvatarService | undefined,
+      options?.models,
     );
     const controller = new ExplainerController(service);
     return { store, engine, chatcut, volcengineTts, avatarVideo, service, controller, mockPack };
@@ -499,6 +512,78 @@ describe('ExplainerModule 口播工坊', () => {
 
     // 删除火山引擎配置
     expect(controller.deleteVolcengineVoice(req)).toMatchObject({ configured: false, source: 'none' });
+  });
+
+  test('不传 strategy 时严格跟随模型管理选定声音模型，并支持单段覆盖重合成', async () => {
+    const req = {} as StudioRequest;
+    const models = new ModelSettings();
+    const added = models.add('local', {
+      provider: 'volcengineVoice2',
+      model: 'seed-icl-2.0',
+      name: '火山 2.0',
+      apiKey: 'tok-v3',
+      appId: 'app-12345',
+      speakerId: 'S_5YSOBVvj2',
+      speedRatio: 1.1,
+    });
+    const voiceProfileId = added.profiles.find((p) => p.kind === 'voice')!.id;
+
+    const synthesizeLocalMock = jest
+      .fn()
+      .mockResolvedValue({ asset: 'seg_hook_rec.wav', hasVideo: false, durationSec: 2.8, provider: 'local' });
+    const synthesizeVolcMock = jest
+      .fn()
+      .mockResolvedValueOnce(Buffer.from('RIFF-v3-wav'))
+      .mockRejectedValueOnce(new Error('火山引擎声音合成失败（HTTP 401 · code=45000010 · 鉴权失败）'));
+    const startExternalJob = jest.fn(async () => ({ id: 'job-voice-1' }));
+    const updateExternalJob = jest.fn(async () => undefined);
+
+    const { controller } = createHarness({
+      llm: { streamText: () => null },
+      engine: {
+        synthesizeExplainerSegmentLocalTts: synthesizeLocalMock,
+        startExternalJob,
+        updateExternalJob,
+      },
+      volcengineTts: { synthesize: synthesizeVolcMock },
+      models,
+    });
+
+    const proj = await controller.create(req, {
+      topic: '模型管理统一路由测试',
+      mode: 'voice_clone',
+      autoGenerate: false,
+    });
+
+    // 1. 默认未选远端声音模型 -> 仅走本地（即使本地失败也不自动兜底）
+    const localRes = await controller.synthesizeVoice(req, proj.id, { segIds: ['hook'] });
+    expect(localRes.results).toEqual([{ segId: 'hook', status: 'ok', provider: 'local', durationSec: 2.8 }]);
+    expect(localRes.jobId).toBe('job-voice-1');
+    expect(synthesizeVolcMock).not.toHaveBeenCalled();
+
+    // 2. 在模型管理切换为火山引擎 2.0 -> 仅走火山引擎，单段 overwrite=true 可重合成 hook 并上报任务日志
+    models.select('local', 'voice', voiceProfileId);
+    const volcRes = await controller.synthesizeVoice(req, proj.id, { segIds: ['hook'], overwrite: true });
+    expect(volcRes.results).toEqual([{ segId: 'hook', status: 'ok', provider: 'volcengine', durationSec: 4.2 }]);
+    expect(volcRes.jobId).toBe('job-voice-1');
+    expect(synthesizeLocalMock).toHaveBeenCalledTimes(1);
+    expect(synthesizeVolcMock).toHaveBeenCalledTimes(1);
+    expect(volcRes.project.segments.find((s) => s.id === 'hook')?.voiceProvider).toBe('volcengine');
+    expect(volcRes.project.segments.find((s) => s.id === 'hook')?.voiceSpeedRatio).toBe(1.1);
+
+    // 3. 合成失败时向任务中心写入详细错误日志并标记 failed（且不打印台词全文）
+    const failRes = await controller.synthesizeVoice(req, proj.id, { segIds: ['hook'], overwrite: true });
+    expect(failRes.results[0]).toMatchObject({ segId: 'hook', status: 'failed' });
+    expect(startExternalJob).toHaveBeenCalledTimes(3);
+    expect(updateExternalJob).toHaveBeenLastCalledWith(
+      'job-voice-1',
+      expect.objectContaining({
+        status: 'failed',
+      }),
+    );
+    const allLogs = updateExternalJob.mock.calls.map((c) => JSON.stringify(c)).join('\n');
+    expect(allLogs).toContain('HTTP 401');
+    expect(allLogs).not.toContain('tok-v3');
   });
 
   test('路线 A 素材包导出、ChatCut Desktop 状态与一键同步、以及新媒体资产下载路由', async () => {
@@ -820,9 +905,517 @@ describe('ExplainerModule 口播工坊', () => {
     expect(localGen.results.filter((r) => r.status === 'ok').map((r) => r.segId)).toEqual(['hook', 'agenda', 'cta']);
     expect(localGen.project.avatarModel).toBe('local_musetalk');
     expect(localGen.project.segments.find((s) => s.id === 'hook')?.avatarModel).toBe('local_musetalk');
+    const defaults = { enhance: true, shortenPauses: true, tempo: 1 };
+    expect(engine.generateExplainerSegmentLocalAvatar).toHaveBeenCalledWith('local', proj2.id, 'hook', defaults);
+    expect(localGen.project.localAvatarOptions).toEqual(defaults);
+    expect(localGen.project.segments[0].localAvatarOptions).toEqual(defaults);
 
     // 移除底片视频
     const delVid = await controller.deleteAvatarBaseVideo(req, proj2.id);
     expect(delVid.project.avatarBaseVideoAsset).toBeUndefined();
+  });
+
+  test('本机分身优先使用本次参数，记住项目设置，合片和导出只按成功生成的段落快照跳过二次裁停顿', async () => {
+    const req = {} as StudioRequest;
+    const { controller, engine } = createHarness();
+    const original = { enhance: true, shortenPauses: true, tempo: 0.9 };
+    const changed = { enhance: false, shortenPauses: false, tempo: 1.25 };
+    const { id } = await controller.create(req, { topic: '本机节奏', autoGenerate: false, localAvatarOptions: original });
+    await controller.applyDefaultAvatar(req, id);
+    await controller.synthesizeVoice(req, id, { strategy: 'local_only' });
+    const first = await controller.generateAvatar(req, id, { segIds: ['hook'] });
+    expect(first.project.segments[0].localAvatarOptions).toEqual(original);
+    const second = await controller.generateAvatar(req, id, { segIds: ['value'], localAvatarOptions: changed });
+    expect(second.project.localAvatarOptions).toEqual(changed);
+    expect(second.project.segments[1].localAvatarOptions).toEqual(changed);
+    const third = await controller.generateAvatar(req, id, { segIds: ['demo'] });
+    expect(engine.generateExplainerSegmentLocalAvatar).toHaveBeenCalledWith('local', id, 'demo', changed);
+
+    const edited = controller.update(req, id, {
+      localAvatarOptions: original,
+      segments: third.project.segments.map(s => ({ ...s, localAvatarOptions: changed, sourceAudioDurationSec: 99 })),
+    });
+    expect(edited.segments[0].localAvatarOptions).toEqual(original);
+    expect(edited.segments[0].sourceAudioDurationSec).toBeUndefined();
+    expect(edited.segments[3].localAvatarOptions).toBeUndefined();
+    expect((await controller.generateScript(req, id, {})).segments[0].localAvatarOptions).toEqual(original);
+    await controller.compose(req, id);
+    await controller.exportPack(req, id);
+    for (const segments of [
+      jest.mocked(engine.submitExplainerCompose).mock.calls[0][2].segments,
+      jest.mocked(engine.exportExplainerPack).mock.calls[0][2].segments,
+    ]) {
+      expect(segments.filter(s => s.localPausesShortened).map(s => s.id)).toEqual(['hook']);
+      expect(segments[1]).not.toHaveProperty('localPausesShortened');
+      expect(segments[0]).not.toHaveProperty('localAvatarOptions');
+    }
+    await controller.generateAvatar(req, id, { segIds: ['value'], overwrite: true });
+    expect(engine.generateExplainerSegmentLocalAvatar).toHaveBeenLastCalledWith('local', id, 'value', original);
+    expect(engine.explainerMedia).toHaveBeenLastCalledWith('local', id, 'seg_value_rec.wav', expect.anything());
+  });
+
+  test('本机分身参数严格验证并与云端隔离', async () => {
+    const req = {} as StudioRequest;
+    const { controller, engine } = createHarness();
+    const valid = { enhance: false, shortenPauses: true, tempo: 1.1 };
+    const { id } = await controller.create(req, { topic: '参数校验', autoGenerate: false });
+    await controller.applyDefaultAvatar(req, id);
+    for (const localAvatarOptions of [
+      null, true, [], {}, { ...valid, enhance: 1 }, { ...valid, shortenPauses: 'false' },
+      { ...valid, unknown: 1 }, ...['1.2', NaN, Infinity, 0.899, 1.251].map(tempo => ({ ...valid, tempo })),
+    ]) {
+      expect(() => controller.update(req, id, { localAvatarOptions })).toThrow(BadRequestException);
+      await expect(controller.generateAvatar(req, id, { localAvatarOptions })).rejects.toThrow(BadRequestException);
+    }
+    await expect(controller.generateAvatar(req, id, { model: 'kling_avatar_v2_std', localAvatarOptions: valid }))
+      .rejects.toThrow('仅适用于 MuseTalk');
+    expect(engine.generateExplainerSegmentLocalAvatar).not.toHaveBeenCalled();
+  });
+
+  test('本机重生成失败不伪造快照，推理期间的项目修改不会被覆盖', async () => {
+    const req = {} as StudioRequest;
+    const { controller, engine } = createHarness();
+    const { id } = await controller.create(req, { topic: '生成中编辑', autoGenerate: false });
+    await controller.applyDefaultAvatar(req, id);
+    await controller.synthesizeVoice(req, id, { strategy: 'local_only' });
+    const saved = await controller.generateAvatar(req, id, { segIds: ['hook'] });
+    const options = { enhance: false, shortenPauses: false, tempo: 1.2 };
+    const input = { model: 'local_musetalk', segIds: ['hook'], localAvatarOptions: options, overwrite: true };
+    const generate = jest.mocked(engine.generateExplainerSegmentLocalAvatar);
+    generate.mockRejectedValueOnce(new Error('本机推理失败'));
+    const failed = await controller.generateAvatar(req, id, input);
+    expect(failed.results[0].status).toBe('failed');
+    expect(failed.project.localAvatarOptions).toEqual(options);
+    expect(failed.project.segments[0]).toEqual(saved.project.segments[0]);
+    generate.mockImplementationOnce(async () => {
+      await new Promise(resolve => setTimeout(resolve, 5));
+      controller.update(req, id, { title: '推理期间新标题', localAvatarOptions: saved.project.localAvatarOptions });
+      return { asset: 'seg_hook_rec.mp4', hasVideo: true, durationSec: 3 };
+    });
+    const stale = await controller.generateAvatar(req, id, input);
+    expect(stale.results[0].message).toContain('项目已更新');
+    expect(stale.project.title).toBe('推理期间新标题');
+    expect(stale.project.localAvatarOptions).toEqual(saved.project.localAvatarOptions);
+    expect(stale.project.segments[0]).toEqual(saved.project.segments[0]);
+  });
+
+  test('按原 WAV 时长切换云端，成功换模型、覆盖或删除声音后清空本机快照', async () => {
+    const req = {} as StudioRequest;
+    const colab = { status: jest.fn(), generate: jest.fn() };
+    const fal = jest.fn().mockResolvedValue({ video: Buffer.from('mp4') });
+    const { controller, engine } = createHarness({
+      colab,
+      avatarVideo: { generate: fal },
+      volcengineTts: { synthesize: jest.fn(async () => Buffer.from('wav')) },
+    });
+    const { id } = await controller.create(req, { topic: '配音更新', autoGenerate: false });
+    await controller.applyDefaultAvatar(req, id);
+    await controller.synthesizeVoice(req, id, { strategy: 'local_only' });
+    jest.mocked(engine.generateExplainerSegmentLocalAvatar).mockImplementation(async (_scope, _id, segId) => ({
+      asset: `seg_${segId}_rec.mp4`, hasVideo: true, durationSec: 55, sourceAudioDurationSec: 65,
+    }));
+    const local = await controller.generateAvatar(req, id, { scope: 'all_on_camera' });
+    expect(local.project.segments[0]).toMatchObject({ recordingDurationSec: 55, sourceAudioDurationSec: 65 });
+    const replace = { segIds: ['hook'], overwrite: true };
+    const tooLong = await controller.generateAvatar(req, id, { ...replace, model: 'colab_latentsync', colabConfirmed: true });
+    expect(tooLong.results[0].message).toContain('60 秒');
+    expect(colab.generate).not.toHaveBeenCalled();
+    await controller.generateAvatar(req, id, { ...replace, model: 'kling_avatar_v2_std' });
+    expect(fal).toHaveBeenCalledWith('local', expect.objectContaining({ durationSec: 65 }));
+    await controller.synthesizeVoice(req, id, { segIds: ['value'], strategy: 'local_only', overwrite: true });
+    await controller.synthesizeVoice(req, id, { segIds: ['demo'], strategy: 'volcengine_only', overwrite: true });
+    await controller.uploadRecording(
+      { headers: { 'content-type': 'audio/wav' }, body: Buffer.from('wav') } as StudioRequest, id, 'pitfall',
+    );
+    const { project } = await controller.deleteMedia(req, id, 'cta', 'recording');
+    expect(project.localAvatarOptions).toEqual(local.project.localAvatarOptions);
+    for (const seg of project.segments) {
+      expect(seg.localAvatarOptions).toBeUndefined();
+      expect(seg.sourceAudioDurationSec).toBeUndefined();
+    }
+  });
+
+  test('本地 LatentSync 使用独立状态和本地队列，保留原 WAV 时长和 MuseTalk 画面偏好', async () => {
+    const req = {} as StudioRequest;
+    const model = 'local_latentsync';
+    const latentsync = { available: true, cached: true, modelRepo: 'mlpupil/latentsync-1.6-mlx', reason: null };
+    const colab = { generate: jest.fn(), status: jest.fn() };
+    const fal = jest.fn();
+    const generate = jest.fn().mockResolvedValue({
+      asset: 'seg_hook_rec.mp4', hasVideo: true, durationSec: 48, sourceAudioDurationSec: 60,
+    });
+    const { controller, engine, store } = createHarness({
+      avatarVideo: { generate: fal }, colab,
+      engine: {
+        startExternalJob: jest.fn(),
+        getExplainerLocalAvatarStatus: jest.fn(async () => ({
+          available: false, cached: false, modelRepo: 'MuseTalk', hasDefaultBaseVideo: true,
+          hasDefaultPortrait: true, latentsync,
+        })),
+        generateExplainerSegmentLocalLatentSync: generate,
+      },
+    });
+    const status = await controller.avatarStatus(req);
+    expect(status.local.latentsync).toEqual(latentsync);
+    expect(status.defaultModel).toBe('local_musetalk');
+    expect(status.models.find(m => m.id === model)).toMatchObject({
+      provider: 'local', pricePerSecUsd: 0, maxDurationSec: 60, endpoint: `local/${latentsync.modelRepo}`,
+    });
+    const localAvatarOptions = { enhance: true, shortenPauses: true, tempo: 1.2 };
+    const { id } = await controller.create(req, { topic: '本地时序口型', autoGenerate: false, localAvatarOptions });
+    await controller.applyDefaultAvatar(req, id);
+    await controller.synthesizeVoice(req, id, { strategy: 'local_only' });
+    const options = { ...localAvatarOptions, enhance: false };
+    const saved = controller.update(req, id, { avatarModel: model, localAvatarOptions: options });
+    expect(saved.localAvatarOptions).toEqual(options);
+    controller.update(req, id, { localAvatarOptions });
+    const input = { segIds: ['hook'], overwrite: true, localAvatarOptions: options };
+    const { project } = await controller.generateAvatar(req, id, input);
+    expect(engine.startExternalJob).toHaveBeenCalledWith(expect.objectContaining({ kind: 'explainer-avatar', queue: 'local' }));
+    expect(generate).toHaveBeenCalledWith('local', id, 'hook', options);
+    expect(project.localAvatarOptions).toEqual(localAvatarOptions);
+    const edited = controller.update(req, id, { segments: project.segments });
+    expect(edited.segments[0]).toMatchObject({
+      avatarModel: model, sourceAudioDurationSec: 60, recordingDurationSec: 48, localAvatarOptions: options,
+    });
+    await controller.exportPack(req, id);
+    expect(jest.mocked(engine.exportExplainerPack).mock.calls[0][2].segments[0].localPausesShortened).toBe(true);
+    generate.mockRejectedValueOnce(new Error('推理失败'));
+    const failed = await controller.generateAvatar(req, id, { ...input, model });
+    expect(failed.results[0].status).toBe('failed');
+    expect(failed.project.segments[0]).toEqual(edited.segments[0]);
+    const long = store.get('local', id);
+    long.segments[0].sourceAudioDurationSec = 60.01;
+    store.save('local', long);
+    expect((await controller.generateAvatar(req, id, input)).results[0].message).toContain('60 秒');
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(engine.generateExplainerSegmentLocalAvatar).not.toHaveBeenCalled();
+    expect(engine.uploadExplainerSegmentAvatarVideo).not.toHaveBeenCalled();
+    expect(colab.status).not.toHaveBeenCalled();
+    expect(colab.generate).not.toHaveBeenCalled();
+    expect(fal).not.toHaveBeenCalled();
+    await controller.generateAvatar(req, id, { segIds: ['hook'], overwrite: true, model: 'local_musetalk' });
+    expect(engine.generateExplainerSegmentLocalAvatar).toHaveBeenCalledWith('local', id, 'hook', localAvatarOptions);
+  });
+
+  test('本地 LatentSync 拒绝纯照片、旧版引擎、未就绪环境及缺少权重，未知模型不回退云端', async () => {
+    const req = {} as StudioRequest;
+    const fal = jest.fn();
+    const generate = jest.fn();
+    const { controller, engine } = createHarness({
+      avatarVideo: { generate: fal }, engine: { generateExplainerSegmentLocalLatentSync: generate },
+    });
+    const { id } = await controller.create(req, { topic: '本地状态', autoGenerate: false });
+    await controller.uploadAvatarPortrait({ headers: { 'content-type': 'image/png' }, body: Buffer.from('png') } as StudioRequest, id);
+    const input = { model: 'local_latentsync', segIds: ['hook'] };
+    await expect(controller.generateAvatar(req, id, input)).rejects.toThrow('动态底片');
+    await controller.applyDefaultAvatar(req, id);
+    await controller.synthesizeVoice(req, id, { strategy: 'local_only' });
+    expect((await controller.avatarStatus(req)).local.latentsync).toMatchObject({ available: false, cached: false });
+    await expect(controller.generateAvatar(req, id, input)).rejects.toThrow('未提供本地 LatentSync 状态');
+    const local = await engine.getExplainerLocalAvatarStatus('local');
+    for (const available of [true, false]) {
+      const latentsync = { available, cached: !available, modelRepo: 'local', reason: '环境或权重缺失' };
+      jest.mocked(engine.getExplainerLocalAvatarStatus).mockResolvedValueOnce({ ...local, latentsync });
+      await expect(controller.generateAvatar(req, id, input)).rejects.toThrow('环境或权重缺失');
+    }
+    controller.update(req, id, { avatarModel: 'kling_avatar_v2_std' });
+    await expect(controller.generateAvatar(req, id, { model: 'local_unknown' })).rejects.toThrow('不支持');
+    expect(generate).not.toHaveBeenCalled();
+    expect(engine.generateExplainerSegmentLocalAvatar).not.toHaveBeenCalled();
+    expect(fal).not.toHaveBeenCalled();
+  });
+
+  test('Colab 需主动探活和确认，只发送动态底片和 WAV。生成后可以用原配音切回 MuseTalk', async () => {
+    const req = {} as StudioRequest;
+    const colab = {
+      status: jest.fn(async () => ({ available: true })),
+      generate: jest.fn(async () => Buffer.from('silent-mp4')),
+    };
+    const fal = jest.fn();
+    const { controller, engine } = createHarness({ colab, avatarVideo: { generate: fal } });
+    const status = await controller.avatarStatus(req);
+    expect(status.models.find(m => m.id === 'colab_latentsync')).toMatchObject({ provider: 'colab' });
+    expect(status.configured).toBe(false);
+    expect(colab.status).not.toHaveBeenCalled();
+    expect((await controller.avatarStatus(req, '1')).colab?.available).toBe(true);
+    const { id } = await controller.create(req, { topic: '选择口型模型', autoGenerate: false });
+    const model = 'colab_latentsync';
+    const input = { model, segIds: ['hook'], colabConfirmed: true };
+    await controller.uploadAvatarPortrait(
+      { headers: { 'content-type': 'image/png' }, body: Buffer.from('png') } as StudioRequest, id,
+    );
+    await expect(controller.generateAvatar(req, id, input)).rejects.toThrow('动态底片');
+    await controller.applyDefaultAvatar(req, id);
+    await controller.deleteAvatarPortrait(req, id);
+    await controller.synthesizeVoice(req, id, { strategy: 'local_only' });
+    expect(controller.update(req, id, { avatarModel: model }).avatarModel).toBe(model);
+    await expect(controller.generateAvatar(req, id, { model })).rejects.toThrow('确认上传');
+    await expect(controller.generateAvatar(req, id, { colabConfirmed: true })).rejects.toThrow('明确选择');
+    expect(colab.generate).not.toHaveBeenCalled();
+    const { project, results } = await controller.generateAvatar(req, id, input);
+    expect(results).toEqual([expect.objectContaining({ status: 'ok', model })]);
+    expect(project.segments[0]).toMatchObject({ recordingAsset: 'seg_hook_rec.mp4', avatarModel: model });
+    expect(colab.generate).toHaveBeenCalledWith('local', Buffer.from('asset:avatar_base.mp4'), Buffer.from('asset:seg_hook_rec.wav'));
+    expect(engine.uploadExplainerSegmentAvatarVideo).toHaveBeenCalledWith('local', id, 'hook', Buffer.from('silent-mp4'), 'video/mp4');
+    expect((await controller.generateAvatar(req, id, input)).results[0].status).toBe('skipped');
+    const local = await controller.generateAvatar(req, id, { model: 'local_musetalk', segIds: ['hook'], overwrite: true });
+    expect(local.project.segments[0].avatarModel).toBe('local_musetalk');
+    expect(engine.generateExplainerSegmentLocalAvatar).toHaveBeenCalledTimes(1);
+    expect(colab.generate).toHaveBeenCalledTimes(1);
+    expect(fal).not.toHaveBeenCalled();
+  });
+
+  test('Colab 失败、超长配音和推理中编辑项目都不会覆盖既有片段或改用其他模型', async () => {
+    const req = {} as StudioRequest;
+    const generate = jest.fn().mockRejectedValueOnce(new Error('Colab 已断开'));
+    const { controller, engine, store } = createHarness({ colab: { generate, status: jest.fn() } });
+    const { id } = await controller.create(req, { topic: '保护既有片段', autoGenerate: false });
+    await controller.applyDefaultAvatar(req, id);
+    await controller.synthesizeVoice(req, id, { strategy: 'local_only' });
+    await controller.generateAvatar(req, id, { model: 'local_musetalk', segIds: ['hook'] });
+    const input = { model: 'colab_latentsync', segIds: ['hook'], colabConfirmed: true, overwrite: true };
+    const failed = await controller.generateAvatar(req, id, input);
+    expect(failed.results[0]).toMatchObject({ status: 'failed', message: 'Colab 已断开' });
+    expect(failed.project.segments[0].avatarModel).toBe('local_musetalk');
+    generate.mockImplementationOnce(async () => {
+      await new Promise(resolve => setTimeout(resolve, 5));
+      controller.update(req, id, { title: '生成过程中更新' });
+      return Buffer.from('mp4');
+    });
+    const stale = await controller.generateAvatar(req, id, input);
+    expect(stale.results[0].message).toContain('项目已更新');
+    const changed = store.get('local', id);
+    expect(changed.title).toBe('生成过程中更新');
+    changed.segments[0].recordingDurationSec = 65;
+    store.save('local', changed);
+    expect((await controller.generateAvatar(req, id, input)).results[0].message).toContain('60 秒');
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(engine.uploadExplainerSegmentAvatarVideo).not.toHaveBeenCalled();
+    expect(engine.generateExplainerSegmentLocalAvatar).toHaveBeenCalledTimes(1);
+  });
+
+  test('previewVolcengineVoice 校验参数并按指定 profileId 与语速返回 WAV', async () => {
+    const synthesizeMock = jest.fn(async () => Buffer.from('RIFF-preview-wav'));
+    const { service } = createHarness({
+      volcengineTts: { synthesize: synthesizeMock },
+    });
+
+    await expect(service.previewVolcengineVoice('local', { text: '   ' })).rejects.toThrow(BadRequestException);
+    await expect(
+      service.previewVolcengineVoice('local', { text: '试听', profileId: '../bad' }),
+    ).rejects.toThrow(BadRequestException);
+    await expect(
+      service.previewVolcengineVoice('local', { text: '试听', speedRatio: 2.5 }),
+    ).rejects.toThrow(BadRequestException);
+
+    const wav = await service.previewVolcengineVoice('local', {
+      text: '你好，这是一段语速试听。',
+      profileId: 'voice-profile-1',
+      speedRatio: 1.15,
+    });
+    expect(wav.equals(Buffer.from('RIFF-preview-wav'))).toBe(true);
+    expect(synthesizeMock).toHaveBeenCalledWith('local', '你好，这是一段语速试听。', {
+      profileId: 'voice-profile-1',
+      speedRatio: 1.15,
+      signal: undefined,
+    });
+  });
+
+  async function voiceCheckHarness() {
+    const req = {} as StudioRequest;
+    const models = new ModelSettings();
+    const profile = models.add('local', {
+      provider: 'volcengineVoice2', name: '火山', model: 'seed-icl-2.0',
+      speakerId: 'speaker-a', speedRatio: 1.2, apiKey: 'test-only-token',
+    }).profiles[0];
+    models.select('local', 'voice', profile.id);
+    const synthesize = jest.fn(async () => Buffer.from('RIFF-test'));
+    const harness = createHarness({ models, volcengineTts: { synthesize } });
+    const { id } = await harness.controller.create(req, { topic: '生成前配音检查', autoGenerate: false });
+    return { ...harness, req, id, models, profile, synthesize };
+  }
+
+  test('分身生成前只重配目标中来源或语速不符的段落，保留匹配的视频和手录音频', async () => {
+    const { req, id, controller, store, engine, synthesize } = await voiceCheckHarness();
+    await controller.synthesizeVoice(req, id, { segIds: ['hook', 'pitfall'] });
+    await controller.synthesizeVoice(req, id, { segIds: ['value', 'cta'], strategy: 'local_only' });
+    await controller.synthesizeVoice(req, id, { segIds: ['demo'], speedRatio: 1.05 });
+    await controller.applyDefaultAvatar(req, id);
+    await controller.generateAvatar(req, id, { segIds: ['hook', 'value', 'demo'], model: 'local_musetalk' });
+    await controller.uploadRecording(
+      { ...req, headers: { 'content-type': 'audio/wav' }, body: Buffer.from('wav') } as unknown as StudioRequest,
+      id, 'pitfall',
+    );
+    const before = store.get('local', id);
+    const segIds = ['hook', 'value', 'demo', 'pitfall', 'value'];
+    synthesize.mockClear();
+    jest.mocked(engine.uploadExplainerRecording).mockClear();
+    const check = controller.checkVoice(req, id, { segIds, updatedAt: before.updatedAt });
+    expect(check).toMatchObject({ provider: 'volcengine', speedRatio: 1.2 });
+    expect(check.mismatches.map(m => m.segId)).toEqual(['value', 'demo']);
+    expect(check.mismatches[0].reason).toContain('本地');
+    expect(check.mismatches[1].reason).toContain('1.05');
+    expect(synthesize).not.toHaveBeenCalled();
+    expect(store.get('local', id)).toEqual(before);
+
+    const revoice = (segId: string) => controller.synthesizeVoice(req, id, {
+      segIds: [segId], overwrite: true, expectedVoiceKey: check.key,
+    });
+    for (const { segId } of check.mismatches) {
+      expect((await revoice(segId)).results[0]).toMatchObject({ segId, status: 'ok', provider: 'volcengine' });
+    }
+    expect(controller.checkVoice(req, id, { segIds }).mismatches).toEqual([]);
+    // 重放旧确认、误传手录或已匹配段落都不能再次扣费。
+    for (const segId of ['value', 'pitfall', 'hook']) {
+      expect((await revoice(segId)).results[0].status).toBe('failed');
+    }
+    expect(synthesize).toHaveBeenCalledTimes(2);
+    expect(jest.mocked(engine.uploadExplainerRecording).mock.calls.map(call => call[2])).toEqual(['value', 'demo']);
+    const untouched = ['hook', 'pitfall', 'cta'];
+    expect(store.get('local', id).segments.filter(s => untouched.includes(s.id)))
+      .toEqual(before.segments.filter(s => untouched.includes(s.id)));
+  });
+
+  test('弹窗期间项目变更时，不用旧页面覆盖项目或发起重配', async () => {
+    const { req, id, controller, store, synthesize } = await voiceCheckHarness();
+    const segIds = ['hook'];
+    await controller.synthesizeVoice(req, id, { segIds, strategy: 'local_only' });
+    const before = store.get('local', id);
+    const check = controller.checkVoice(req, id, { segIds });
+    const expectedUpdatedAt = '2000-01-01T00:00:00.000Z';
+    expect(() => controller.checkVoice(req, id, { segIds, updatedAt: expectedUpdatedAt })).toThrow('项目已更新');
+    expect(() => controller.update(req, id, { expectedUpdatedAt, title: '旧页面' })).toThrow('项目已更新');
+    await expect(controller.synthesizeVoice(req, id, {
+      segIds, overwrite: true, expectedVoiceKey: check.key, expectedUpdatedAt,
+    })).rejects.toThrow('项目已更新');
+    expect(synthesize).not.toHaveBeenCalled();
+    expect(store.get('local', id)).toEqual(before);
+  });
+
+  test('历史配音按已知来源与语速比较，脚本保存不能伪造配音快照', async () => {
+    const { req, id, controller, store } = await voiceCheckHarness();
+    await controller.synthesizeVoice(req, id, { segIds: ['hook', 'pitfall'] });
+    await controller.synthesizeVoice(req, id, { segIds: ['value'], strategy: 'local_only' });
+    await controller.synthesizeVoice(req, id, { segIds: ['demo'], speedRatio: 1.1 });
+    const legacy = store.get('local', id);
+    for (const seg of legacy.segments) if (seg.id !== 'pitfall') delete seg.voiceModelKey;
+    store.save('local', legacy);
+    const edited = controller.update(req, id, {
+      segments: legacy.segments.map(s => ({
+        ...s, voiceProvider: 'volcengine', voiceModelKey: 'forged', voiceSpeedRatio: 1.2,
+      })),
+    });
+    for (const seg of edited.segments) {
+      const original = legacy.segments.find(s => s.id === seg.id)!;
+      expect(seg.voiceProvider).toBe(original.voiceProvider);
+      expect(seg.voiceSpeedRatio).toBe(original.voiceSpeedRatio);
+      expect(seg.voiceModelKey).toBe(original.voiceModelKey);
+    }
+    const check = controller.checkVoice(req, id, { segIds: edited.segments.map(s => s.id) });
+    expect(check.mismatches.map(m => m.segId)).toEqual(['value', 'demo']);
+  });
+
+  test('同一配置改模型或音色会失配，改名不影响，确认后改设置阻止旧请求', async () => {
+    const { req, id, controller, models, profile, synthesize } = await voiceCheckHarness();
+    const segIds = ['hook'];
+    await controller.synthesizeVoice(req, id, { segIds });
+    synthesize.mockClear();
+    const check = () => controller.checkVoice(req, id, { segIds });
+    models.update('local', profile.id, { name: '新名称' });
+    expect(check().mismatches).toEqual([]);
+    models.update('local', profile.id, { speakerId: 'speaker-b' });
+    const changed = check();
+    expect(changed.mismatches.map(m => m.segId)).toEqual(segIds);
+    expect(JSON.stringify(changed)).not.toMatch(/speaker-[ab]|test-only-token/);
+    models.update('local', profile.id, { speakerId: 'speaker-a', model: 'other-model' });
+    expect(check().mismatches.map(m => m.segId)).toEqual(segIds);
+    const input = { segIds, expectedVoiceKey: changed.key, overwrite: true };
+    await expect(controller.synthesizeVoice(req, id, input)).rejects.toThrow(BadRequestException);
+    const newKey = check().key;
+    models.update('local', profile.id, { speedRatio: 1.1 });
+    await expect(controller.synthesizeVoice(req, id, { ...input, expectedVoiceKey: newKey })).rejects.toThrow(BadRequestException);
+    expect(synthesize).not.toHaveBeenCalled();
+  });
+
+  test('切回本地后按选定的内置音色或音色资产检查，后期倍速不影响原始配音', async () => {
+    const { req, id, controller, models, synthesize } = await voiceCheckHarness();
+    const segIds = ['hook'];
+    await controller.synthesizeVoice(req, id, { segIds });
+    models.select('local', 'voice', 'local');
+    const local = controller.checkVoice(req, id, { segIds });
+    expect(local).toMatchObject({ provider: 'local', speedRatio: 1, mismatches: [{ segId: 'hook' }] });
+    const revoice = (expectedVoiceKey: string) =>
+      controller.synthesizeVoice(req, id, { segIds, expectedVoiceKey, overwrite: true });
+    expect((await revoice(local.key)).results[0]).toMatchObject({ provider: 'local', status: 'ok' });
+    controller.update(req, id, { localAvatarOptions: { enhance: true, shortenPauses: true, tempo: 1.2 } });
+    expect(controller.checkVoice(req, id, { segIds }).mismatches).toEqual([]);
+    expect(controller.checkVoice(req, id, { segIds, builtinVoice: 'Serena' }).mismatches).toHaveLength(1);
+    const asset = controller.checkVoice(req, id, { segIds, voiceId: 'asset-a' });
+    expect(asset.mismatches).toHaveLength(1);
+    controller.update(req, id, { voiceId: 'asset-a' });
+    expect((await revoice(asset.key)).results[0].status).toBe('ok');
+    expect(controller.checkVoice(req, id, { segIds, builtinVoice: 'Serena' }).mismatches).toEqual([]);
+    expect(controller.checkVoice(req, id, { segIds, voiceId: 'asset-b' }).mismatches).toHaveLength(1);
+    expect(synthesize).toHaveBeenCalledTimes(1);
+  });
+
+  test('分段 voiceSpeedRatio 在火山合成、手动更新、重新上传和删除录音时保持一致', async () => {
+    const req = {} as StudioRequest;
+    const models = new ModelSettings();
+    const added = models.add('local', {
+      provider: 'volcengineVoice2',
+      model: 'seed-icl-2.0',
+      name: '火山 2.0',
+      apiKey: 'tok-v3',
+      speakerId: 'S_5YSOBVvj2',
+      speedRatio: 1.2,
+    });
+    const voiceProfileId = added.profiles.find((p) => p.kind === 'voice')!.id;
+    models.select('local', 'voice', voiceProfileId);
+
+    const { controller } = createHarness({
+      llm: { streamText: () => null },
+      volcengineTts: { synthesize: jest.fn(async () => Buffer.from('RIFF-volc-wav')) },
+      models,
+    });
+
+    const proj = await controller.create(req, { topic: '语速记录测试', autoGenerate: false });
+
+    // 1. 火山合成记录当前模型语速 1.2；显式传 speedRatio 时记录覆盖值
+    const res1 = await controller.synthesizeVoice(req, proj.id, { segIds: ['hook'] });
+    expect(res1.project.segments.find((s) => s.id === 'hook')?.voiceSpeedRatio).toBe(1.2);
+    const res2 = await controller.synthesizeVoice(req, proj.id, { segIds: ['value'], speedRatio: 1.35 });
+    expect(res2.project.segments.find((s) => s.id === 'value')?.voiceSpeedRatio).toBe(1.35);
+
+    // 2. update 保留合法 voiceSpeedRatio，忽略越界值
+    const updated = controller.update(req, proj.id, {
+      segments: res2.project.segments.map((s) =>
+        s.id === 'demo' ? { ...s, voiceSpeedRatio: 9.9 } : s,
+      ),
+    });
+    expect(updated.segments.find((s) => s.id === 'hook')?.voiceSpeedRatio).toBe(1.2);
+    expect(updated.segments.find((s) => s.id === 'value')?.voiceSpeedRatio).toBe(1.35);
+    expect(updated.segments.find((s) => s.id === 'demo')?.voiceSpeedRatio).toBeUndefined();
+
+    // 3. 本地重合成、人工覆盖录音、删除录音都会清除 voiceSpeedRatio
+    const localOverride = await controller.synthesizeVoice(req, proj.id, {
+      segIds: ['hook'],
+      strategy: 'local_only',
+      overwrite: true,
+    });
+    expect(localOverride.project.segments.find((s) => s.id === 'hook')?.voiceSpeedRatio).toBeUndefined();
+
+    const uploaded = await controller.uploadRecording(
+      { ...req, headers: { 'content-type': 'audio/wav' }, body: Buffer.from('wav') } as unknown as StudioRequest,
+      proj.id,
+      'value',
+    );
+    expect(uploaded.project.segments.find((s) => s.id === 'value')?.voiceSpeedRatio).toBeUndefined();
+
+    const resAgain = await controller.synthesizeVoice(req, proj.id, { segIds: ['value'], overwrite: true });
+    expect(resAgain.project.segments.find((s) => s.id === 'value')?.voiceSpeedRatio).toBe(1.2);
+    const deleted = await controller.deleteMedia(req, proj.id, 'value', 'recording');
+    expect(deleted.project.segments.find((s) => s.id === 'value')?.voiceSpeedRatio).toBeUndefined();
   });
 });

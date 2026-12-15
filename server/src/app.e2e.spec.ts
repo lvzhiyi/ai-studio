@@ -39,6 +39,17 @@ describe('ai-studio 后端', () => {
 
   afterAll(() => app.close());
 
+  it('超过旧 50 MB 限制的动态底片能进入口播项目校验', async () => {
+    // 使用不存在的项目，验证 HTTP 请求体已通过解析，不写入素材或调用引擎。
+    const res = await fetch(`${baseUrl}/api/explainer/00000000-0000-4000-8000-000000000000/avatar-base-video?saveDefault=1`, {
+      method: 'PUT',
+      headers: { 'content-type': 'video/mp4' },
+      body: new Uint8Array(50 * 1024 * 1024 + 1),
+    });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toMatchObject({ message: '找不到该口播项目' });
+  });
+
   it('把模型增量原样转成 SSE delta 事件，结束时发 done', async () => {
     llm.streamStoryboard.mockImplementation(async function* () {
       yield '{"scene":"雨夜';
@@ -140,5 +151,18 @@ describe('ai-studio 后端', () => {
     const response = await fetch(`${baseUrl}/health`);
     // setup-env 显式开启演示模式。
     expect(await response.json()).toEqual({ ok: true, mode: 'mock' });
+  });
+
+  it('允许本地工作台对模型配置发起 PATCH 跨域预检', async () => {
+    const response = await fetch(`${baseUrl}/api/models/demo-id`, {
+      method: 'OPTIONS',
+      headers: {
+        origin: 'http://127.0.0.1:8780',
+        'access-control-request-method': 'PATCH',
+        'access-control-request-headers': 'content-type',
+      },
+    });
+    expect(response.status).toBe(204);
+    expect(response.headers.get('access-control-allow-methods')).toContain('PATCH');
   });
 });

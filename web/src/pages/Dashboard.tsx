@@ -373,7 +373,7 @@ function CostOverviewSection() {
             </div>
           )}
           {!bs?.dailyExceeded && bs?.dailyWarning && (
-            <div className="card" style={{ borderColor: "#6b5520", background: "#262218", padding: "10px 14px" }}>
+            <div className="warn-banner">
               <span className="small">⚠ 今日费用已达日预算的 {Math.round((bs.dailyUsageRatio ?? 0) * 100)}%（{fmtUsd(bs.dailyUsedUsd)} / {fmtUsd(bs.dailyLimitUsd)}）。</span>
             </div>
           )}

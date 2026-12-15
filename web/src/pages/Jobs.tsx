@@ -34,9 +34,11 @@ export function Jobs() {
 }
 
 function OpenJobProject({ job }: { job: Job }) {
+  const explainerMatch = job.project?.match(/^explainer:[^:]+:([0-9a-f-]{36}):/i);
   const episode = job.project?.match(/^agent-run-([\da-f-]+)\.json$/i)?.[1];
   const { data: projects, error, reload } = useAsync(() => episode ? vlogApi.list() : Promise.resolve([]), [episode]);
   if (!job.project) return null;
+  if (explainerMatch) return <a className="btn" href={href("explainer", explainerMatch[1])}>打开口播项目</a>;
   if (episode && error) return <button className="btn" onClick={reload}>重试定位项目</button>;
   if (episode && !projects) return <button className="btn" disabled>正在定位项目…</button>;
   const owner = episode && projects?.find(project => project.episodeIds.includes(episode));

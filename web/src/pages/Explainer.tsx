@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react';
+import { Modal } from 'antd';
 import { api } from '../api';
+import { planAvatarBatch } from '../avatar-batch';
 import { useConfirmAction } from '../components/WorkspaceTheme';
 import { Empty, ErrorBox, Field, Loading } from '../components/ui';
 import {
@@ -8,6 +10,7 @@ import {
   type ChatCutStatus,
   type ExplainerAspectRatio,
   type ExplainerAvatarModel,
+  type ExplainerAvatarModelInfo,
   type ExplainerAvatarScope,
   type ExplainerAvatarStatus,
   type ExplainerCalloutBox,
@@ -23,12 +26,13 @@ import {
   type ExplainerThemeAccent,
   type ExplainerVisualType,
   type GenerateAvatarItemResult,
+  type LocalAvatarOptions,
   type SynthesizeVoiceItemResult,
-  type SynthesizeVoiceStrategy,
-  type VolcengineVoiceStatus,
+  type VoiceCheck,
 } from '../explainer-api';
-import { go, href, useAsync, useToast } from '../hooks';
+import { go, href, useAsync, useJobs, useToast } from '../hooks';
 import { readIntelDraft } from '../intelligence-handoff';
+import { modelApi, type ModelSettingsView } from '../model-api';
 import './explainer.css';
 
 const VISUAL_PRIMITIVES: Array<{ value: ExplainerVisualType; label: string }> = [
@@ -70,12 +74,6 @@ const CALLOUT_PRESETS: Array<{ id: string; label: string; box?: Omit<ExplainerCa
   { id: 'bottom_bar', label: '底部命令行/轨区', box: { x: 0.08, y: 0.58, w: 0.84, h: 0.32 } },
 ];
 
-const SYNTH_STRATEGY_LABELS: Record<SynthesizeVoiceStrategy, string> = {
-  local_first: '本地 Qwen3-TTS 优先 · 火山引擎兜底（推荐）',
-  local_only: '仅用本地 Qwen3-TTS / 资产音色',
-  volcengine_only: '仅用火山引擎声音复刻',
-};
-
 const CARD_KIND_LABELS: Record<ExplainerCardKind, string> = {
   metric: '数据飙升卡',
   bullets: '三要点总结卡',
@@ -91,12 +89,30 @@ const BGM_LABELS = {
 } as const;
 
 const BUILTIN_VOICE_OPTIONS = ['Vivian', 'Serena', 'Dylan', 'Eric', 'Ryan', 'Aiden'];
+const AVATAR_BASE_MAX_SECONDS = 60;
+const AVATAR_BASE_MAX_MB = 128;
+const DEFAULT_LOCAL_AVATAR: LocalAvatarOptions = { enhance: true, shortenPauses: true, tempo: 1 };
+// 旧视频没有记录生成设置，沿用当时的经典口型和原声。
+const CLASSIC_LOCAL_AVATAR: LocalAvatarOptions = { enhance: false, shortenPauses: false, tempo: 1 };
+const LOCAL_AVATAR_TEMPOS = [0.9, 0.95, 1, 1.05, 1.1, 1.15, 1.2, 1.25];
 
 const AVATAR_MODEL_SHORT_LABELS: Record<ExplainerAvatarModel, string> = {
   local_musetalk: '本地 MuseTalk',
+  local_latentsync: '本地 LatentSync 1.6',
+  colab_latentsync: 'Colab · LatentSync 1.6',
   kling_avatar_v2_std: 'Kling v2',
   kling_avatar_v2_pro: 'Kling v2 Pro',
   omnihuman_v1_5: 'OmniHuman 1.5',
+};
+
+const LOCAL_LATENTSYNC_MODEL: ExplainerAvatarModelInfo = {
+  id: 'local_latentsync',
+  provider: 'local',
+  label: '本地 LatentSync 1.6 MLX',
+  endpoint: 'local/mlpupil/latentsync-1.6-mlx',
+  pricePerSecUsd: 0,
+  maxDurationSec: 60,
+  description: '在 Apple Silicon 上本地运行，需动态底片，单段原始配音最长 60 秒。',
 };
 
 const AVATAR_FALLBACK_MODELS: ExplainerAvatarStatus['models'] = [
@@ -107,7 +123,17 @@ const AVATAR_FALLBACK_MODELS: ExplainerAvatarStatus['models'] = [
     endpoint: 'local/mlx-community/MuseTalk-1.5-fp16',
     pricePerSecUsd: 0,
     maxDurationSec: 600,
-    description: '完全离线运行在 Apple Silicon，永久 $0 费用；支持静态人像照或 5~15 秒可复用真人底片视频。',
+    description: `在 Apple Silicon 上本地离线运行，支持静态人像照或最长 ${AVATAR_BASE_MAX_SECONDS} 秒的动态底片。`,
+  },
+  LOCAL_LATENTSYNC_MODEL,
+  {
+    id: 'colab_latentsync',
+    provider: 'colab',
+    label: 'LatentSync 1.6（Google Colab）',
+    endpoint: 'ByteDance/LatentSync-1.6',
+    pricePerSecUsd: 0,
+    maxDurationSec: 60,
+    description: '使用本人 Colab 的 GPU 对齐动态底片和配音，单段最长 60 秒。运行时消耗计算单元。',
   },
   {
     id: 'kling_avatar_v2_std',
@@ -138,6 +164,22 @@ const AVATAR_FALLBACK_MODELS: ExplainerAvatarStatus['models'] = [
   },
 ];
 
+function isColabReady(colab: ExplainerAvatarStatus['colab']): boolean {
+  return Boolean(colab?.available && (!colab.phase || colab.phase === 'ready'));
+}
+
+function localLatentSyncIssue(status: ExplainerAvatarStatus | null, checking: boolean) {
+  if (checking) return '正在检查本地 LatentSync…';
+  if (!status) return '暂时无法获取本地引擎状态，请检查服务连接。';
+  const runtime = status.local?.latentsync;
+  if (!runtime || !status.models?.some((model) => model.id === 'local_latentsync')) {
+    return '当前服务未提供本地 LatentSync 状态，请更新并重启服务端和执行引擎。';
+  }
+  if (runtime.available !== true) return runtime.reason || '本地 LatentSync 尚未就绪，请检查运行环境。';
+  if (runtime.cached !== true) return runtime.reason || '本机缺少 LatentSync 权重，请先准备模型。生成时不会自动下载。';
+  return '';
+}
+
 function isKeyPresenterVisual(seg: Pick<ExplainerSegment, 'id' | 'visualType'>): boolean {
   return (
     seg.visualType === 'talking_full' ||
@@ -148,13 +190,159 @@ function isKeyPresenterVisual(seg: Pick<ExplainerSegment, 'id' | 'visualType'>):
   );
 }
 
+function isSegmentVoiceSpeedStale(
+  seg: ExplainerSegment,
+  voiceProfile: { speedRatio?: number } | undefined,
+): boolean {
+  if (!voiceProfile || seg.voiceProvider !== 'volcengine' || !seg.recordingAsset) return false;
+  const target = typeof voiceProfile.speedRatio === 'number' ? voiceProfile.speedRatio : 1;
+  const actual = typeof seg.voiceSpeedRatio === 'number' ? seg.voiceSpeedRatio : 1;
+  return Math.abs(actual - target) > 0.001;
+}
+
+function sameLocalAvatarOptions(a: LocalAvatarOptions, b: LocalAvatarOptions, latentSync: boolean) {
+  return (latentSync || a.enhance === b.enhance) && a.shortenPauses === b.shortenPauses && a.tempo === b.tempo;
+}
+
+function describeLocalAvatar({ enhance, shortenPauses, tempo }: LocalAvatarOptions, latentSync: boolean) {
+  const mode = latentSync ? '512 px 口型' : enhance ? '增强 25 fps' : '经典 30 fps';
+  return `${mode} · ${shortenPauses ? '缩短停顿' : '保留停顿'} · 后期 ${tempo}×`;
+}
+
+function sourceAudioSeconds(seg: ExplainerSegment) {
+  return seg.sourceAudioDurationSec ?? seg.recordingDurationSec ?? 0;
+}
+
+function estimateSourceSeconds(segments: ExplainerSegment[]) {
+  return segments.reduce((sum, seg) => sum + (sourceAudioSeconds(seg) || 5), 0);
+}
+
+type VoiceDecision = 'resynthesize' | 'keep' | 'cancel';
+interface VoiceReview {
+  check: VoiceCheck;
+  segments: ExplainerSegment[];
+  engineNotice: string;
+  refreshSummary: string;
+  keepSummary: string;
+  refreshVideoCount: number;
+  choose: (decision: VoiceDecision) => void;
+}
+
+function VoiceReviewModal({ check, segments, engineNotice, refreshSummary, keepSummary, refreshVideoCount, choose }: VoiceReview) {
+  const count = check.mismatches.length;
+  const cloud = check.provider === 'volcengine';
+  const rows = segments.flatMap((seg, index) => {
+    const issue = check.mismatches.find(item => item.segId === seg.id);
+    return issue ? [{ seg, number: index + 1, reason: issue.reason }] : [];
+  });
+  return (
+    <Modal open centered footer={null} width="min(94vw, 580px)" onCancel={() => choose('cancel')}
+      title={`有 ${count} 段配音与当前设置不一致`}>
+      <div className="stack" style={{ marginTop: 14 }}>
+        <div>
+          当前声音模型为 <strong>{cloud ? '火山引擎' : '本地'} · {check.model}</strong>，合成语速为 <strong>{check.speedRatio}×</strong>。
+        </div>
+        <div style={{ maxHeight: '32vh', overflowY: 'auto' }}>
+          {rows.map(({ seg, number, reason }) => (
+            <div key={seg.id} className="row wrap" style={{ justifyContent: 'space-between', padding: '8px 0', borderTop: '1px solid var(--border)' }}>
+              <strong>{segments.length > 1 && `第 ${number} 段 · `}{seg.label}</strong>
+              <span className="muted small">{reason}</span>
+            </div>
+          ))}
+        </div>
+        <div className="stack tight small">
+          <div><strong>重配后生成</strong> · {refreshSummary}</div>
+          <div>只重配上面列出的音频{rows.some(({ seg }) => seg.recordingHasVideo) && '，并移除对应的旧出镜视频'}。{cloud && '这些段落的台词会发送到火山引擎，可能消耗配音额度。'}</div>
+          <div><strong>沿用原配音</strong> · {keepSummary}</div>
+          <div className="muted">{engineNotice}</div>
+        </div>
+        <div className="row wrap" style={{ justifyContent: 'flex-end' }}>
+          <button type="button" className="btn ghost" onClick={() => choose('cancel')}>取消</button>
+          <button type="button" className="btn" onClick={() => choose('keep')}>沿用原配音生成 {segments.length} 段</button>
+          <button type="button" className="btn primary" onClick={() => choose('resynthesize')}>
+            {refreshVideoCount === count ? `只重配并生成这 ${count} 段` : `重配 ${count} 段并生成 ${refreshVideoCount} 段`}
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+function LocalAvatarControls({
+  latentSync,
+  options,
+  onChange,
+  disabled,
+}: {
+  latentSync: boolean;
+  options: LocalAvatarOptions;
+  onChange: (options: LocalAvatarOptions) => void;
+  disabled: boolean;
+}) {
+  return (
+    <fieldset className="explainer-local-avatar stack tight" disabled={disabled} aria-label="本地口型与配音节奏">
+      <div className="row wrap">
+        {!latentSync && (
+          <label className="check-opt small">
+            <input
+              type="checkbox"
+              checked={options.enhance}
+              onChange={(e) => onChange({ ...options, enhance: e.target.checked })}
+            />
+            增强口型
+          </label>
+        )}
+        <label className="check-opt small">
+          <input
+            type="checkbox"
+            checked={options.shortenPauses}
+            onChange={(e) => onChange({ ...options, shortenPauses: e.target.checked })}
+          />
+          缩短停顿
+        </label>
+        <label className="row small">
+          配音后期变速
+          <select
+            className="ctrl-compact explainer-num"
+            value={options.tempo}
+            onChange={(e) => onChange({ ...options, tempo: Number(e.target.value) })}
+          >
+            {!LOCAL_AVATAR_TEMPOS.includes(options.tempo) && (
+              <option value={options.tempo}>{options.tempo}×</option>
+            )}
+            {LOCAL_AVATAR_TEMPOS.map((tempo) => (
+              <option key={tempo} value={tempo}>{tempo}×{tempo === 1 ? ' 原速' : ''}</option>
+            ))}
+          </select>
+        </label>
+        <button
+          type="button"
+          className="btn small ghost"
+          disabled={sameLocalAvatarOptions(options, CLASSIC_LOCAL_AVATAR, latentSync)}
+          onClick={() => onChange(latentSync ? { ...CLASSIC_LOCAL_AVATAR, enhance: options.enhance } : CLASSIC_LOCAL_AVATAR)}
+        >
+          {latentSync ? '恢复原声' : '恢复经典口型与原声'}
+        </button>
+      </div>
+      <div className="field-help">
+        {latentSync
+          ? <p>本机以 512 × 512 像素处理人脸，仅支持动态底片。首次渲染较慢，建议先试一段短配音。</p>
+          : <p>增强口型适合自然闭口的安静底片，优化停顿时的闭口和嘴周融合。开启保留原生 25 fps，关闭使用经典 30 fps。</p>}
+        <p>每次从原始 WAV 处理一次，保留音调和原文件。后期倍速独立于火山合成语速，会叠加在已有配音上。</p>
+      </div>
+    </fieldset>
+  );
+}
+
 function AvatarCameraModal({
   uploading,
+  videoOnly,
   onCapturePhoto,
   onCaptureVideo,
   onClose,
 }: {
   uploading: boolean;
+  videoOnly: boolean;
   onCapturePhoto: (blob: Blob) => Promise<void>;
   onCaptureVideo: (blob: Blob, saveDefault: boolean) => Promise<void>;
   onClose: () => void;
@@ -166,7 +354,8 @@ function AvatarCameraModal({
   const countdownTimerRef = useRef<number | null>(null);
   const elapsedTimerRef = useRef<number | null>(null);
 
-  const [camMode, setCamMode] = useState<'video' | 'photo'>('video');
+  const [selectedMode, setCamMode] = useState<'video' | 'photo'>('video');
+  const camMode = videoOnly ? 'video' : selectedMode;
   const [phase, setPhase] = useState<'ready' | 'countdown' | 'recording' | 'review'>('ready');
   const [countdown, setCountdown] = useState(3);
   const [elapsed, setElapsed] = useState(0);
@@ -217,7 +406,7 @@ function AvatarCameraModal({
       return '';
     });
     if (!navigator.mediaDevices?.getUserMedia) {
-      setCamError('当前浏览器不支持摄像头访问，请改用「上传底片视频」或「上传人像照」。');
+      setCamError('当前浏览器不支持摄像头访问，请改用文件上传。');
       return;
     }
     try {
@@ -314,8 +503,8 @@ function AvatarCameraModal({
     const startedAt = Date.now();
     elapsedTimerRef.current = window.setInterval(() => {
       const sec = Math.floor((Date.now() - startedAt) / 1000);
-      setElapsed(sec);
-      if (sec >= 15) {
+      setElapsed(Math.min(sec, AVATAR_BASE_MAX_SECONDS));
+      if (sec >= AVATAR_BASE_MAX_SECONDS) {
         stopVideoRecording();
       }
     }, 250);
@@ -357,8 +546,8 @@ function AvatarCameraModal({
     <div className="explainer-avatar-cam card stack tight">
       <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
         <div className="row wrap" style={{ gap: 8 }}>
-          <strong>{camMode === 'video' ? '录制 5~15 秒可复用真人底片（无需说话）' : '拍摄 16:9 数字分身人像照'}</strong>
-          <div className="seg">
+          <strong>{camMode === 'video' ? `录制真人底片（最长 ${AVATAR_BASE_MAX_SECONDS} 秒，可提前停止）` : '拍摄 16:9 数字分身人像照'}</strong>
+          {!videoOnly && <div className="seg">
             <button
               type="button"
               className={camMode === 'video' ? 'on' : ''}
@@ -381,7 +570,7 @@ function AvatarCameraModal({
             >
               拍一张人像照
             </button>
-          </div>
+          </div>}
         </div>
         <button type="button" className="btn small ghost" disabled={uploading} onClick={onClose}>
           关闭
@@ -389,7 +578,7 @@ function AvatarCameraModal({
       </div>
       <span className="muted small">
         {camMode === 'video'
-          ? '保持半身入镜（脸占画面约 1/3、下巴与屏幕底边留足空间），自然闭口微笑/眨眼/轻点头，不要张嘴说话或大笑，录 8~12 秒效果最接近真人实拍。'
+          ? '正对镜头，保持半身入镜，脸占画面约 1/3，下巴下方留出空间。自然闭口，偶尔眨眼或轻点头，无需说话。'
           : '正对镜头半身坐姿（脸占画面约 1/3）、面部光线均匀、头顶与下巴留出空间，口型和头部比例最好。'}
       </span>
       {camError ? (
@@ -420,7 +609,7 @@ function AvatarCameraModal({
           {phase === 'recording' && (
             <div className="explainer-rec-badge">
               <span className="pulse" />
-              <span>底片录制中 {String(elapsed).padStart(2, '0')}s / 15s</span>
+              <span>底片录制中 {String(elapsed).padStart(2, '0')}s / {AVATAR_BASE_MAX_SECONDS}s</span>
             </div>
           )}
         </div>
@@ -1259,8 +1448,52 @@ function ExplainerList({ draftId }: { draftId?: string }) {
   );
 }
 
+function FilePickerButton({
+  accept,
+  disabled,
+  disabledReason,
+  className = 'btn small',
+  children,
+  onFile,
+}: {
+  accept: string;
+  disabled?: boolean;
+  disabledReason?: string;
+  className?: string;
+  children: ReactNode;
+  onFile: (file: File) => void;
+}) {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  return (
+    <>
+      <button
+        type="button"
+        className={className}
+        disabled={disabled}
+        title={disabled ? disabledReason : undefined}
+        onClick={() => inputRef.current?.click()}
+      >
+        {children}
+      </button>
+      <input
+        ref={inputRef}
+        type="file"
+        accept={accept}
+        hidden
+        disabled={disabled}
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.currentTarget.value = '';
+          if (file) onFile(file);
+        }}
+      />
+    </>
+  );
+}
+
 function ExplainerWorkspace({ id }: { id: string }) {
   const toast = useToast();
+  const { refresh: refreshJobs } = useJobs();
   const confirmAction = useConfirmAction();
   const voices = useAsync(api.voices, []);
   const characters = useAsync(api.characters, []);
@@ -1272,29 +1505,44 @@ function ExplainerWorkspace({ id }: { id: string }) {
   const [personalTakeInput, setPersonalTakeInput] = useState('');
   const [recordingSegId, setRecordingSegId] = useState<string | null>(null);
   const [mediaVersion, setMediaVersion] = useState(0);
+  const [dragOverSegId, setDragOverSegId] = useState<string | null>(null);
+  const [previewMedia, setPreviewMedia] = useState<{
+    title: string;
+    url: string;
+    kind: 'video' | 'image';
+    segId?: string;
+    slot?: 'broll' | 'recording' | 'avatar-base';
+  } | null>(null);
   const [chatcutStatus, setChatcutStatus] = useState<ChatCutStatus | null>(null);
   const [packSummary, setPackSummary] = useState<ExplainerPackSummary | null>(null);
   const [chatcutSyncResult, setChatcutSyncResult] = useState<ChatCutSendResult | null>(null);
 
-  const [volcStatus, setVolcStatus] = useState<VolcengineVoiceStatus | null>(null);
-  const [volcOpen, setVolcOpen] = useState(false);
-  const [volcAppId, setVolcAppId] = useState('');
-  const [volcAccessToken, setVolcAccessToken] = useState('');
-  const [volcCluster, setVolcCluster] = useState('volcano_icl');
-  const [volcSpeakerId, setVolcSpeakerId] = useState('');
-  const [synthStrategy, setSynthStrategy] = useState<SynthesizeVoiceStrategy>('local_first');
+  const [modelView, setModelView] = useState<ModelSettingsView | null>(null);
   const [synthOverwrite, setSynthOverwrite] = useState(false);
   const [synthResults, setSynthResults] = useState<SynthesizeVoiceItemResult[] | null>(null);
+  const [synthJobId, setSynthJobId] = useState<string | null>(null);
   const [busyNotice, setBusyNotice] = useState('');
 
   const [avatarStatus, setAvatarStatus] = useState<ExplainerAvatarStatus | null>(null);
   const [avatarScope, setAvatarScope] = useState<ExplainerAvatarScope>('key_presenter');
   const [avatarModel, setAvatarModel] = useState<ExplainerAvatarModel>('local_musetalk');
+  const [localAvatarOptions, setLocalAvatarOptions] = useState<LocalAvatarOptions>(DEFAULT_LOCAL_AVATAR);
+  const isColabAvatarSelected = avatarModel === 'colab_latentsync';
+  const isLocalLatentSyncSelected = avatarModel === 'local_latentsync';
+  const isLocalAvatarSelected = avatarModel === 'local_musetalk' || isLocalLatentSyncSelected;
+  const usesLatentSync = isLocalLatentSyncSelected || isColabAvatarSelected;
+  const [checkingAvatarStatus, setCheckingAvatarStatus] = useState(false);
+  const [colabCheckFailed, setColabCheckFailed] = useState(false);
+  const [avatarRefresh, setAvatarRefresh] = useState(0);
+  const refreshAvatarStatus = () => setAvatarRefresh((v) => v + 1);
   const [avatarPrompt, setAvatarPrompt] = useState('');
   const [avatarOverwrite, setAvatarOverwrite] = useState(false);
   const [avatarCameraOpen, setAvatarCameraOpen] = useState(false);
+  const [avatarUploadError, setAvatarUploadError] = useState('');
+  const [voiceReview, setVoiceReview] = useState<VoiceReview | null>(null);
   const [avatarCharId, setAvatarCharId] = useState('');
   const [avatarResults, setAvatarResults] = useState<GenerateAvatarItemResult[] | null>(null);
+  const [avatarJobId, setAvatarJobId] = useState<string | null>(null);
 
   const loadChatCutStatus = useCallback(async () => {
     try {
@@ -1305,23 +1553,11 @@ function ExplainerWorkspace({ id }: { id: string }) {
     }
   }, []);
 
-  const loadVolcStatus = useCallback(async () => {
+  const loadVoiceModel = useCallback(async () => {
     try {
-      const st = await explainerApi.volcengineVoiceStatus();
-      setVolcStatus(st);
-      if (st.cluster) setVolcCluster(st.cluster);
-      if (st.speakerId) setVolcSpeakerId(st.speakerId);
+      setModelView(await modelApi.get());
     } catch {
-      setVolcStatus(null);
-    }
-  }, []);
-
-  const loadAvatarStatus = useCallback(async () => {
-    try {
-      const st = await explainerApi.avatarStatus();
-      setAvatarStatus(st);
-    } catch {
-      setAvatarStatus(null);
+      setModelView(null);
     }
   }, []);
 
@@ -1333,7 +1569,8 @@ function ExplainerWorkspace({ id }: { id: string }) {
       setPersonalTakeInput(res.project.personalTake || '');
       if (res.project.avatarModel) setAvatarModel(res.project.avatarModel);
       else setAvatarModel('local_musetalk');
-      if (res.project.avatarPrompt !== undefined) setAvatarPrompt(res.project.avatarPrompt || '');
+      setLocalAvatarOptions(res.project.localAvatarOptions ?? DEFAULT_LOCAL_AVATAR);
+      setAvatarPrompt(res.project.avatarPrompt || '');
       if (res.project.avatarCharacterId) setAvatarCharId(res.project.avatarCharacterId);
       setLoadError('');
     } catch (err) {
@@ -1344,11 +1581,61 @@ function ExplainerWorkspace({ id }: { id: string }) {
   useEffect(() => {
     void loadDetail();
     void loadChatCutStatus();
-    void loadVolcStatus();
-    void loadAvatarStatus();
-  }, [loadDetail, loadChatCutStatus, loadVolcStatus, loadAvatarStatus]);
+    void loadVoiceModel();
+  }, [loadDetail, loadChatCutStatus, loadVoiceModel]);
 
   const isComposing = Boolean(renderTask && (renderTask.status === 'queued' || renderTask.status === 'running'));
+  const actionDisabled = Boolean(busy) || isComposing;
+  const actionDisabledReason = isComposing
+    ? '合片进行中，完成后即可替换'
+    : busy
+      ? '当前有正在执行的任务，请稍候'
+      : undefined;
+
+  useEffect(() => {
+    if (!previewMedia) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPreviewMedia(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [previewMedia]);
+  const colab = avatarStatus?.colab;
+  const colabReady = isColabReady(colab);
+  const pauseColabChecks = isColabAvatarSelected && !colabReady && (Boolean(busy) || isComposing);
+
+  useEffect(() => {
+    if (project?.id !== id || pauseColabChecks) return;
+    const controller = new AbortController();
+    let timer: number | undefined;
+
+    async function check() {
+      if (isColabAvatarSelected && document.hidden) {
+        document.addEventListener('visibilitychange', check, { once: true });
+        return;
+      }
+      setCheckingAvatarStatus(true);
+      const status = await explainerApi.avatarStatus(isColabAvatarSelected, controller.signal).catch(() => null);
+      if (controller.signal.aborted) return;
+      setCheckingAvatarStatus(false);
+      setAvatarStatus(status);
+      setColabCheckFailed(isColabAvatarSelected && !status?.colab);
+      if (!isColabAvatarSelected || isColabReady(status?.colab)) return;
+
+      // 等本次检查完成后再计时，避免 CLI 连接慢时多个请求同时探测同一会话。
+      const phase = status?.colab?.phase;
+      const delay = phase === 'starting' ? 10_000 : phase === 'offline' ? 20_000 : 45_000;
+      timer = window.setTimeout(check, delay);
+    }
+
+    void check();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', check);
+    };
+  }, [project?.id, id, isColabAvatarSelected, isLocalLatentSyncSelected, pauseColabChecks, avatarRefresh]);
+
   useEffect(() => {
     if (!isComposing) return;
     const timer = window.setInterval(() => {
@@ -1385,6 +1672,10 @@ function ExplainerWorkspace({ id }: { id: string }) {
     });
   }, [project?.segments, avatarScope, avatarOverwrite]);
 
+  const activeVoiceProfile = modelView?.active.voice
+    ? modelView.profiles.find((p) => p.id === modelView.active.voice && p.kind === 'voice')
+    : undefined;
+
   if (loadError) return <ErrorBox error={loadError} onRetry={() => void loadDetail()} />;
   if (!project) return <Loading />;
 
@@ -1397,11 +1688,13 @@ function ExplainerWorkspace({ id }: { id: string }) {
     ? voices.data?.find((v) => v.id === activeProject.voiceId)
     : undefined;
   const unrecordedCount = activeProject.segments.filter((s) => !s.recordingAsset).length;
+  const staleVoiceSegs = activeProject.segments.filter((s) => isSegmentVoiceSpeedStale(s, activeVoiceProfile));
 
-  async function saveChanges(next: ExplainerProject, silent = false, manageBusy = true) {
+  async function saveChanges(next: ExplainerProject, silent = false, manageBusy = true, expectedUpdatedAt?: string) {
     if (manageBusy) setBusy('save');
     try {
       const saved = await explainerApi.update(activeProject.id, {
+        expectedUpdatedAt,
         title: next.title,
         topic: next.topic,
         mode: next.mode,
@@ -1411,8 +1704,9 @@ function ExplainerWorkspace({ id }: { id: string }) {
         targetDuration: next.targetDuration,
         voiceId: next.voiceId || '',
         builtinVoice: next.builtinVoice,
-        avatarModel: next.avatarModel,
-        avatarPrompt: next.avatarPrompt,
+        avatarModel,
+        avatarPrompt: avatarPrompt.trim(),
+        ...(isLocalAvatarSelected && { localAvatarOptions }),
         trimSilence: next.trimSilence,
         coverTitle: next.coverTitle,
         coverSubtitle: next.coverSubtitle,
@@ -1483,67 +1777,35 @@ function ExplainerWorkspace({ id }: { id: string }) {
     }
   }
 
-  async function handleSaveVolcengine(e: FormEvent) {
-    e.preventDefault();
-    if (!volcAppId.trim() || !volcAccessToken.trim() || !volcSpeakerId.trim()) {
-      toast('请填写完整的 AppID、Access Token 和 Speaker ID', 'fail');
-      return;
-    }
-    setBusy('volc-save');
-    try {
-      const st = await explainerApi.saveVolcengineVoice({
-        appId: volcAppId.trim(),
-        accessToken: volcAccessToken.trim(),
-        cluster: volcCluster.trim() || 'volcano_icl',
-        speakerId: volcSpeakerId.trim(),
-      });
-      setVolcStatus(st);
-      setVolcAppId('');
-      setVolcAccessToken('');
-      setVolcOpen(false);
-      toast('火山引擎声音复刻配置已加密保存至本机 Server', 'ok');
-    } catch (err) {
-      toast((err as Error).message, 'fail');
-    } finally {
-      setBusy('');
-    }
-  }
-
-  async function handleDeleteVolcengine() {
-    if (!(await confirmAction('清除本机 Server 中保存的火山引擎声音复刻配置？'))) return;
-    setBusy('volc-del');
-    try {
-      const st = await explainerApi.deleteVolcengineVoice();
-      setVolcStatus(st);
-      setVolcAppId('');
-      setVolcAccessToken('');
-      toast('已清除火山引擎配置', 'ok');
-    } catch (err) {
-      toast((err as Error).message, 'fail');
-    } finally {
-      setBusy('');
-    }
-  }
-
-  async function handleSynthesizeVoice() {
+  async function handleSynthesizeVoice(singleSegIds?: string[]) {
+    const single = Boolean(singleSegIds?.length);
     setBusy('synth');
     setBusyNotice('正在保存当前音色与台词配置…');
-    toast('已开始逐段合成配音（首次加载本地模型约需 20~60 秒），请勿刷新页面', 'info');
+    toast(
+      activeVoiceProfile
+        ? `已开始使用「${activeVoiceProfile.name}」合成配音，请勿刷新页面`
+        : '已开始逐段合成配音（首次加载本地模型约需 20~60 秒），请勿刷新页面',
+      'info',
+    );
     try {
       const saved = await saveChanges(activeProject, true, false);
       if (!saved) return;
 
-      const targets = synthOverwrite
-        ? saved.segments
-        : saved.segments.filter((s) => !s.recordingAsset);
+      const targets = single
+        ? saved.segments.filter((s) => singleSegIds!.includes(s.id))
+        : synthOverwrite
+          ? saved.segments
+          : saved.segments.filter((s) => !s.recordingAsset);
       if (!targets.length) {
-        toast('全部段落已有录制或配音；如需重配请勾选“重新合成已配音段落”', 'info');
+        toast(single ? '未找到对应段落' : '全部段落已有录制或配音；如需重配请勾选“重新合成已配音段落”', 'info');
         return;
       }
 
       const acc: SynthesizeVoiceItemResult[] = [];
       let latestProj = saved;
+      let currentJobId: string | undefined;
       setSynthResults([]);
+      setSynthJobId(null);
 
       for (let i = 0; i < targets.length; i += 1) {
         const seg = targets[i];
@@ -1551,9 +1813,17 @@ function ExplainerWorkspace({ id }: { id: string }) {
         try {
           const res = await explainerApi.synthesizeVoice(activeProject.id, {
             segIds: [seg.id],
-            strategy: synthStrategy,
-            overwrite: synthOverwrite,
+            overwrite: single || synthOverwrite,
+            ...(currentJobId && { jobId: currentJobId }),
+            jobIndex: i + 1,
+            jobTotal: targets.length,
+            finalizeJob: i === targets.length - 1,
+            priorFailed: acc.some((r) => r.status === 'failed'),
           });
+          if (res.jobId) {
+            currentJobId = res.jobId;
+            setSynthJobId(res.jobId);
+          }
           latestProj = res.project;
           setProject(res.project);
           setMediaVersion((v) => v + 1);
@@ -1565,20 +1835,30 @@ function ExplainerWorkspace({ id }: { id: string }) {
           acc.push({ segId: seg.id, status: 'failed', message: msg });
           setSynthResults([...acc]);
           if (msg.includes('HTTP 404') || msg.includes('引擎未加载')) {
-            toast(msg, 'fail');
+            toast(msg, 'fail', currentJobId ? href('jobs', currentJobId) : undefined);
             break;
           }
         }
       }
 
       setProject(latestProj);
+      refreshJobs();
       const okCount = acc.filter((r) => r.status === 'ok').length;
       const failCount = acc.filter((r) => r.status === 'failed').length;
       const skipCount = acc.filter((r) => r.status === 'skipped').length;
+      const jobLink = currentJobId ? href('jobs', currentJobId) : undefined;
       if (failCount > 0 && okCount === 0) {
-        toast(`声音合成失败 ${failCount} 段：${acc.find((r) => r.status === 'failed')?.message || '请检查本地 TTS 或火山引擎配置'}`, 'fail');
+        toast(
+          `声音合成失败 ${failCount} 段：${acc.find((r) => r.status === 'failed')?.message || '请检查本地 TTS 或火山引擎配置'}`,
+          'fail',
+          jobLink,
+        );
       } else {
-        toast(`配音合成完成：成功 ${okCount} 段，跳过 ${skipCount} 段${failCount ? `，失败 ${failCount} 段` : ''}`, okCount > 0 ? 'ok' : 'info');
+        toast(
+          `配音合成完成：成功 ${okCount} 段，跳过 ${skipCount} 段${failCount ? `，失败 ${failCount} 段` : ''}`,
+          okCount > 0 ? 'ok' : 'info',
+          jobLink,
+        );
       }
     } catch (err) {
       toast((err as Error).message, 'fail');
@@ -1614,7 +1894,13 @@ function ExplainerWorkspace({ id }: { id: string }) {
     try {
       const res = await explainerApi.uploadBroll(activeProject.id, segId, file);
       setProject(res.project);
+      const nextUrl = `${explainerApi.mediaUrl(activeProject.id, res.uploaded.asset)}?v=${mediaVersion + 1}&t=${Date.now()}`;
       setMediaVersion((v) => v + 1);
+      setPreviewMedia((curr) =>
+        curr && curr.segId === segId && curr.slot === 'broll'
+          ? { ...curr, kind: res.uploaded.kind, url: nextUrl }
+          : curr,
+      );
       toast('演示 / 录屏素材已上传', 'ok');
     } catch (err) {
       toast((err as Error).message, 'fail');
@@ -1628,6 +1914,8 @@ function ExplainerWorkspace({ id }: { id: string }) {
     try {
       const res = await explainerApi.deleteMedia(activeProject.id, segId, slot);
       setProject(res.project);
+      setMediaVersion((v) => v + 1);
+      setPreviewMedia((curr) => (curr && curr.segId === segId && curr.slot === slot ? null : curr));
       toast(slot === 'recording' ? '已清除本段录制/配音' : '已清除演示/录屏素材', 'ok');
     } catch (err) {
       toast((err as Error).message, 'fail');
@@ -1636,22 +1924,44 @@ function ExplainerWorkspace({ id }: { id: string }) {
     }
   }
 
-  const avatarModelsList = avatarStatus?.models?.length ? avatarStatus.models : AVATAR_FALLBACK_MODELS;
+  const models = avatarStatus?.models?.length ? avatarStatus.models : AVATAR_FALLBACK_MODELS;
+  // 旧服务也显示此选项和未就绪原因，避免选中它时下拉框错误显示 MuseTalk。
+  const avatarModelsList = models.some((model) => model.id === 'local_latentsync') ? models : [...models, LOCAL_LATENTSYNC_MODEL];
   const localModelsList = avatarModelsList.filter((m) => m.provider === 'local');
+  const colabModelsList = avatarModelsList.filter((m) => m.provider === 'colab');
   const cloudModelsList = avatarModelsList.filter((m) => m.provider === 'cloud');
   const activeAvatarModelSpec = avatarModelsList.find((m) => m.id === avatarModel) ?? avatarModelsList[0];
-  const isLocalAvatarSelected = avatarModel === 'local_musetalk';
+  const isFalAvatarSelected = !isLocalAvatarSelected && !isColabAvatarSelected;
   const hasAnyAvatarSource = Boolean(activeProject.avatarBaseVideoAsset || activeProject.avatarImageAsset);
-  const avatarEngineReady = isLocalAvatarSelected
-    ? Boolean(avatarStatus?.local?.available)
-    : Boolean(avatarStatus?.configured);
-  const avatarSourceReady = isLocalAvatarSelected
-    ? hasAnyAvatarSource
-    : Boolean(activeProject.avatarImageAsset);
-  const hasGlobalDefaultAvatar = Boolean(
-    avatarStatus?.local?.hasDefaultBaseVideo || avatarStatus?.local?.hasDefaultPortrait,
+  const colabStatusText = colab?.reason || (
+    colabReady ? 'Colab 已连接，LatentSync 1.6 可以生成。'
+      : colab?.phase === 'starting' ? 'Colab 已连接，LatentSync 1.6 正在初始化。'
+      : colab?.phase === 'offline' ? '未找到 Colab 会话。'
+      : colabCheckFailed || colab ? '暂时无法确认 LatentSync 状态，请检查服务连接。'
+      : '正在检查 Colab 连接…'
   );
-  const avatarEstimateSec = avatarCandidates.reduce((sum, s) => sum + Math.max(1, s.recordingDurationSec || 5), 0);
+  const latentSyncIssue = isLocalLatentSyncSelected ? localLatentSyncIssue(avatarStatus, checkingAvatarStatus) : '';
+  const avatarEngineReady = isLocalLatentSyncSelected
+    ? !latentSyncIssue
+    : isLocalAvatarSelected
+      ? Boolean(avatarStatus?.local?.available)
+      : isColabAvatarSelected ? colabReady && !checkingAvatarStatus : Boolean(avatarStatus?.configured);
+  const avatarEngineIssue = avatarEngineReady ? '' : latentSyncIssue || (isLocalAvatarSelected
+    ? avatarStatus?.local?.reason || '本机未检测到可用 MLX 环境，可改选其他引擎'
+    : isColabAvatarSelected
+      ? colabStatusText
+      : '尚未配置 fal.ai 视频密钥，可使用本地 MuseTalk，或去「模型管理」添加 fal 密钥');
+  const avatarSourceReady = usesLatentSync
+    ? Boolean(activeProject.avatarBaseVideoAsset)
+    : isLocalAvatarSelected ? hasAnyAvatarSource : Boolean(activeProject.avatarImageAsset);
+  const missingAvatarSource = usesLatentSync
+    ? 'LatentSync 需要动态底片，请录制或上传底片视频。'
+    : isLocalAvatarSelected
+      ? '请先在「数字分身出镜栏」录制动态底片或上传人像照'
+      : '云端数字人需要静态人像照，请先上传人像照或拍照';
+  const hasGlobalDefaultAvatar = avatarStatus?.local?.hasDefaultBaseVideo ||
+    (!usesLatentSync && avatarStatus?.local?.hasDefaultPortrait);
+  const avatarEstimateSec = estimateSourceSeconds(avatarCandidates);
   const avatarEstimateUsd = avatarEstimateSec * (activeAvatarModelSpec?.pricePerSecUsd ?? 0);
   const avatarImageUrl = activeProject.avatarImageAsset
     ? `${explainerApi.mediaUrl(activeProject.id, activeProject.avatarImageAsset)}?v=${mediaVersion}`
@@ -1678,20 +1988,31 @@ function ExplainerWorkspace({ id }: { id: string }) {
   }
 
   async function handleUploadAvatarBaseVideo(blob: Blob, saveDefault = true) {
+    function showError(message: string) {
+      setAvatarUploadError(message);
+      if (avatarCameraOpen) toast(message, 'fail');
+    }
+    if (blob.size > AVATAR_BASE_MAX_MB * 1024 * 1024) {
+      showError(`文件大小为 ${(blob.size / 1024 / 1024).toFixed(1)} MB，超过 ${AVATAR_BASE_MAX_MB} MB 上限。请压缩后重新上传。`);
+      return;
+    }
+    setAvatarUploadError('');
     setBusy('avatar-vid');
-    setBusyNotice('正在检测人脸、标准化 25fps 底片并保存（约 3~10 秒）…');
+    setBusyNotice('正在上传底片、转换为 25 fps 并检测人脸…');
     try {
       const res = await explainerApi.uploadAvatarBaseVideo(activeProject.id, blob, saveDefault);
       setProject(res.project);
+      const nextUrl = `${explainerApi.mediaUrl(activeProject.id, res.uploaded.asset)}?v=${mediaVersion + 1}&t=${Date.now()}`;
       setMediaVersion((v) => v + 1);
+      setPreviewMedia((curr) => (curr && curr.slot === 'avatar-base' ? { ...curr, url: nextUrl } : curr));
       setAvatarCameraOpen(false);
-      await loadAvatarStatus();
+      refreshAvatarStatus();
       toast(
         `动态底片已保存（${res.uploaded.durationSec}s · ${res.uploaded.width}×${res.uploaded.height}）${saveDefault ? '，并设为全局默认' : ''}`,
         'ok',
       );
     } catch (err) {
-      toast((err as Error).message, 'fail');
+      showError((err as Error).message);
     } finally {
       setBusy('');
       setBusyNotice('');
@@ -1702,7 +2023,10 @@ function ExplainerWorkspace({ id }: { id: string }) {
     setBusy('avatar-vid-del');
     try {
       const res = await explainerApi.deleteAvatarBaseVideo(activeProject.id);
+      setAvatarUploadError('');
       setProject(res.project);
+      setMediaVersion((v) => v + 1);
+      setPreviewMedia((curr) => (curr && curr.slot === 'avatar-base' ? null : curr));
       toast('已移除当前动态底片视频', 'ok');
     } catch (err) {
       toast((err as Error).message, 'fail');
@@ -1715,7 +2039,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
     setBusy('avatar-def-save');
     try {
       await explainerApi.saveDefaultAvatar(activeProject.id);
-      await loadAvatarStatus();
+      refreshAvatarStatus();
       toast('已设为我的全局默认分身，以后每期新建项目可一键套用', 'ok');
     } catch (err) {
       toast((err as Error).message, 'fail');
@@ -1729,6 +2053,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
     setBusyNotice('正在套用你的全局默认分身…');
     try {
       const res = await explainerApi.applyDefaultAvatar(activeProject.id);
+      setAvatarUploadError('');
       setProject(res.project);
       setMediaVersion((v) => v + 1);
       toast(
@@ -1780,117 +2105,188 @@ function ExplainerWorkspace({ id }: { id: string }) {
 
   async function handleGenerateAvatar(singleSegIds?: string[]) {
     if (!avatarSourceReady) {
-      toast(
-        isLocalAvatarSelected
-          ? '请先在「数字分身出镜栏」录制动态底片或上传人像照'
-          : '云端数字人需要静态人像照，请先上传人像照或拍照',
-        'fail',
-      );
+      toast(missingAvatarSource, 'fail');
       return;
     }
-    if (isLocalAvatarSelected) {
-      if (avatarStatus && !avatarStatus.local.available) {
-        toast(avatarStatus.local.reason || '本机未检测到可用 MLX 环境，可改选右侧云端备选模型', 'fail');
-        return;
-      }
-    } else if (!avatarStatus?.configured) {
-      toast('尚未配置 fal.ai 视频密钥，可默认使用免费「本地 MuseTalk」，或去「模型管理」添加 fal 密钥', 'fail');
+    if (!avatarEngineReady) {
+      toast(avatarEngineIssue, 'fail');
       return;
     }
 
-    const targetSegs = singleSegIds?.length
+    const initialTargetSegs = singleSegIds?.length
       ? activeProject.segments.filter((s) => singleSegIds.includes(s.id))
       : avatarCandidates;
-    if (!targetSegs.length) {
+    if (!initialTargetSegs.length) {
       toast('当前筛选范围内没有需要生成的段落（请先合成音频，或勾选「重新生成已有出镜视频的段落」）', 'info');
       return;
     }
-    const noAudioSeg = targetSegs.find((s) => !s.recordingAsset);
+    const noAudioSeg = initialTargetSegs.find((s) => !s.recordingAsset);
     if (noAudioSeg) {
       toast(`段落「${noAudioSeg.label}」还没有音频，请先合成声音后再生成数字分身`, 'fail');
       return;
     }
-    const totalSec = targetSegs.reduce((sum, s) => sum + Math.max(1, s.recordingDurationSec || 5), 0);
-    if (isLocalAvatarSelected) {
-      if (
-        avatarStatus?.local &&
-        !avatarStatus.local.cached &&
-        !(await confirmAction(
-          `首次使用免费「本地 MuseTalk 1.5」将自动从 HuggingFace 下载约 1.8GB 模型权重（之后永久离线 $0 免费，共处理 ${targetSegs.length} 段 / ${totalSec.toFixed(1)}s），确认开始？`,
-        ))
-      ) {
-        return;
-      }
-    } else {
-      const estUsd = totalSec * (activeAvatarModelSpec?.pricePerSecUsd ?? 0.056);
-      if (
-        !(await confirmAction(
-          `将调用云端「${activeAvatarModelSpec.label}」生成 ${targetSegs.length} 段数字分身口播视频（约 ${totalSec.toFixed(1)} 秒音频，预估费用约 $${estUsd.toFixed(2)}），确认开始？`,
-        ))
-      ) {
-        return;
-      }
-    }
 
+    const batchLocalOptions = isLocalAvatarSelected ? { ...localAvatarOptions } : undefined;
     setBusy('avatar-gen');
-    setBusyNotice(`正在保存设置并准备生成 ${targetSegs.length} 段数字分身…`);
+    setBusyNotice('正在逐段检查配音模型和语速…');
     try {
-      const saved = await saveChanges(
-        {
-          ...activeProject,
-          avatarModel,
-          avatarPrompt: avatarPrompt.trim() || undefined,
-        },
-        true,
-        false,
-      );
+      // 先检查整个选择范围，再按用户的决定确定实际要生成的视频。
+      const check = await explainerApi.checkVoice(activeProject, initialTargetSegs.map(seg => seg.id));
+      void loadVoiceModel();
+      const original = planAvatarBatch(initialTargetSegs);
+      const refresh = planAvatarBatch(initialTargetSegs, check.mismatches);
+      const describeBatch = (batch: ReturnType<typeof planAvatarBatch>) => {
+        const duration = estimateSourceSeconds(batch.videos);
+        const replaced = batch.videos.filter(seg => seg.recordingHasVideo).length;
+        const added = batch.videos.length - replaced;
+        const actions = [
+          replaced && `重做 ${replaced} 段`,
+          added && `新生成 ${added} 段`,
+          batch.preservedCount && `保留 ${batch.preservedCount} 段已有视频`,
+        ].filter(Boolean).join('，');
+        const fee = isFalAvatarSelected
+          ? `，视频费用约 $${(duration * (activeAvatarModelSpec?.pricePerSecUsd ?? 0.056)).toFixed(2)}` : '';
+        return `${actions}。待生成视频的当前配音共约 ${duration.toFixed(1)} 秒${fee}。`;
+      };
+      let engineNotice = '';
+      if (isColabAvatarSelected) {
+        engineNotice = '将动态底片和待生成视频的配音上传至你本人的 Google Colab，使用 LatentSync 1.6，运行时消耗计算单元。' +
+          '仅限合规且已获授权的素材，禁止制作深度伪造（deepfake）或冒充他人。';
+      } else if (batchLocalOptions) {
+        const needsDownload = !isLocalLatentSyncSelected && !avatarStatus?.local?.cached;
+        if (needsDownload || initialTargetSegs.some(seg => seg.recordingHasVideo) || check.mismatches.length ||
+            (isLocalLatentSyncSelected && initialTargetSegs.length > 1)) {
+          engineNotice = `${AVATAR_MODEL_SHORT_LABELS[avatarModel]} · ${describeLocalAvatar(batchLocalOptions, isLocalLatentSyncSelected)}。` +
+            (isLocalLatentSyncSelected ? '本地渲染较慢，建议先生成一段查看效果。' : '') +
+            (needsDownload ? '首次使用将从 Hugging Face 下载约 1.8 GB 模型权重。' : '');
+        }
+      } else {
+        engineNotice = `使用「${activeAvatarModelSpec.label}」生成视频，实际费用按生成时长计算。`;
+      }
+
+      setBusyNotice('');
+      let plan = original;
+      if (check.mismatches.length) {
+        const decision = await new Promise<VoiceDecision>((resolve) => {
+          setVoiceReview({
+            check, segments: initialTargetSegs, engineNotice,
+            refreshSummary: describeBatch(refresh), keepSummary: describeBatch(original),
+            refreshVideoCount: refresh.videos.length,
+            choose: (choice) => { setVoiceReview(null); resolve(choice); },
+          });
+        });
+        if (decision === 'cancel') return;
+        if (decision === 'resynthesize') plan = refresh;
+      } else if (engineNotice && !(await confirmAction(`确认生成数字分身视频？${describeBatch(original)}${engineNotice}`))) return;
+
+      const targetIds = plan.videos.map(seg => seg.id);
+      const toRefresh = plan.revoiceIds;
+      const totalSec = estimateSourceSeconds(plan.videos);
+      const ensureLength = (segments: ExplainerSegment[]) => {
+        if (!usesLatentSync) return;
+        const tooLong = segments.find(s => sourceAudioSeconds(s) > activeAvatarModelSpec.maxDurationSec);
+        if (tooLong) throw new Error(`「${tooLong.label}」的原始配音超过 LatentSync 单段 ${activeAvatarModelSpec.maxDurationSec} 秒上限，请先拆分。`);
+      };
+      ensureLength(plan.videos.filter(seg => !toRefresh.includes(seg.id)));
+      setBusyNotice(`正在保存设置并准备生成 ${targetIds.length} 段数字分身…`);
+      const saved = await saveChanges(activeProject, true, false, activeProject.updatedAt);
       if (!saved) return;
 
-      const acc: GenerateAvatarItemResult[] = [];
       let latestProj = saved;
+      for (const [index, segId] of toRefresh.entries()) {
+        const seg = latestProj.segments.find(s => s.id === segId);
+        if (!seg?.narration.trim()) throw new Error('待重配段落或台词缺失，已停止生成');
+        setBusyNotice(`正在重配第 ${index + 1}/${toRefresh.length} 段（${seg.label}）…`);
+        // 每个请求独立完成，某段失败即停止，避免未结束的任务和部分旧配音混入成片。
+        const res = await explainerApi.synthesizeVoice(activeProject.id, {
+          segIds: [segId], overwrite: true, expectedVoiceKey: check.key, expectedUpdatedAt: latestProj.updatedAt,
+        });
+        latestProj = res.project;
+        setProject(latestProj);
+        setMediaVersion(v => v + 1);
+        refreshJobs();
+        const item = res.results.find(r => r.segId === segId);
+        if (item?.status !== 'ok') {
+          throw new Error(`「${seg.label}」重配未完成，已停止生成。${item?.message || ''}`);
+        }
+      }
+      if (toRefresh.length) {
+        const verified = await explainerApi.checkVoice(latestProj, targetIds);
+        if (verified.key !== check.key || verified.mismatches.length) {
+          throw new Error('配音设置已变化或仍有不一致的段落，已停止生成，请重新检查');
+        }
+      }
+      const targetSegs = targetIds.map(id => {
+        const seg = latestProj.segments.find(s => s.id === id);
+        if (!seg?.recordingAsset) throw new Error('段落或配音已变化，已停止生成，请刷新后重试');
+        return seg;
+      });
+      ensureLength(targetSegs);
+      if (toRefresh.length && isFalAvatarSelected && estimateSourceSeconds(targetSegs) > totalSec) {
+        const cost = estimateSourceSeconds(targetSegs) * (activeAvatarModelSpec?.pricePerSecUsd ?? 0.056);
+        if (!(await confirmAction(`重配后预计视频费用增加至 $${cost.toFixed(2)}，继续生成吗？已完成的配音会保留。`))) return;
+      }
+
+      const acc: GenerateAvatarItemResult[] = [];
+      let currentJobId: string | undefined;
       setAvatarResults([]);
+      setAvatarJobId(null);
 
       for (let i = 0; i < targetSegs.length; i += 1) {
         const seg = targetSegs[i];
-        setBusyNotice(
-          isLocalAvatarSelected
-            ? `正在本机免费生成第 ${i + 1}/${targetSegs.length} 段数字分身（${seg.label} · Apple MLX 离线推理）…`
-            : `正在云端生成第 ${i + 1}/${targetSegs.length} 段数字分身（${seg.label} · 约需 30~90 秒）…`,
-        );
+        setBusyNotice(`正在使用 ${AVATAR_MODEL_SHORT_LABELS[avatarModel]} 生成第 ${i + 1}/${targetSegs.length} 段数字分身（${seg.label}）…`);
         try {
           const res = await explainerApi.generateAvatar(activeProject.id, {
             segIds: [seg.id],
             model: avatarModel,
-            prompt: avatarPrompt.trim() || undefined,
-            overwrite: Boolean(singleSegIds?.length) || avatarOverwrite,
+            ...(batchLocalOptions && { localAvatarOptions: batchLocalOptions }),
+            ...(isColabAvatarSelected && { colabConfirmed: true }),
+            ...(isFalAvatarSelected && { prompt: avatarPrompt.trim() || undefined }),
+            // 重配后只需补齐没有视频的段落，不沿用原来的整批覆盖开关。
+            overwrite: !toRefresh.length && (Boolean(singleSegIds?.length) || avatarOverwrite),
+            ...(currentJobId && { jobId: currentJobId }),
+            jobIndex: i + 1,
+            jobTotal: targetSegs.length,
+            finalizeJob: i === targetSegs.length - 1,
+            priorFailed: acc.some((r) => r.status === 'failed'),
           });
+          if (res.jobId) {
+            currentJobId = res.jobId;
+            setAvatarJobId(res.jobId);
+          }
           latestProj = res.project;
           setProject(res.project);
           setMediaVersion((v) => v + 1);
           const item = res.results[0] ?? { segId: seg.id, status: 'failed' as const, message: '未返回生成结果' };
           acc.push(item);
           setAvatarResults([...acc]);
+          if (isColabAvatarSelected && item.status === 'failed') break;
         } catch (segErr) {
-          const msg = (segErr as Error).message || '数字分身生成失败';
+          const msg = usesLatentSync && (segErr as Error).name === 'TimeoutError'
+            ? `等待${AVATAR_MODEL_SHORT_LABELS[avatarModel]} 返回超时。请先刷新项目，确认生成结果后再试。`
+            : (segErr as Error).message || '数字分身生成失败';
           acc.push({ segId: seg.id, status: 'failed', message: msg });
           setAvatarResults([...acc]);
+          if (isColabAvatarSelected || (isLocalLatentSyncSelected && (segErr as Error).name === 'TimeoutError')) break;
           if (msg.includes('模型管理') || msg.includes('预算') || msg.includes('HTTP 404')) {
-            toast(msg, 'fail');
+            toast(msg, 'fail', currentJobId ? href('jobs', currentJobId) : undefined);
             break;
           }
         }
       }
 
       setProject(latestProj);
-      if (isLocalAvatarSelected) {
-        void loadAvatarStatus();
+      refreshJobs();
+      if (isLocalAvatarSelected || isColabAvatarSelected) {
+        refreshAvatarStatus();
       }
       const okCount = acc.filter((r) => r.status === 'ok').length;
       const failCount = acc.filter((r) => r.status === 'failed').length;
+      const jobLink = currentJobId ? href('jobs', currentJobId) : undefined;
       if (failCount > 0 && okCount === 0) {
-        toast(`数字分身生成失败：${acc.find((r) => r.status === 'failed')?.message || '请稍后重试'}`, 'fail');
+        toast(`数字分身生成失败：${acc.find((r) => r.status === 'failed')?.message || '请稍后重试'}`, 'fail', jobLink);
       } else {
-        toast(`数字分身生成完成：成功 ${okCount} 段${failCount ? `，失败 ${failCount} 段` : ''}`, okCount > 0 ? 'ok' : 'info');
+        toast(`数字分身生成完成：成功 ${okCount} 段${failCount ? `，失败 ${failCount} 段` : ''}`, okCount > 0 ? 'ok' : 'info', jobLink);
       }
     } catch (err) {
       toast((err as Error).message, 'fail');
@@ -2154,7 +2550,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
                 checked={activeProject.trimSilence}
                 onChange={(e) => setProject({ ...activeProject, trimSilence: e.target.checked })}
               />
-              自动裁切口播长气口/停顿（silencedetect）
+              合片和导出时自动裁切长停顿
             </label>
             <label className="check-opt">
               <input
@@ -2173,61 +2569,41 @@ function ExplainerWorkspace({ id }: { id: string }) {
         </div>
       </section>
 
-      {/* 声音克隆配音栏（本地 Qwen3-TTS 优先 · 火山引擎兜底） */}
+      {/* 声音克隆配音栏（跟随模型管理选定声音模型） */}
       <section className="card stack explainer-voice-card">
         <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
           <div className="stack tight">
             <div className="row wrap" style={{ gap: 8 }}>
-              <h2>声音克隆配音栏（本地 Qwen3-TTS 优先 · 火山引擎兜底）</h2>
-              <span className={`badge ${volcStatus?.configured ? 'ok' : 'warn'}`}>
-                {volcStatus?.configured
-                  ? `火山引擎已配置（${volcStatus.source === 'env' ? '环境变量' : '加密保存'} · AppID ${volcStatus.appIdMasked || '****'}）`
-                  : '火山引擎未配置（可选兜底）'}
+              <h2>声音克隆配音栏</h2>
+              <span className="badge ok">
+                {activeVoiceProfile
+                  ? `当前声音模型：${activeVoiceProfile.name}${activeVoiceProfile.speakerId ? `（${activeVoiceProfile.speakerId}）` : ''}${activeVoiceProfile.speedRatio && activeVoiceProfile.speedRatio !== 1 ? ` · ${activeVoiceProfile.speedRatio}x` : ''}`
+                  : '当前声音模型：本地 Qwen3-TTS（免费离线）'}
               </span>
             </div>
             <div className="row wrap small muted" style={{ gap: 10 }}>
-              <span>
-                当前本地音色：
-                <strong style={{ color: 'var(--text-primary)' }}>
-                  {selectedLocalVoice
-                    ? `${selectedLocalVoice.name}（${selectedLocalVoice.mode === 'clone' ? 'Qwen3-TTS 克隆声线' : selectedLocalVoice.voice}）`
-                    : `内置音色 ${activeProject.builtinVoice || 'Vivian'}`}
-                </strong>
-              </span>
-              {volcStatus?.configured && volcStatus.speakerId && (
+              {activeVoiceProfile ? (
                 <span>
-                  · 火山兜底音色：<code>{volcStatus.speakerId}</code> ({volcStatus.cluster})
+                  模型标识：<code>{activeVoiceProfile.model}</code>
+                  {activeVoiceProfile.appIdMasked ? ` · AppID ${activeVoiceProfile.appIdMasked}` : ''}
+                </span>
+              ) : (
+                <span>
+                  当前本地音色：
+                  <strong style={{ color: 'var(--text-primary)' }}>
+                    {selectedLocalVoice
+                      ? `${selectedLocalVoice.name}（${selectedLocalVoice.mode === 'clone' ? 'Qwen3-TTS 克隆声线' : selectedLocalVoice.voice}）`
+                      : `内置音色 ${activeProject.builtinVoice || 'Vivian'}`}
+                  </strong>
                 </span>
               )}
-              <a href={href('assets', 'voices')}>去资产库管理/克隆声音 →</a>
+              <a href={href('assets', 'voices')}>去资产库管理音色 →</a>
+              <a href={href('models')}>去模型管理切换声音模型 →</a>
             </div>
           </div>
 
-          <button
-            type="button"
-            className="btn small ghost"
-            onClick={() => setVolcOpen((v) => !v)}
-          >
-            {volcOpen ? '收起火山引擎配置 ▲' : '火山引擎声音复刻兜底配置 ▼'}
-          </button>
-        </div>
-
-        <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'flex-end' }}>
-          <div className="row wrap" style={{ alignItems: 'flex-end' }}>
-            <Field size="md" label="合成策略">
-              <select
-                value={synthStrategy}
-                disabled={Boolean(busy) || isComposing}
-                onChange={(e) => setSynthStrategy(e.target.value as SynthesizeVoiceStrategy)}
-              >
-                {(Object.keys(SYNTH_STRATEGY_LABELS) as SynthesizeVoiceStrategy[]).map((key) => (
-                  <option key={key} value={key}>
-                    {SYNTH_STRATEGY_LABELS[key]}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            <label className="check-opt small" style={{ paddingBottom: 6 }}>
+          <div className="row wrap">
+            <label className="check-opt small">
               <input
                 type="checkbox"
                 checked={synthOverwrite}
@@ -2236,12 +2612,22 @@ function ExplainerWorkspace({ id }: { id: string }) {
               />
               重新合成已配音段落
             </label>
-          </div>
-
-          <div className="row wrap">
             <span className="muted small explainer-num">
               待配音 {unrecordedCount}/{activeProject.segments.length} 段
             </span>
+            {staleVoiceSegs.length > 0 && activeVoiceProfile && (
+              <>
+                <span className="badge warn">有 {staleVoiceSegs.length} 段旧语速配音</span>
+                <button
+                  type="button"
+                  className="btn small"
+                  disabled={Boolean(busy) || isComposing}
+                  onClick={() => void handleSynthesizeVoice(staleVoiceSegs.map((s) => s.id))}
+                >
+                  按 {activeVoiceProfile.speedRatio ?? 1}x 重合成旧语速段
+                </button>
+              </>
+            )}
             <button
               type="button"
               className="btn primary"
@@ -2275,112 +2661,44 @@ function ExplainerWorkspace({ id }: { id: string }) {
                 </div>
               );
             })}
-          </div>
-        )}
-
-        {volcOpen && (
-          <form className="explainer-volc-panel stack tight" onSubmit={handleSaveVolcengine}>
-            <div className="row wrap" style={{ justifyContent: 'space-between' }}>
-              <strong className="small">火山引擎声音复刻兜底（AppID / Access Token / Cluster / Speaker ID）</strong>
-              <span className="muted small">密钥仅加密保存于本机 Server 私有目录，绝不缓存在浏览器中</span>
-            </div>
-            {volcStatus?.configured && (
-              <div className="muted small">
-                当前生效来源：{volcStatus.source === 'env' ? '环境变量' : '本机加密配置'} · AppID：
-                <code>{volcStatus.appIdMasked || '****'}</code> · Cluster：<code>{volcStatus.cluster}</code>
-                {volcStatus.speakerId ? (
-                  <>
-                    {' '}
-                    · Speaker ID：<code>{volcStatus.speakerId}</code>
-                  </>
-                ) : null}
+            {synthJobId && (
+              <div className="explainer-synth-row small">
+                <a className="small" href={href('jobs', synthJobId)}>查看任务日志 →</a>
               </div>
             )}
-            <div className="form-grid cols-2">
-              <Field size="full" label="AppID">
-                <input
-                  required
-                  autoComplete="off"
-                  placeholder={volcStatus?.appIdMasked ? `已配置（${volcStatus.appIdMasked}），重填可覆盖` : '输入火山引擎 AppID'}
-                  value={volcAppId}
-                  disabled={Boolean(busy)}
-                  onChange={(e) => setVolcAppId(e.target.value)}
-                />
-              </Field>
-              <Field size="full" label="Access Token">
-                <input
-                  required
-                  type="password"
-                  autoComplete="off"
-                  placeholder="输入 Access Token（保存后自动清空输入框）"
-                  value={volcAccessToken}
-                  disabled={Boolean(busy)}
-                  onChange={(e) => setVolcAccessToken(e.target.value)}
-                />
-              </Field>
-              <Field size="full" label="Cluster" hint="声音复刻默认 volcano_icl">
-                <input
-                  autoComplete="off"
-                  placeholder="volcano_icl"
-                  value={volcCluster}
-                  disabled={Boolean(busy)}
-                  onChange={(e) => setVolcCluster(e.target.value)}
-                />
-              </Field>
-              <Field size="full" label="Speaker ID（声音复刻音色 ID）">
-                <input
-                  required
-                  autoComplete="off"
-                  placeholder="例如 S_xxxxxxxx"
-                  value={volcSpeakerId}
-                  disabled={Boolean(busy)}
-                  onChange={(e) => setVolcSpeakerId(e.target.value)}
-                />
-              </Field>
-            </div>
-            <div className="row wrap" style={{ justifyContent: 'space-between' }}>
-              <div className="row wrap">
-                <button type="submit" className="btn small primary" disabled={Boolean(busy)}>
-                  {busy === 'volc-save' ? '保存中…' : '保存火山引擎配置'}
-                </button>
-                {volcStatus?.configured && volcStatus.source === 'user' && (
-                  <button
-                    type="button"
-                    className="btn small danger ghost"
-                    disabled={Boolean(busy)}
-                    onClick={() => void handleDeleteVolcengine()}
-                  >
-                    {busy === 'volc-del' ? '清除中…' : '清除用户配置'}
-                  </button>
-                )}
-              </div>
-            </div>
-          </form>
+          </div>
         )}
       </section>
 
-      {/* 数字分身出镜栏（默认本机 MuseTalk 1.5 MLX 免费 · fal.ai 云端备选） */}
+      {/* 数字分身出镜栏 */}
       <section className="card stack explainer-avatar-card">
         <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
           <div className="stack tight">
             <div className="row wrap" style={{ gap: 8 }}>
-              <h2>数字分身出镜栏（本地免费默认 · 云端备选）</h2>
-              <span className={`badge ${avatarStatus?.local?.available ? 'ok' : 'warn'}`}>
-                {avatarStatus?.local?.available
-                  ? `本地 MuseTalk MLX 已就绪 · 免费 ($0) · ${avatarStatus.local.cached ? '权重已缓存' : '首次自动下载 ~1.8GB'}`
-                  : avatarStatus?.local?.reason || '本地 MLX 未就绪'}
-              </span>
-              <span className={`badge ${avatarStatus?.configured ? 'ok' : ''}`}>
-                {avatarStatus?.configured
-                  ? `云端备选：${avatarStatus.providerLabel || 'fal.ai'} 已就绪`
-                  : '云端备选：未配置 fal.ai'}
-              </span>
+              <h2>数字分身出镜栏</h2>
+              {isLocalLatentSyncSelected && (
+                <span className={`badge ${avatarEngineReady ? 'ok' : 'warn'}`}>
+                  本地 LatentSync · {checkingAvatarStatus ? '检查中' : avatarEngineReady ? '权重已就绪' : '未就绪'}
+                </span>
+              )}
+              {avatarModel === 'local_musetalk' && (
+                <span className={`badge ${avatarStatus?.local?.available ? 'ok' : 'warn'}`}>
+                  {avatarStatus?.local?.available
+                    ? `本地 MuseTalk MLX 已就绪 · 免费 ($0) · ${avatarStatus.local.cached ? '权重已缓存' : '首次自动下载 ~1.8GB'}`
+                    : avatarStatus?.local?.reason || '本地 MLX 未就绪'}
+                </span>
+              )}
+              {isFalAvatarSelected && (
+                <span className={`badge ${avatarStatus?.configured ? 'ok' : ''}`}>
+                  {avatarStatus?.configured
+                    ? `云端备选：${avatarStatus.providerLabel || 'fal.ai'} 已就绪`
+                    : '云端备选：未配置 fal.ai'}
+                </span>
+              )}
             </div>
             <div className="row wrap small muted" style={{ gap: 10 }}>
-              <span>
-                推荐一次性录制或上传 5~15 秒自然底片视频存为默认，以后每期用本地 MLX 永久 $0 免费对齐「克隆音色」嘴型；照片也同样支持。
-              </span>
-              {!isLocalAvatarSelected && !avatarStatus?.configured && <a href={href('models')}>去模型管理配置 fal 视频模型 →</a>}
+              <span>可录制最长 {AVATAR_BASE_MAX_SECONDS} 秒的底片。上传文件限 {AVATAR_BASE_MAX_MB} MB，较长视频只保留前 {AVATAR_BASE_MAX_SECONDS} 秒。设为全局默认后可跨项目复用。</span>
+              {isFalAvatarSelected && !avatarStatus?.configured && <a href={href('models')}>去模型管理配置 fal 视频模型 →</a>}
             </div>
           </div>
           <div className="row wrap">
@@ -2394,7 +2712,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
                 {busy === 'avatar-def-apply' ? '套用中…' : '✨ 套用我的默认分身（免重录）'}
               </button>
             )}
-            {hasAnyAvatarSource && (
+            {hasAnyAvatarSource && (!usesLatentSync || activeProject.avatarBaseVideoAsset) && (
               <button
                 type="button"
                 className="btn small"
@@ -2414,7 +2732,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
                 移除底片视频
               </button>
             )}
-            {activeProject.avatarImageAsset && (
+            {!usesLatentSync && activeProject.avatarImageAsset && (
               <button
                 type="button"
                 className="btn small danger ghost"
@@ -2432,20 +2750,32 @@ function ExplainerWorkspace({ id }: { id: string }) {
             {avatarBaseVideoUrl ? (
               <div className="explainer-avatar-thumb-wrap">
                 <video
+                  key={avatarBaseVideoUrl}
                   className="explainer-avatar-thumb"
                   src={avatarBaseVideoUrl}
                   autoPlay
                   loop
                   muted
                   playsInline
+                  style={{ cursor: 'pointer' }}
+                  title="点击放大预览动态底片"
+                  onClick={() =>
+                    setPreviewMedia({
+                      title: '数字分身动态底片预览',
+                      url: avatarBaseVideoUrl,
+                      kind: 'video',
+                      slot: 'avatar-base',
+                    })
+                  }
                 />
                 <span className="explainer-avatar-kind-tag video">
                   动态底片 · {activeProject.avatarBaseVideoDurationSec ?? ''}s（推荐）
                 </span>
               </div>
-            ) : avatarImageUrl ? (
+            ) : !usesLatentSync && avatarImageUrl ? (
               <div className="explainer-avatar-thumb-wrap">
                 <img
+                  key={avatarImageUrl}
                   className="explainer-avatar-thumb"
                   src={avatarImageUrl}
                   alt="当前数字分身人像照"
@@ -2454,50 +2784,47 @@ function ExplainerWorkspace({ id }: { id: string }) {
               </div>
             ) : (
               <div className="explainer-avatar-placeholder muted small">
-                尚未设置底片或人像照
+                {usesLatentSync ? '尚未设置底片视频' : '尚未设置底片或人像照'}
                 <br />
-                （录制 10 秒底片视频效果最自然）
+                （可录制最长 {AVATAR_BASE_MAX_SECONDS} 秒的底片）
               </div>
             )}
             <div className="row wrap">
               <button
                 type="button"
                 className="btn small primary"
-                disabled={Boolean(busy) || isComposing}
+                disabled={actionDisabled}
+                title={actionDisabled ? actionDisabledReason : undefined}
                 onClick={() => setAvatarCameraOpen((v) => !v)}
               >
-                {avatarCameraOpen ? '关闭录制/拍照' : '🎥 录 10 秒底片 / 拍照'}
+                {avatarCameraOpen ? '关闭录制' : usesLatentSync ? '录制底片' : '🎥 录制底片 / 拍照'}
               </button>
-              <label className="btn small" style={{ cursor: 'pointer' }}>
-                {busy === 'avatar-vid' ? '处理中…' : '上传底片视频'}
-                <input
-                  type="file"
-                  accept="video/mp4,video/quicktime,video/webm"
-                  hidden
-                  disabled={Boolean(busy) || isComposing}
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    e.currentTarget.value = '';
-                    if (file) void handleUploadAvatarBaseVideo(file, true);
-                  }}
-                />
-              </label>
-              <label className="btn small" style={{ cursor: 'pointer' }}>
-                {busy === 'avatar-img' ? '上传中…' : '上传人像照'}
-                <input
-                  type="file"
+              <FilePickerButton
+                accept="video/mp4,video/quicktime,video/webm"
+                disabled={actionDisabled}
+                disabledReason={actionDisabledReason}
+                onFile={(file) => void handleUploadAvatarBaseVideo(file, true)}
+              >
+                {busy === 'avatar-vid' ? '处理中…' : activeProject.avatarBaseVideoAsset ? '更换底片视频' : '上传底片视频'}
+              </FilePickerButton>
+              {!usesLatentSync && (
+                <FilePickerButton
                   accept="image/png,image/jpeg,image/webp"
-                  hidden
-                  disabled={Boolean(busy) || isComposing}
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    e.currentTarget.value = '';
-                    if (file) void handleUploadAvatarPortrait(file);
-                  }}
-                />
-              </label>
+                  disabled={actionDisabled}
+                  disabledReason={actionDisabledReason}
+                  onFile={(file) => void handleUploadAvatarPortrait(file)}
+                >
+                  {busy === 'avatar-img' ? '上传中…' : '上传人像照'}
+                </FilePickerButton>
+              )}
             </div>
-            {charactersWithPortrait.length > 0 && (
+            {avatarUploadError && (
+              <div className="error-box" role="alert">
+                底片上传失败。{avatarUploadError}
+                {activeProject.avatarBaseVideoAsset && <div>预览仍显示原底片。</div>}
+              </div>
+            )}
+            {!usesLatentSync && charactersWithPortrait.length > 0 && (
               <div className="row wrap" style={{ alignItems: 'center' }}>
                 <select
                   value={avatarCharId}
@@ -2522,7 +2849,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
                 </button>
               </div>
             )}
-            <span className="muted small">动态底片可复用在所有期视频；无底片时自动使用静态人像照。</span>
+            {!avatarSourceReady && <span className="small">{missingAvatarSource}</span>}
           </div>
 
           <div className="stack grow" style={{ justifyContent: 'space-between' }}>
@@ -2535,6 +2862,13 @@ function ExplainerWorkspace({ id }: { id: string }) {
                 >
                   <optgroup label="本地免费（Apple Silicon MLX · $0）">
                     {localModelsList.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="Google Colab（消耗计算单元）">
+                    {colabModelsList.map((m) => (
                       <option key={m.id} value={m.id}>
                         {m.label}
                       </option>
@@ -2561,7 +2895,46 @@ function ExplainerWorkspace({ id }: { id: string }) {
               </Field>
             </div>
 
-            {!isLocalAvatarSelected && (
+            {latentSyncIssue && (
+              <div className="row wrap small">
+                <span role="status">{latentSyncIssue}</span>
+                <button type="button" className="btn small" disabled={actionDisabled || checkingAvatarStatus} onClick={refreshAvatarStatus}>
+                  重新检查本机环境
+                </button>
+              </div>
+            )}
+
+            {isLocalAvatarSelected && (
+              <LocalAvatarControls
+                latentSync={isLocalLatentSyncSelected}
+                options={localAvatarOptions}
+                onChange={setLocalAvatarOptions}
+                disabled={actionDisabled}
+              />
+            )}
+
+            {isColabAvatarSelected && (
+              <div className="stack tight small">
+                <div className="row wrap">
+                  <span role="status" className={colabReady ? 'badge ok' : 'small'}>{colabStatusText}</span>
+                  <button
+                    type="button"
+                    className="btn small"
+                    disabled={Boolean(busy) || isComposing || checkingAvatarStatus}
+                    onClick={refreshAvatarStatus}
+                  >
+                    刷新连接状态
+                  </button>
+                </div>
+                <span className="muted">
+                  {colab?.phase === 'offline' && <>若尚未启动，请在 <code>server/</code> 目录运行 <code>npm run colab:start</code>。</>}
+                  {!colabReady && !pauseColabChecks && '页面会自动检查进度。'}
+                  {(colabReady || colab?.phase === 'starting') && <>用完请在 <code>server/</code> 目录运行 <code>npm run colab:stop</code> 释放 GPU。</>}
+                </span>
+              </div>
+            )}
+
+            {isFalAvatarSelected && (
               <Field size="full" label="云端表情神态提示词（可选，英文/短句效果更佳）">
                 <input
                   maxLength={300}
@@ -2586,9 +2959,8 @@ function ExplainerWorkspace({ id }: { id: string }) {
 
               <div className="row wrap" style={{ alignItems: 'center' }}>
                 <span className="muted small explainer-num">
-                  {isLocalAvatarSelected
-                    ? `待生成 ${avatarCandidates.length} 段 · 共 ${avatarEstimateSec.toFixed(1)}s · 免费（本机 MLX · $0）`
-                    : `待生成 ${avatarCandidates.length} 段 · 共 ${avatarEstimateSec.toFixed(1)}s · 预估约 $${avatarEstimateUsd.toFixed(2)}`}
+                  待生成 {avatarCandidates.length} 段 · 原配音约 {avatarEstimateSec.toFixed(1)}s ·{' '}
+                  {isLocalAvatarSelected ? '本机 MLX 免费' : isColabAvatarSelected ? '消耗 Colab 计算单元' : `预估约 $${avatarEstimateUsd.toFixed(2)}`}
                 </span>
                 <button
                   type="button"
@@ -2598,17 +2970,20 @@ function ExplainerWorkspace({ id }: { id: string }) {
                 >
                   {busy === 'avatar-gen'
                     ? '正在生成数字分身…'
-                    : isLocalAvatarSelected
-                      ? '免费生成数字分身视频'
-                      : '生成数字分身视频（云端）'}
+                    : isLocalLatentSyncSelected
+                      ? '用本地 LatentSync 生成'
+                      : isLocalAvatarSelected ? '免费生成数字分身视频'
+                      : isColabAvatarSelected ? '用 Colab 生成' : '生成数字分身视频（云端）'}
                 </button>
               </div>
             </div>
           </div>
         </div>
 
+        {voiceReview && <VoiceReviewModal {...voiceReview} />}
         {avatarCameraOpen && (
           <AvatarCameraModal
+            videoOnly={usesLatentSync}
             uploading={busy === 'avatar-img' || busy === 'avatar-vid'}
             onCapturePhoto={handleUploadAvatarPortrait}
             onCaptureVideo={handleUploadAvatarBaseVideo}
@@ -2634,6 +3009,11 @@ function ExplainerWorkspace({ id }: { id: string }) {
                 </div>
               );
             })}
+            {avatarJobId && (
+              <div className="explainer-synth-row small">
+                <a className="small" href={href('jobs', avatarJobId)}>查看任务日志 →</a>
+              </div>
+            )}
           </div>
         )}
       </section>
@@ -2658,9 +3038,57 @@ function ExplainerWorkspace({ id }: { id: string }) {
               const segIndex = activeProject.segments.findIndex((s) => s.id === seg.id);
               const chapter = seg.chapterId ? chapterMap.get(seg.chapterId) : undefined;
               const uploaded = Boolean(seg.brollAsset);
+              const brollUrl = seg.brollAsset
+                ? `${explainerApi.mediaUrl(activeProject.id, seg.brollAsset)}?v=${mediaVersion}`
+                : '';
+              const isDragOver = dragOverSegId === seg.id;
               return (
-                <div className={`explainer-walkthrough-row ${uploaded ? 'done' : ''}`} key={seg.id}>
-                  <div className="stack tight grow">
+                <div
+                  className={`explainer-walkthrough-row ${uploaded ? 'done' : ''} ${isDragOver ? 'drag-over' : ''}`}
+                  key={seg.id}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (!actionDisabled) setDragOverSegId(seg.id);
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setDragOverSegId((curr) => (curr === seg.id ? null : curr));
+                    }
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragOverSegId(null);
+                    if (actionDisabled) {
+                      toast(actionDisabledReason || '当前忙碌中，请稍后再试', 'fail');
+                      return;
+                    }
+                    const file = e.dataTransfer.files?.[0];
+                    if (file) void handleUploadBroll(seg.id, file);
+                  }}
+                >
+                  {uploaded && brollUrl && (
+                    <div className="explainer-walkthrough-media">
+                      {seg.brollKind === 'image' ? (
+                        <img
+                          key={brollUrl}
+                          className="explainer-walkthrough-thumb"
+                          alt={`${seg.label} 预览`}
+                          src={brollUrl}
+                        />
+                      ) : (
+                        <video
+                          key={brollUrl}
+                          className="explainer-walkthrough-thumb"
+                          controls
+                          muted
+                          playsInline
+                          preload="metadata"
+                          src={brollUrl}
+                        />
+                      )}
+                    </div>
+                  )}
+                  <div className="stack tight grow" style={{ minWidth: 220 }}>
                     <div className="row wrap" style={{ gap: 8 }}>
                       <span className="chip">#{segIndex + 1}</span>
                       {chapter && (
@@ -2678,29 +3106,42 @@ function ExplainerWorkspace({ id }: { id: string }) {
                     </p>
                   </div>
                   <div className="row wrap">
-                    <label className={`btn small ${uploaded ? '' : 'primary'}`} style={{ cursor: 'pointer' }}>
+                    {uploaded && brollUrl && (
+                      <button
+                        type="button"
+                        className="btn small"
+                        onClick={() =>
+                          setPreviewMedia({
+                            title: `#${segIndex + 1} ${seg.label} · ${seg.brollKind === 'image' ? '截图预览' : '静音录屏预览'}`,
+                            url: brollUrl,
+                            kind: seg.brollKind === 'image' ? 'image' : 'video',
+                            segId: seg.id,
+                            slot: 'broll',
+                          })
+                        }
+                      >
+                        预览
+                      </button>
+                    )}
+                    <FilePickerButton
+                      accept="video/mp4,video/quicktime,video/webm,image/png,image/jpeg,image/webp"
+                      className={`btn small ${uploaded ? '' : 'primary'}`}
+                      disabled={actionDisabled}
+                      disabledReason={actionDisabledReason}
+                      onFile={(file) => void handleUploadBroll(seg.id, file)}
+                    >
                       {busy === `broll:${seg.id}`
                         ? '上传中…'
                         : uploaded
-                          ? '更换静音录屏（无需说话）'
+                          ? '替换录屏'
                           : '上传静音录屏（无需说话）'}
-                      <input
-                        type="file"
-                        accept="video/mp4,video/quicktime,video/webm,image/png,image/jpeg,image/webp"
-                        hidden
-                        disabled={Boolean(busy) || isComposing}
-                        onChange={(e) => {
-                          const file = e.target.files?.[0];
-                          e.currentTarget.value = '';
-                          if (file) void handleUploadBroll(seg.id, file);
-                        }}
-                      />
-                    </label>
+                    </FilePickerButton>
                     {uploaded && (
                       <button
                         type="button"
                         className="btn small ghost"
-                        disabled={Boolean(busy) || isComposing}
+                        disabled={actionDisabled}
+                        title={actionDisabled ? actionDisabledReason : undefined}
                         onClick={() => void handleDeleteMedia(seg.id, 'broll')}
                       >
                         清除
@@ -2746,6 +3187,10 @@ function ExplainerWorkspace({ id }: { id: string }) {
             ? `${explainerApi.mediaUrl(activeProject.id, seg.brollAsset)}?v=${mediaVersion}`
             : '';
           const presetId = matchCalloutPresetId(seg.calloutBox);
+          const renderedLocalLatentSync = seg.avatarModel === 'local_latentsync';
+          const renderedLocalOptions = seg.recordingAsset && (seg.avatarModel === 'local_musetalk' || renderedLocalLatentSync)
+            ? seg.localAvatarOptions ?? CLASSIC_LOCAL_AVATAR
+            : undefined;
 
           return (
             <section className={`card explainer-seg ${seg.recordingAsset ? 'has-rec' : ''}`} key={seg.id}>
@@ -2762,19 +3207,54 @@ function ExplainerWorkspace({ id }: { id: string }) {
                     <span className="badge warn">待配音</span>
                   ) : seg.avatarModel ? (
                     <span className="badge ok explainer-num">
-                      数字分身 · {AVATAR_MODEL_SHORT_LABELS[seg.avatarModel]} · {seg.recordingDurationSec ?? 0}s
+                      数字分身 · {AVATAR_MODEL_SHORT_LABELS[seg.avatarModel]}
+                      {` · ${seg.recordingDurationSec ?? 0}s`}
                     </span>
                   ) : seg.voiceProvider === 'local' ? (
-                    <span className="badge ok explainer-num">本地克隆 · {seg.recordingDurationSec ?? 0}s</span>
+                    <span className="badge ok explainer-num">本地配音 · {seg.recordingDurationSec ?? 0}s</span>
                   ) : seg.voiceProvider === 'volcengine' ? (
-                    <span className="badge ok explainer-num">火山引擎 · {seg.recordingDurationSec ?? 0}s</span>
+                    <span className="badge ok explainer-num">
+                      火山引擎
+                      {seg.voiceSpeedRatio && seg.voiceSpeedRatio !== 1 ? ` · ${seg.voiceSpeedRatio}x` : ''}
+                      {` · ${seg.recordingDurationSec ?? 0}s`}
+                    </span>
                   ) : seg.recordingHasVideo ? (
                     <span className="badge ok explainer-num">实录视频 · {seg.recordingDurationSec ?? 0}s</span>
                   ) : (
                     <span className="badge ok explainer-num">实录音频 · {seg.recordingDurationSec ?? 0}s</span>
                   )}
+                  {seg.avatarModel && seg.voiceProvider && (
+                    <span className="small muted explainer-num">
+                      {seg.voiceProvider === 'volcengine'
+                        ? `火山配音${seg.voiceSpeedRatio ? ` ${seg.voiceSpeedRatio}×` : ''}`
+                        : '本地配音'}
+                    </span>
+                  )}
+                  {renderedLocalOptions && (
+                    <span className="small muted explainer-num">{describeLocalAvatar(renderedLocalOptions, renderedLocalLatentSync)}</span>
+                  )}
+                  {isLocalAvatarSelected && renderedLocalOptions && (
+                    seg.avatarModel !== avatarModel
+                      ? <span className="badge warn">切换引擎后需重新生成</span>
+                      : !sameLocalAvatarOptions(renderedLocalOptions, localAvatarOptions, renderedLocalLatentSync) &&
+                        <span className="badge warn">口型或节奏设置已变更，重新生成后生效</span>
+                  )}
+                  {isSegmentVoiceSpeedStale(seg, activeVoiceProfile) && (
+                    <span className="badge warn explainer-num">
+                      火山配音 {seg.voiceSpeedRatio ?? 1}× · 当前设置 {activeVoiceProfile?.speedRatio ?? 1}×
+                    </span>
+                  )}
                 </div>
                 <div className="row wrap">
+                  <button
+                    type="button"
+                    className="btn small"
+                    disabled={Boolean(busy) || isComposing || !seg.narration.trim()}
+                    title={`使用${activeVoiceProfile ? `「${activeVoiceProfile.name}」` : '本地 Qwen3-TTS '}合成或重合成这一段配音`}
+                    onClick={() => void handleSynthesizeVoice([seg.id])}
+                  >
+                    {seg.recordingAsset ? '重合成声音' : '合成声音'}
+                  </button>
                   {seg.visualType !== 'chapter_bumper' && (
                     <button
                       type="button"
@@ -2788,14 +3268,10 @@ function ExplainerWorkspace({ id }: { id: string }) {
                       }
                       title={
                         !avatarSourceReady
-                          ? isLocalAvatarSelected
-                            ? '请先在上方「数字分身出镜栏」录制底片或上传人像照'
-                            : '云端模型需要静态人像照，请先上传人像照'
+                          ? missingAvatarSource
                           : !seg.recordingAsset
                             ? '请先合成克隆音频或录制音频'
-                            : isLocalAvatarSelected
-                              ? '用本机 MuseTalk MLX 免费生成本段对口型出镜视频'
-                              : '用上方数字分身人像照与本段配音生成云端数字人视频'
+                            : avatarEngineIssue || `使用 ${AVATAR_MODEL_SHORT_LABELS[avatarModel]} 生成本段对口型出镜视频`
                       }
                       onClick={() => void handleGenerateAvatar([seg.id])}
                     >
@@ -2810,20 +3286,14 @@ function ExplainerWorkspace({ id }: { id: string }) {
                   >
                     {isRecordingHere ? '收起录制台' : seg.recordingAsset ? '重新提词录制' : '网页提词录制'}
                   </button>
-                  <label className="btn small" style={{ cursor: 'pointer' }}>
-                    上传视频/音频
-                    <input
-                      type="file"
-                      accept="video/*,audio/*"
-                      hidden
-                      disabled={Boolean(busy) || isComposing}
-                      onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        e.currentTarget.value = '';
-                        if (file) void handleUploadRecording(seg.id, file);
-                      }}
-                    />
-                  </label>
+                  <FilePickerButton
+                    accept="video/*,audio/*"
+                    disabled={actionDisabled}
+                    disabledReason={actionDisabledReason}
+                    onFile={(file) => void handleUploadRecording(seg.id, file)}
+                  >
+                    {seg.recordingAsset ? '替换视频/音频' : '上传视频/音频'}
+                  </FilePickerButton>
                   {seg.recordingAsset && (
                     <button
                       type="button"
@@ -2861,11 +3331,30 @@ function ExplainerWorkspace({ id }: { id: string }) {
                   </Field>
                   {recUrl && !isRecordingHere && (
                     <div className="stack tight">
-                      <span className="muted small">已保存本段配音/实录回放：</span>
+                      <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span className="muted small">已保存本段配音/实录回放：</span>
+                        {seg.recordingHasVideo && (
+                          <button
+                            type="button"
+                            className="btn small ghost"
+                            onClick={() =>
+                              setPreviewMedia({
+                                title: `#${idx + 1} ${seg.label} · 实录/数字分身预览`,
+                                url: recUrl,
+                                kind: 'video',
+                                segId: seg.id,
+                                slot: 'recording',
+                              })
+                            }
+                          >
+                            放大预览
+                          </button>
+                        )}
+                      </div>
                       {seg.recordingHasVideo ? (
-                        <video controls playsInline src={recUrl} style={{ maxHeight: 180, borderRadius: 8, background: '#000' }} />
+                        <video key={recUrl} controls playsInline preload="metadata" src={recUrl} style={{ maxHeight: 180, borderRadius: 8, background: '#000' }} />
                       ) : (
-                        <audio controls src={recUrl} />
+                        <audio key={recUrl} controls src={recUrl} />
                       )}
                     </div>
                   )}
@@ -2937,7 +3426,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
                       </Field>
 
                       <div className="stack tight">
-                        <div className="row wrap" style={{ justifyContent: 'space-between' }}>
+                        <div className="form-row">
                           <Field size="sm" label="高光框坐标预设">
                             <select
                               value={presetId}
@@ -3016,25 +3505,37 @@ function ExplainerWorkspace({ id }: { id: string }) {
                       </div>
 
                       <div className="row wrap">
-                        <label className="btn small" style={{ cursor: 'pointer' }}>
-                          {seg.brollAsset ? '更换静音录屏（无需说话）' : '上传静音录屏（无需说话）'}
-                          <input
-                            type="file"
-                            accept="video/mp4,video/quicktime,video/webm,image/png,image/jpeg,image/webp"
-                            hidden
-                            disabled={Boolean(busy) || isComposing}
-                            onChange={(e) => {
-                              const file = e.target.files?.[0];
-                              e.currentTarget.value = '';
-                              if (file) void handleUploadBroll(seg.id, file);
-                            }}
-                          />
-                        </label>
+                        <FilePickerButton
+                          accept="video/mp4,video/quicktime,video/webm,image/png,image/jpeg,image/webp"
+                          disabled={actionDisabled}
+                          disabledReason={actionDisabledReason}
+                          onFile={(file) => void handleUploadBroll(seg.id, file)}
+                        >
+                          {busy === `broll:${seg.id}` ? '上传中…' : seg.brollAsset ? '替换静音录屏' : '上传静音录屏（无需说话）'}
+                        </FilePickerButton>
+                        {brollUrl && (
+                          <button
+                            type="button"
+                            className="btn small"
+                            onClick={() =>
+                              setPreviewMedia({
+                                title: `#${idx + 1} ${seg.label} · ${seg.brollKind === 'image' ? '截图预览' : '静音录屏预览'}`,
+                                url: brollUrl,
+                                kind: seg.brollKind === 'image' ? 'image' : 'video',
+                                segId: seg.id,
+                                slot: 'broll',
+                              })
+                            }
+                          >
+                            放大预览
+                          </button>
+                        )}
                         {seg.brollAsset && (
                           <button
                             type="button"
                             className="btn small ghost"
-                            disabled={Boolean(busy) || isComposing}
+                            disabled={actionDisabled}
+                            title={actionDisabled ? actionDisabledReason : undefined}
                             onClick={() => void handleDeleteMedia(seg.id, 'broll')}
                           >
                             移除素材
@@ -3051,9 +3552,9 @@ function ExplainerWorkspace({ id }: { id: string }) {
                       </label>
                       {brollUrl &&
                         (seg.brollKind === 'video' ? (
-                          <video className="explainer-broll-thumb" controls src={brollUrl} />
+                          <video key={brollUrl} className="explainer-broll-thumb" controls playsInline preload="metadata" src={brollUrl} />
                         ) : (
-                          <img className="explainer-broll-thumb" alt="静音录屏/截图预览" src={brollUrl} />
+                          <img key={brollUrl} className="explainer-broll-thumb" alt="静音录屏/截图预览" src={brollUrl} />
                         ))}
                     </div>
                   )}
@@ -3071,25 +3572,37 @@ function ExplainerWorkspace({ id }: { id: string }) {
                         </Field>
                       )}
                       <div className="row wrap">
-                        <label className="btn small" style={{ cursor: 'pointer' }}>
-                          {seg.brollAsset ? '更换概念图/录屏' : '上传概念图、截图或录屏'}
-                          <input
-                            type="file"
-                            accept="image/png,image/jpeg,image/webp,video/mp4,video/quicktime,video/webm"
-                            hidden
-                            disabled={Boolean(busy) || isComposing}
-                            onChange={(e) => {
-                              const file = e.target.files?.[0];
-                              e.currentTarget.value = '';
-                              if (file) void handleUploadBroll(seg.id, file);
-                            }}
-                          />
-                        </label>
+                        <FilePickerButton
+                          accept="image/png,image/jpeg,image/webp,video/mp4,video/quicktime,video/webm"
+                          disabled={actionDisabled}
+                          disabledReason={actionDisabledReason}
+                          onFile={(file) => void handleUploadBroll(seg.id, file)}
+                        >
+                          {busy === `broll:${seg.id}` ? '上传中…' : seg.brollAsset ? '替换概念图/录屏' : '上传概念图、截图或录屏'}
+                        </FilePickerButton>
+                        {brollUrl && (
+                          <button
+                            type="button"
+                            className="btn small"
+                            onClick={() =>
+                              setPreviewMedia({
+                                title: `#${idx + 1} ${seg.label} · 素材预览`,
+                                url: brollUrl,
+                                kind: seg.brollKind === 'image' ? 'image' : 'video',
+                                segId: seg.id,
+                                slot: 'broll',
+                              })
+                            }
+                          >
+                            放大预览
+                          </button>
+                        )}
                         {seg.brollAsset && (
                           <button
                             type="button"
                             className="btn small ghost"
-                            disabled={Boolean(busy) || isComposing}
+                            disabled={actionDisabled}
+                            title={actionDisabled ? actionDisabledReason : undefined}
                             onClick={() => void handleDeleteMedia(seg.id, 'broll')}
                           >
                             移除素材
@@ -3108,9 +3621,9 @@ function ExplainerWorkspace({ id }: { id: string }) {
                       )}
                       {brollUrl &&
                         (seg.brollKind === 'video' ? (
-                          <video className="explainer-broll-thumb" controls src={brollUrl} />
+                          <video key={brollUrl} className="explainer-broll-thumb" controls playsInline preload="metadata" src={brollUrl} />
                         ) : (
-                          <img className="explainer-broll-thumb" alt="演示截图预览" src={brollUrl} />
+                          <img key={brollUrl} className="explainer-broll-thumb" alt="演示截图预览" src={brollUrl} />
                         ))}
                     </div>
                   )}
@@ -3426,6 +3939,68 @@ function ExplainerWorkspace({ id }: { id: string }) {
           </p>
         )}
       </section>
+
+      {previewMedia && (
+        <div
+          className="explainer-media-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={previewMedia.title}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setPreviewMedia(null);
+          }}
+        >
+          <div className="explainer-media-modal">
+            <div className="explainer-media-modal-head">
+              <strong>{previewMedia.title}</strong>
+              <button type="button" className="btn small ghost" onClick={() => setPreviewMedia(null)}>
+                关闭
+              </button>
+            </div>
+            {previewMedia.kind === 'video' ? (
+              <video
+                key={previewMedia.url}
+                className="explainer-media-modal-video"
+                controls
+                autoPlay
+                playsInline
+                src={previewMedia.url}
+              />
+            ) : (
+              <img
+                key={previewMedia.url}
+                className="explainer-media-modal-image"
+                alt={previewMedia.title}
+                src={previewMedia.url}
+              />
+            )}
+            <div className="explainer-media-modal-foot">
+              <span className="muted small">按 Esc 或点击空白处关闭</span>
+              {previewMedia.segId && previewMedia.slot === 'broll' && (
+                <div className="row wrap">
+                  <FilePickerButton
+                    accept="video/mp4,video/quicktime,video/webm,image/png,image/jpeg,image/webp"
+                    disabled={actionDisabled}
+                    disabledReason={actionDisabledReason}
+                    onFile={(file) => void handleUploadBroll(previewMedia.segId!, file)}
+                  >
+                    {busy === `broll:${previewMedia.segId}` ? '上传中…' : '替换录屏'}
+                  </FilePickerButton>
+                  <button
+                    type="button"
+                    className="btn small ghost"
+                    disabled={actionDisabled}
+                    title={actionDisabled ? actionDisabledReason : undefined}
+                    onClick={() => void handleDeleteMedia(previewMedia.segId!, 'broll')}
+                  >
+                    清除素材
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

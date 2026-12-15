@@ -8,10 +8,11 @@ import { json, raw } from 'express';
 export function configureApp(app: NestExpressApplication): void {
   app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
   const mediaJson = json({ limit: '7mb', inflate: false });
+  const localJobJson = json({ limit: '15mb', inflate: false });
   const imageJson = json({ limit: '30mb', inflate: false });
   const videoJson = json({ limit: '21mb', inflate: false });
   const motionJson = json({ limit: '45mb', inflate: false });
-  app.use(/^\/api\/local-model-jobs\/?$/, (req: Request, res: Response, next: NextFunction) => mediaJson(req, res, next));
+  app.use(/^\/api\/local-model-jobs\/?$/, (req: Request, res: Response, next: NextFunction) => localJobJson(req, res, next));
   app.use(/^\/api\/vlogs\/[\w-]+\/episodes\/[\w-]+\/opening\/?$/, raw({
     type: ['image/png', 'image/jpeg', 'image/webp'], limit: '5mb', inflate: false,
   }));
@@ -40,7 +41,7 @@ export function configureApp(app: NestExpressApplication): void {
   }));
   app.use(/^\/api\/explainer\/[0-9a-f-]{36}\/avatar-base-video\/?$/, raw({
     type: ['video/mp4', 'video/quicktime', 'video/webm', 'application/octet-stream'],
-    limit: '50mb',
+    limit: '128mb',
     inflate: false,
   }));
   app.use(/^\/api\/explainer\/[0-9a-f-]{36}\/segments\/[a-zA-Z0-9_-]{1,32}\/broll\/?$/, raw({
@@ -62,7 +63,7 @@ export function configureApp(app: NestExpressApplication): void {
 
   if (!managedMode()) app.enableCors({
     origin: (origin, callback) => callback(null, !!origin && localBrowserOrigin(origin)),
-    methods: ['GET', 'POST', 'PUT', 'DELETE'],
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
     allowedHeaders: ['content-type', 'x-device-id', 'authorization', 'idempotency-key'],
   });
   if (managedMode()) app.use((req: Request, res: Response, next: NextFunction) => {

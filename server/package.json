@@ -7,6 +7,10 @@
     "build": "nest build",
     "start": "node dist/main.js",
     "start:dev": "nest start --watch",
+    "colab:start": "node colab/start.mjs",
+    "colab:start:a100": "COLAB_GPU=A100 node colab/start.mjs",
+    "colab:start:l4": "COLAB_GPU=L4 node colab/start.mjs",
+    "colab:stop": "colab stop -s ai-studio-latentsync",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "jest",
     "test:cov": "jest --coverage"

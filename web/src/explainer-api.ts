@@ -21,17 +21,31 @@ export type ExplainerVisualType =
 export type ExplainerCardKind = 'metric' | 'bullets' | 'compare' | 'pitfalls';
 export type ExplainerGraphLayout = 'compare' | 'tree' | 'flow' | 'unlock_cards';
 export type ExplainerVoiceProvider = 'local' | 'volcengine';
+export interface VoiceCheck {
+  provider: ExplainerVoiceProvider;
+  model: string;
+  speedRatio: number;
+  key: string;
+  mismatches: { segId: string; reason: string }[];
+}
 export type SynthesizeVoiceStrategy = 'local_first' | 'local_only' | 'volcengine_only';
 export type ExplainerAvatarModel =
   | 'local_musetalk'
+  | 'local_latentsync'
+  | 'colab_latentsync'
   | 'kling_avatar_v2_std'
   | 'kling_avatar_v2_pro'
   | 'omnihuman_v1_5';
 export type ExplainerAvatarScope = 'key_presenter' | 'all_on_camera';
+export type LocalAvatarOptions = {
+  enhance: boolean;
+  shortenPauses: boolean;
+  tempo: number;
+};
 
 export interface ExplainerAvatarModelInfo {
   id: ExplainerAvatarModel;
-  provider: 'local' | 'cloud';
+  provider: 'local' | 'colab' | 'cloud';
   label: string;
   endpoint: string;
   pricePerSecUsd: number;
@@ -46,6 +60,12 @@ export interface ExplainerAvatarLocalStatus {
   hasDefaultPortrait: boolean;
   hasDefaultBaseVideo: boolean;
   reason?: string;
+  latentsync?: {
+    available: boolean;
+    cached: boolean;
+    modelRepo: string;
+    reason: string | null;
+  };
 }
 
 export interface ExplainerAvatarStatus {
@@ -53,6 +73,7 @@ export interface ExplainerAvatarStatus {
   providerLabel?: string;
   defaultModel: ExplainerAvatarModel;
   local: ExplainerAvatarLocalStatus;
+  colab?: { available: boolean; phase?: 'starting' | 'ready' | 'offline' | 'error'; reason?: string };
   models: ExplainerAvatarModelInfo[];
 }
 
@@ -67,6 +88,7 @@ export interface GenerateAvatarItemResult {
 export interface GenerateAvatarResult {
   project: ExplainerProject;
   results: GenerateAvatarItemResult[];
+  jobId?: string;
 }
 
 export interface ExplainerChapter {
@@ -110,6 +132,7 @@ export interface SynthesizeVoiceItemResult {
 export interface SynthesizeVoiceResult {
   project: ExplainerProject;
   results: SynthesizeVoiceItemResult[];
+  jobId?: string;
 }
 
 export interface ExplainerSegment {
@@ -132,9 +155,12 @@ export interface ExplainerSegment {
   recordingAsset?: string;
   recordingHasVideo?: boolean;
   recordingDurationSec?: number;
+  sourceAudioDurationSec?: number;
   voiceProvider?: ExplainerVoiceProvider;
+  voiceSpeedRatio?: number;
   avatarModel?: ExplainerAvatarModel;
   avatarGeneratedAt?: string;
+  localAvatarOptions?: LocalAvatarOptions;
   brollAsset?: string;
   brollKind?: 'image' | 'video';
 }
@@ -246,6 +272,7 @@ export interface ExplainerProject {
   avatarCharacterId?: string;
   avatarModel?: ExplainerAvatarModel;
   avatarPrompt?: string;
+  localAvatarOptions?: LocalAvatarOptions;
   trimSilence: boolean;
   coverTitle: string;
   coverSubtitle: string;
@@ -279,9 +306,29 @@ async function request<T>(path = '', init?: RequestInit): Promise<T> {
     // ignore non-json
   }
   if (!res.ok) {
+    if (res.status === 413 && path.includes('/avatar-base-video')) {
+      throw new Error('文件超过服务端的上传限制。请检查服务是否已更新，或压缩视频后重试。');
+    }
     throw new Error(typeof data.message === 'string' ? data.message : `请求失败（HTTP ${res.status}）`);
   }
   return data as unknown as T;
+}
+
+const BROLL_EXT_MIMES: Record<string, string> = {
+  mp4: 'video/mp4',
+  mov: 'video/quicktime',
+  webm: 'video/webm',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+};
+
+function inferBrollMime(file: File): string {
+  const raw = (file.type || '').split(';', 1)[0].trim();
+  if (raw) return raw;
+  const ext = file.name.split('.').pop()?.toLowerCase() || '';
+  return BROLL_EXT_MIMES[ext] || 'application/octet-stream';
 }
 
 export const explainerApi = {
@@ -307,7 +354,7 @@ export const explainerApi = {
     }),
   detail: (id: string) =>
     request<{ project: ExplainerProject; renderTask: RenderTask | null }>(`/${encodeURIComponent(id)}`),
-  update: (id: string, body: Partial<ExplainerProject>) =>
+  update: (id: string, body: Partial<ExplainerProject> & { expectedUpdatedAt?: string }) =>
     request<ExplainerProject>(`/${encodeURIComponent(id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -340,9 +387,52 @@ export const explainerApi = {
     }),
   deleteVolcengineVoice: () =>
     request<VolcengineVoiceStatus>('/voice/volcengine', { method: 'DELETE' }),
+  previewVolcengineVoice: async (body: {
+    text: string;
+    profileId?: string;
+    speedRatio?: number;
+  }): Promise<Blob> => {
+    const response = await fetch(`${AGENT_BASE}/api/explainer/voice/volcengine/preview`, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(50_000),
+    }).catch(() => {
+      throw new Error('无法连接 AI Studio Server，请确认服务已启动');
+    });
+    sessionResponse(response.status);
+    if (!response.ok) {
+      const payload = (await response.json().catch(() => null)) as { message?: string | string[] } | null;
+      const msg = Array.isArray(payload?.message) ? payload.message.join('；') : payload?.message;
+      throw new Error(msg || `火山引擎试听失败（HTTP ${response.status}）`);
+    }
+    return response.blob();
+  },
+  checkVoice: (project: ExplainerProject, segIds: string[]) =>
+    request<VoiceCheck>(`/${encodeURIComponent(project.id)}/check-voice`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        segIds, updatedAt: project.updatedAt,
+        voiceId: project.voiceId || '', builtinVoice: project.builtinVoice,
+      }),
+    }),
   synthesizeVoice: (
     id: string,
-    body?: { segIds?: string[]; strategy?: SynthesizeVoiceStrategy; overwrite?: boolean },
+    body?: {
+      segIds?: string[];
+      strategy?: SynthesizeVoiceStrategy;
+      expectedVoiceKey?: string;
+      expectedUpdatedAt?: string;
+      speedRatio?: number;
+      overwrite?: boolean;
+      jobId?: string;
+      jobIndex?: number;
+      jobTotal?: number;
+      finalizeJob?: boolean;
+      priorFailed?: boolean;
+    },
   ) =>
     request<SynthesizeVoiceResult>(`/${encodeURIComponent(id)}/synthesize-voice`, {
       method: 'POST',
@@ -350,7 +440,9 @@ export const explainerApi = {
       body: JSON.stringify(body ?? {}),
       signal: AbortSignal.timeout(180_000),
     }),
-  avatarStatus: () => request<ExplainerAvatarStatus>('/avatar/status'),
+  avatarStatus: (checkColab = false, signal?: AbortSignal) =>
+    request<ExplainerAvatarStatus>(checkColab ? '/avatar/status?checkColab=1' : '/avatar/status',
+      signal ? { signal: AbortSignal.any([signal, AbortSignal.timeout(95_000)]) } : undefined),
   uploadAvatarPortrait: (id: string, blob: Blob) => {
     const contentType = (blob.type || 'image/png').split(';', 1)[0].trim();
     return request<{ project: ExplainerProject; uploaded: { asset: string; width: number; height: number } }>(
@@ -419,16 +511,25 @@ export const explainerApi = {
     body?: {
       segIds?: string[];
       model?: ExplainerAvatarModel;
+      localAvatarOptions?: LocalAvatarOptions;
+      colabConfirmed?: boolean;
       scope?: ExplainerAvatarScope;
       prompt?: string;
       overwrite?: boolean;
+      jobId?: string;
+      jobIndex?: number;
+      jobTotal?: number;
+      finalizeJob?: boolean;
+      priorFailed?: boolean;
     },
   ) =>
     request<GenerateAvatarResult>(`/${encodeURIComponent(id)}/generate-avatar`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body ?? {}),
-      signal: AbortSignal.timeout(600_000),
+      signal: AbortSignal.timeout(
+        body?.model === 'local_latentsync' ? 95 * 60_000 : body?.model === 'colab_latentsync' ? 40 * 60_000 : 600_000,
+      ),
     }),
   uploadRecording: (id: string, segId: string, blob: Blob) => {
     const contentType = (blob.type || 'application/octet-stream').split(';', 1)[0].trim();
@@ -447,7 +548,7 @@ export const explainerApi = {
       `/${encodeURIComponent(id)}/segments/${encodeURIComponent(segId)}/broll`,
       {
         method: 'PUT',
-        headers: { 'Content-Type': file.type || 'application/octet-stream' },
+        headers: { 'Content-Type': inferBrollMime(file) },
         body: file,
         signal: AbortSignal.timeout(90_000),
       },

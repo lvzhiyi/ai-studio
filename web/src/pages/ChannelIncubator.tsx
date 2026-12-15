@@ -197,8 +197,7 @@ export function ChannelIncubator({idea}:{idea?:string}) {
                 <button
                   key={`${item.channelTitle}-${idx}`}
                   type="button"
-                  className={`card stack ${active ? 'on' : ''}`}
-                  style={{ textAlign: 'left', cursor: 'pointer', borderColor: active ? 'var(--accent, #2563eb)' : undefined, borderWidth: active ? 2 : 1 }}
+                  className={`card selectable-card stack ${active ? 'on' : ''}`}
                   onClick={() => pickProposal(idx)}
                 >
                   <div className="row wrap" style={{ justifyContent: 'space-between', width: '100%' }}>

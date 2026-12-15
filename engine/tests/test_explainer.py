@@ -752,6 +752,7 @@ class ExplainerPipelineTest(unittest.TestCase):
         self.assertEqual(stacked.shape, (1, 1500, 5, 384))
         chunks = get_whisper_chunk(stacked, 16000, fps=25)
         self.assertEqual(chunks.shape, (25, 50, 384))
+        self.assertEqual(get_whisper_chunk(stacked, 30 * 16000, fps=avatar_local.BASE_VIDEO_FPS).shape[0], 750)
         self.assertEqual(apply_pe(chunks[:2]).shape, (2, 50, 384))
 
         # Mask & pingpong & seamless blend
@@ -793,6 +794,68 @@ class ExplainerPipelineTest(unittest.TestCase):
         self.assertTrue(hasattr(AutoencoderKL, "encode"))
         self.assertTrue(hasattr(UNet2DConditionModel, "__call__"))
 
+    def test_musetalk_crop_keeps_mask_center_aligned_even_near_frame_edge(self):
+        import numpy as np
+
+        from studio import avatar_local
+
+        detector = mock.Mock()
+        # 检测框下沿超出画面时仍保留对称裁切，避免嘴和下巴在模型输入中被挤压。
+        detector.detect.return_value = (None, np.array([
+            [80, 70, 120, 158, 115, 120, 185, 120, 150, 156, 123, 185, 177, 185, 0.99]
+        ]))
+        frame = np.zeros((220, 320, 3), dtype=np.uint8)
+        box, _ = avatar_local.detect_face_features(frame, "", detector=detector)
+        self.assertEqual((box[0], box[2]), (80, 200))
+        self.assertAlmostEqual((box[1] + box[3]) / 2, 120 + 0.65 * (156 - 120))
+        self.assertEqual(box[3], 228)
+
+    def test_musetalk_uses_up_to_60s_of_base_before_reversing(self):
+        from contextlib import ExitStack
+
+        from studio import avatar_local
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(config, "ROOT", Path(tmp)),
+            mock.patch.object(avatar_local, "validate_face_in_video", return_value=True),
+        ):
+            for seconds in (30, 31, 60, 61):
+                with self.subTest(seconds=seconds):
+                    kept = min(seconds, 60)
+                    count = kept * 25
+                    ident = str(uuid.uuid4())
+                    src = Path(tmp) / f"input-{seconds}.mp4"
+                    # 24fps 转 25fps。保留段的最后十秒为白色，超长部分恢复为黑色。
+                    subprocess.run([
+                        "ffmpeg", "-v", "error", "-f", "lavfi",
+                        "-i", f"color=black:s=160x90:r=24:d={seconds}",
+                        "-vf", f"drawbox=color=white:t=fill:enable='gte(t,{kept - 10})*lt(t,{kept})'",
+                        "-c:v", "libx264", str(src),
+                    ], check=True, capture_output=True)
+                    info = explainer.save_avatar_base_video("local", ident, src.read_bytes(), "video/mp4")
+                    base = explainer.folder("local", ident) / info["asset"]
+                    self.assertEqual(info["durationSec"], kept)
+                    self.assertEqual(self._count_video_frames(base), count)
+                    frames = avatar_local._read_video_frames(base)
+                    self.assertEqual(len(frames), count)
+                    self.assertLess(frames[count - 251].mean(), 10)
+                    self.assertGreater(frames[count - 250].mean(), 245)
+                    self.assertGreater(frames[-1].mean(), 245)
+                    cycle = avatar_local.pingpong_indices(len(frames))
+                    self.assertEqual(cycle[:count], list(range(count)))
+                    self.assertEqual(cycle[count], count - 2)
+                    with ExitStack() as stack:
+                        # 首次建缓存需反复从头解码。热缓存命中时短配音只需逐帧读取前缀。
+                        stream = avatar_local._open_video_frames(base, count, stack)
+                        self.assertNotIsInstance(stream, list)
+                        for _ in range(2):
+                            self.assertTrue(all((a == b).all() for a, b in zip(stream, frames, strict=True)))
+                        self.assertTrue((stream[0] == frames[0]).all())
+                        loop = avatar_local._open_video_frames(base, count + 1, stack)
+                        self.assertEqual(len(loop), count)
+                        self.assertTrue((loop[cycle[count]] == frames[count - 2]).all())
+
     def test_local_avatar_status_base_video_default_reuse_and_generation(self):
         self.assertEqual(explainer.STATIC_MEDIA_ASSETS.get("avatar_base.mp4"), "video/mp4")
         with tempfile.TemporaryDirectory() as tmp:
@@ -806,14 +869,22 @@ class ExplainerPipelineTest(unittest.TestCase):
                 client = TestClient(web_app.create_app())
 
                 # 1) 本地状态探测
-                with mock.patch.object(
-                    explainer.avatar_local,
-                    "local_avatar_status",
-                    return_value={"available": True, "cached": False, "modelRepo": "mlx-community/MuseTalk-1.5-fp16", "reason": None},
+                latentsync_status = {
+                    "available": False, "cached": False,
+                    "modelRepo": "mlpupil/latentsync-1.6-mlx", "reason": "未安装本地 LatentSync",
+                }
+                with (
+                    mock.patch.object(
+                        explainer.avatar_local,
+                        "local_avatar_status",
+                        return_value={"available": True, "cached": False, "modelRepo": "mlx-community/MuseTalk-1.5-fp16", "reason": None},
+                    ),
+                    mock.patch.object(explainer.latentsync_local, "status", return_value=latentsync_status),
                 ):
                     st = client.get("/api/explainer/local/avatar/local-status")
                     self.assertEqual(st.status_code, 200)
                     self.assertTrue(st.json()["available"])
+                    self.assertEqual(st.json()["latentsync"], latentsync_status)
                     self.assertFalse(st.json()["hasDefaultBaseVideo"])
 
                 # 2) 上传动态底片并同时保存全局默认（自动提取首帧人像照）
@@ -833,6 +904,17 @@ class ExplainerPipelineTest(unittest.TestCase):
                 work1 = explainer.folder("local", ident1)
                 self.assertTrue((work1 / "avatar_base.mp4").is_file())
                 self.assertTrue((work1 / "avatar_portrait.png").is_file())
+
+                # 超限时不替换已有底片。用小上限模拟超限请求，避免分配大块测试数据。
+                self.assertEqual(explainer.MAX_AVATAR_BASE_VIDEO_BYTES, 128 * 1024 * 1024)
+                before = (work1 / "avatar_base.mp4").read_bytes()
+                with mock.patch.object(explainer, "MAX_AVATAR_BASE_VIDEO_BYTES", 8):
+                    rejected = client.put(
+                        f"/api/explainer/local/{ident1}/avatar-base-video?saveDefault=1",
+                        content=b"123456789", headers={"content-type": "video/mp4"},
+                    )
+                self.assertEqual(rejected.status_code, 413)
+                self.assertEqual((work1 / "avatar_base.mp4").read_bytes(), before)
 
                 # 3) 新项目一键套用全局默认分身
                 r_apply = client.post(f"/api/explainer/local/{ident2}/avatar/apply-default")

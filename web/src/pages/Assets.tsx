@@ -1,7 +1,10 @@
+import { Image } from "antd";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { API_BASE, api, VOICE_OPTIONS, VOICES, type SceneAsset, type VoiceAsset } from "../api";
 import { ErrorBox, Field, Loading, Tabs } from "../components/ui";
+import { explainerApi } from "../explainer-api";
 import { go, href, useAsync } from "../hooks";
+import { modelApi, VOICE_SPEED_OPTIONS, type ModelProfile, type ModelSettingsView } from "../model-api";
 import { Characters } from "./Characters";
 import { CardDelete } from "../components/CardDelete";
 
@@ -11,6 +14,7 @@ const SAMPLE_DESIGN_TEXT = {
   english: "The morning light feels warm by the window today, let me tell you what happened next.",
 } as const;
 const DEFAULT_SAMPLE_LINE = "大家好，这是我刚刚录制克隆好的专属声音，听听看自然不自然。";
+const DEFAULT_VOLCENGINE_PREVIEW_LINE = "最近很多人问我这个工具怎么用，今天直接用实测带你一步跑通。";
 const MAX_VOICE_REC_SEC = 28;
 const MIN_VOICE_REC_SEC = 1.2;
 
@@ -267,46 +271,439 @@ function VoiceRefRecorder({
 export function Assets({ tab }: { tab?: string }) {
   const active = tab === "scenes" || tab === "voices" ? tab : "characters";
   return <div className="stack">
-    <div className="page-head"><div><h1>资产库</h1><p className="muted">角色、场景和音色可跨项目复用，在「编辑分镜」中为每个镜头选择。</p></div></div>
+    <div className="page-head"><div><h1>资产库</h1><p className="muted">角色、场景和音色可跨项目复用；云端火山音色用于口播工坊，本地音色用于分镜与口播。</p></div></div>
     <Tabs tabs={tabs} active={active} onChange={(key) => go("assets", key)} />
-    {active === "characters" ? <Characters /> : <PresetList key={active} kind={active} />}
+    {active === "characters" ? <Characters embedded /> : active === "voices" ? <VoicesWorkspace /> : <PresetList key="scenes" />}
   </div>;
 }
 
-function PresetList({ kind }: { kind: "scenes" | "voices" }) {
-  const { data, error, reload, setData } = useAsync<SceneAsset[] | VoiceAsset[]>(kind === "scenes" ? api.scenes : api.voices, [kind]);
+function PresetList() {
+  const { data, error, reload, setData } = useAsync<SceneAsset[]>(api.scenes, []);
   const [selected, select] = useState<string>();
   const item = data?.find((entry) => entry.id === selected);
-  const label = kind === "scenes" ? "场景" : "音色";
   if (error) return <ErrorBox error={error} onRetry={reload} />;
   if (!data) return <Loading />;
   return <div className="split">
     <aside className="card stack side-list">
-      <button className="btn" onClick={() => select(undefined)}>＋ 新建{label}</button>
+      <button className="btn" onClick={() => select(undefined)}>＋ 新建场景</button>
       {data.map((entry) => <div key={entry.id} className="deletable role-row">
-        <button className={`list-row ${entry.id === selected ? "on" : ""}`} title={`编辑${label}：${entry.name}`}
+        <button className={`list-row ${entry.id === selected ? "on" : ""}`} title={`编辑场景：${entry.name}`}
           onClick={() => select(entry.id)}>
-          {entry.name}{"mode" in entry && entry.mode === "clone" ? " · 克隆" : ""}
+          {entry.name}
         </button>
-        <CardDelete name={entry.name} detail={`将从资产库移除此${label}，已有作品中的素材保留。`} remove={async () => {
-          await api.removeAsset(kind, entry.id);
+        <CardDelete name={entry.name} detail="将从资产库移除此场景，已有作品中的素材保留。" remove={async () => {
+          await api.removeAsset("scenes", entry.id);
           select(current => current === entry.id ? undefined : current);
           reload();
         }} />
       </div>)}
     </aside>
-    <PresetForm key={item?.id ?? "new"} label={label} item={item} onSaved={(saved) => {
-      // A new record is known immediately; the refreshed list also includes updates made elsewhere.
-      if ("description" in saved) setData([...data.filter((entry): entry is SceneAsset => "description" in entry && entry.id !== saved.id), saved]);
-      else setData([...data.filter((entry): entry is VoiceAsset => "voice" in entry && entry.id !== saved.id), saved]);
+    <PresetForm key={item?.id ?? "new"} label="场景" item={item} onSaved={(saved) => {
+      if ("description" in saved) {
+        setData([...data.filter((entry) => entry.id !== saved.id), saved]);
+      }
       select(saved.id);
       reload();
     }} reload={reload} />
   </div>;
 }
 
-function PresetForm({ item, label, onSaved, reload }: {
-  item?: SceneAsset | VoiceAsset; label: string; onSaved: (saved: SceneAsset | VoiceAsset) => void; reload: () => void;
+type VoiceSelection =
+  | { kind: "cloud"; id: string }
+  | { kind: "local"; id: string }
+  | { kind: "new-local" };
+
+function VoicesWorkspace() {
+  const { data: localVoices, error: localError, reload: reloadLocal, setData: setLocalVoices } = useAsync<VoiceAsset[]>(api.voices, []);
+  const [modelView, setModelView] = useState<ModelSettingsView>();
+  const [cloudLoading, setCloudLoading] = useState(true);
+  const [cloudError, setCloudError] = useState("");
+  const [cloudBusy, setCloudBusy] = useState(false);
+  const [selection, setSelection] = useState<VoiceSelection>({ kind: "new-local" });
+
+  const loadCloud = useCallback(async () => {
+    setCloudLoading(true);
+    setCloudError("");
+    try {
+      setModelView(await modelApi.get());
+    } catch (err) {
+      setCloudError(err instanceof Error ? err.message : "无法读取云端火山音色配置");
+    } finally {
+      setCloudLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadCloud();
+  }, [loadCloud]);
+
+  const cloudVoices = modelView?.profiles.filter((p) => p.kind === "voice") ?? [];
+  const activeCloudId = modelView?.active.voice;
+  const activeCloudVoice = cloudVoices.find((p) => p.id === activeCloudId);
+  const selectedCloud = selection.kind === "cloud" ? cloudVoices.find((p) => p.id === selection.id) : undefined;
+  const selectedLocal = selection.kind === "local" ? localVoices?.find((v) => v.id === selection.id) : undefined;
+
+  useEffect(() => {
+    if (selection.kind === "cloud" && modelView && !cloudVoices.some((p) => p.id === selection.id)) {
+      setSelection({ kind: "new-local" });
+    } else if (selection.kind === "local" && localVoices && !localVoices.some((v) => v.id === selection.id)) {
+      setSelection({ kind: "new-local" });
+    }
+  }, [selection, modelView, cloudVoices, localVoices]);
+
+  async function switchToLocalDefault() {
+    setCloudBusy(true);
+    setCloudError("");
+    try {
+      setModelView(await modelApi.select("voice", "local"));
+    } catch (err) {
+      setCloudError(err instanceof Error ? err.message : "切换失败");
+    } finally {
+      setCloudBusy(false);
+    }
+  }
+
+  return <div className="split">
+    <aside className="card stack side-list">
+      <div className="stack tight">
+        <div className="voice-group-head">
+          <strong>云端音色 · 火山声音复刻</strong>
+          <a className="small" href={href("models", "add", "voice")}>+ 添加</a>
+        </div>
+        <p className="muted small" style={{ margin: 0 }}>用于口播工坊（按字数计费）</p>
+        {cloudLoading && !modelView ? (
+          <p className="muted small" style={{ margin: 0 }}>正在读取云端音色…</p>
+        ) : cloudError ? (
+          <div className="stack tight">
+            <p className="small" style={{ margin: 0, color: "var(--critical)" }}>{cloudError}</p>
+            <div><button type="button" className="btn small" onClick={() => void loadCloud()}>重试</button></div>
+          </div>
+        ) : cloudVoices.length === 0 ? (
+          <div className="stack tight">
+            <p className="muted small" style={{ margin: 0 }}>暂无火山音色</p>
+            <a className="small" href={href("models", "add", "voice")}>去模型管理添加 →</a>
+          </div>
+        ) : cloudVoices.map((profile) => {
+          const isOn = selectedCloud?.id === profile.id;
+          const isActive = profile.id === activeCloudId;
+          const ver = profile.provider === "volcengineVoice2" ? "火山 2.0" : "火山 1.0";
+          const speed = profile.speedRatio ?? 1;
+          return <div key={profile.id} className="deletable role-row">
+            <button
+              type="button"
+              className={`list-row ${isOn ? "on" : ""}`}
+              title={`编辑云端音色：${profile.name}`}
+              onClick={() => setSelection({ kind: "cloud", id: profile.id })}
+            >
+              <div className="stack tight grow" style={{ minWidth: 0 }}>
+                <span style={{ overflowWrap: "anywhere" }}>{profile.name}</span>
+                <span className="voice-row-meta">
+                  <span className="voice-tag">{ver}</span>
+                  <span className="voice-tag">{speed}x</span>
+                  {isActive && <span className="voice-ready-badge">口播使用中</span>}
+                </span>
+              </div>
+            </button>
+            <CardDelete
+              name={profile.name}
+              detail="将从模型管理与音色库移除此火山音色连接（含已保存密钥），已有作品中的音频保留。"
+              remove={async () => {
+                const next = await modelApi.remove(profile.id);
+                setModelView(next);
+                setSelection((curr) =>
+                  curr.kind === "cloud" && curr.id === profile.id ? { kind: "new-local" } : curr,
+                );
+              }}
+            />
+          </div>;
+        })}
+      </div>
+
+      <hr className="voice-group-divider" />
+
+      <div className="stack tight">
+        <div className="voice-group-head">
+          <strong>本地音色 · Qwen3-TTS</strong>
+          {!activeCloudId && !cloudLoading && !cloudError && (
+            <span className="voice-ready-badge">口播使用中</span>
+          )}
+        </div>
+        <p className="muted small" style={{ margin: 0 }}>免费离线 · 用于分镜配音与口播</p>
+        <button type="button" className="btn" onClick={() => setSelection({ kind: "new-local" })}>＋ 新建本地音色</button>
+        {localError ? (
+          <ErrorBox error={localError} onRetry={reloadLocal} />
+        ) : !localVoices ? (
+          <Loading />
+        ) : localVoices.map((entry) => {
+          const isOn = selectedLocal?.id === entry.id;
+          const subLabel = entry.mode === "clone"
+            ? (entry.ref_audio && (entry.ref_text || "").trim() ? "克隆 · 已就绪" : "克隆 · 待录干声")
+            : `内置 · ${entry.voice || "未选"}`;
+          return <div key={entry.id} className="deletable role-row">
+            <button
+              type="button"
+              className={`list-row ${isOn ? "on" : ""}`}
+              title={`编辑本地音色：${entry.name}`}
+              onClick={() => setSelection({ kind: "local", id: entry.id })}
+            >
+              <div className="stack tight grow" style={{ minWidth: 0 }}>
+                <span style={{ overflowWrap: "anywhere" }}>{entry.name}</span>
+                <span className="voice-row-meta">
+                  <span className="voice-tag">{subLabel}</span>
+                </span>
+              </div>
+            </button>
+            <CardDelete
+              name={entry.name}
+              detail="将从资产库移除此音色，已有作品中的素材保留。"
+              remove={async () => {
+                await api.removeAsset("voices", entry.id);
+                setSelection((curr) =>
+                  curr.kind === "local" && curr.id === entry.id ? { kind: "new-local" } : curr,
+                );
+                reloadLocal();
+              }}
+            />
+          </div>;
+        })}
+      </div>
+    </aside>
+
+    {selectedCloud ? (
+      <VolcengineVoiceEditor
+        key={selectedCloud.id}
+        profile={selectedCloud}
+        isActive={selectedCloud.id === activeCloudId}
+        onViewChange={setModelView}
+      />
+    ) : (
+      <PresetForm
+        key={selectedLocal?.id ?? "new"}
+        label="音色"
+        item={selectedLocal}
+        activeCloudVoice={activeCloudVoice}
+        onSwitchToLocal={switchToLocalDefault}
+        switchingVoice={cloudBusy}
+        onSaved={(saved) => {
+          if ("voice" in saved && localVoices) {
+            setLocalVoices([...localVoices.filter((entry) => entry.id !== saved.id), saved]);
+            setSelection({ kind: "local", id: saved.id });
+          }
+          reloadLocal();
+        }}
+        reload={reloadLocal}
+      />
+    )}
+  </div>;
+}
+
+function VolcengineVoiceEditor({
+  profile,
+  isActive,
+  onViewChange,
+}: {
+  profile: ModelProfile;
+  isActive: boolean;
+  onViewChange: (view: ModelSettingsView) => void;
+}) {
+  const [name, setName] = useState(profile.name);
+  const [speedRatio, setSpeedRatio] = useState(String(profile.speedRatio ?? 1));
+  const [speakerId, setSpeakerId] = useState(profile.speakerId ?? "");
+  const [model, setModel] = useState(profile.model);
+  const [previewText, setPreviewText] = useState(DEFAULT_VOLCENGINE_PREVIEW_LINE);
+  const [previewUrl, setPreviewUrl] = useState("");
+  const previewUrlRef = useRef("");
+  const [busy, setBusy] = useState<"" | "save" | "select" | "preview">("");
+  const [status, setStatus] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    return () => {
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+        previewUrlRef.current = "";
+      }
+    };
+  }, []);
+
+  const isV2 = profile.provider === "volcengineVoice2";
+  const currentSpeedNum = Number(speedRatio);
+  const hasPresetSpeed = VOICE_SPEED_OPTIONS.some((opt) => Number(opt.value) === currentSpeedNum);
+  const dirty =
+    name.trim() !== profile.name ||
+    currentSpeedNum !== (profile.speedRatio ?? 1) ||
+    speakerId.trim() !== (profile.speakerId ?? "") ||
+    model.trim() !== profile.model;
+
+  async function runSave(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy("save");
+    setError("");
+    setStatus("");
+    try {
+      const next = await modelApi.update(profile.id, {
+        name: name.trim(),
+        speakerId: speakerId.trim(),
+        model: model.trim(),
+        speedRatio: currentSpeedNum,
+      });
+      onViewChange(next);
+      setStatus("音色设置已保存，新合成将使用更新后的配置。");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "保存失败");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function toggleActive(targetId: string, msg: string) {
+    setBusy("select");
+    setError("");
+    setStatus("");
+    try {
+      const next = await modelApi.select("voice", targetId);
+      onViewChange(next);
+      setStatus(msg);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "切换失败");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function handlePreview() {
+    if (!previewText.trim()) return;
+    setBusy("preview");
+    setError("");
+    setStatus("");
+    try {
+      const blob = await explainerApi.previewVolcengineVoice({
+        text: previewText.trim(),
+        profileId: profile.id,
+        speedRatio: currentSpeedNum,
+      });
+      if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
+      const url = URL.createObjectURL(blob);
+      previewUrlRef.current = url;
+      setPreviewUrl(url);
+      setStatus(`已按 ${speedRatio}x 语速生成试听。`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "试听失败");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  return <section className="card stack grow">
+    <div className="row wrap" style={{ justifyContent: "space-between", alignItems: "center" }}>
+      <div className="row wrap" style={{ alignItems: "center", gap: 8 }}>
+        <h2 style={{ margin: 0 }}>云端音色：{profile.name}</h2>
+        <span className="voice-tag">{isV2 ? "火山声音复刻 2.0 (v3)" : "火山声音复刻 1.0 (v1)"}</span>
+        {isActive ? (
+          <span className="voice-ready-badge">当前口播使用中</span>
+        ) : (
+          <span className="voice-tag">未设为口播默认</span>
+        )}
+      </div>
+      <a className="small" href={href("models", "connections")}>去模型管理更换密钥 / 新增 →</a>
+    </div>
+
+    <div className="voice-scope-banner">
+      <span>用于「口播工坊」配音；密钥加密保存在服务端，调整名称与语速无需重填密钥。分镜镜头配音目前仍使用下方本地音色。</span>
+      <div className="row wrap" style={{ gap: 8 }}>
+        {isActive ? (
+          <>
+            <button
+              type="button"
+              className="btn small"
+              disabled={Boolean(busy)}
+              onClick={() => void toggleActive("local", "已将口播默认声音切回本地 Qwen3-TTS。")}
+            >
+              切回本地 Qwen3-TTS
+            </button>
+            <a className="btn small primary" href={href("explainer")}>去口播工坊使用 →</a>
+          </>
+        ) : (
+          <button
+            type="button"
+            className="btn small primary"
+            disabled={Boolean(busy)}
+            onClick={() => void toggleActive(profile.id, `已将「${profile.name}」设为当前口播声音。`)}
+          >
+            设为当前口播声音
+          </button>
+        )}
+      </div>
+    </div>
+
+    <form className="stack" onSubmit={(e) => void runSave(e)}>
+      <div className="form-row">
+        <Field size="md" label="音色名称">
+          <input required maxLength={60} value={name} onChange={(e) => setName(e.target.value)} />
+        </Field>
+        <Field size="md" label="默认语速" hint="支持直接试听对比不同语速，满意后点保存。">
+          <select value={speedRatio} onChange={(e) => setSpeedRatio(e.target.value)}>
+            {!hasPresetSpeed && speedRatio && <option value={speedRatio}>{speedRatio}x（自定义）</option>}
+            {VOICE_SPEED_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>{opt.label}</option>
+            ))}
+          </select>
+        </Field>
+      </div>
+      <div className="form-row">
+        <Field size="md" label="Speaker ID">
+          <input required maxLength={128} spellCheck={false} value={speakerId} onChange={(e) => setSpeakerId(e.target.value)} />
+        </Field>
+        <Field size="md" label={isV2 ? "Resource ID" : "Cluster"}>
+          <input required maxLength={160} spellCheck={false} value={model} onChange={(e) => setModel(e.target.value)} />
+        </Field>
+      </div>
+      {profile.appIdMasked && (
+        <p className="muted small" style={{ margin: 0 }}>已绑定 AppID：<code>{profile.appIdMasked}</code>（密钥只保存在服务端，页面不回显）</p>
+      )}
+      <div>
+        <button className="btn primary" disabled={!dirty || Boolean(busy)}>
+          {busy === "save" ? "保存中…" : "保存音色设置"}
+        </button>
+      </div>
+    </form>
+
+    <div className="stack tight">
+      <h3>在线试听（火山引擎）</h3>
+      <Field size="lg" label="试听文本" hint="将直接按上方下拉框选中的语速发起一次合成（无需先保存即可对比），按试听字数计费。">
+        <textarea
+          maxLength={200}
+          rows={2}
+          value={previewText}
+          onChange={(e) => setPreviewText(e.target.value)}
+        />
+      </Field>
+      <div>
+        <button
+          type="button"
+          className="btn"
+          disabled={Boolean(busy) || !previewText.trim()}
+          onClick={() => void handlePreview()}
+        >
+          {busy === "preview" ? "正在合成试听…" : `试听当前语速（${speedRatio}x）`}
+        </button>
+      </div>
+      {previewUrl && <audio controls autoPlay src={previewUrl} />}
+    </div>
+
+    {status && <div role="status">{status}</div>}
+    {error && <ErrorBox error={error} />}
+  </section>;
+}
+
+function PresetForm({ item, label, onSaved, reload, activeCloudVoice, onSwitchToLocal, switchingVoice }: {
+  item?: SceneAsset | VoiceAsset;
+  label: string;
+  onSaved: (saved: SceneAsset | VoiceAsset) => void;
+  reload: () => void;
+  activeCloudVoice?: ModelProfile;
+  onSwitchToLocal?: () => Promise<void>;
+  switchingVoice?: boolean;
 }) {
   const voice = item && "voice" in item ? item : undefined;
   const scene = item && "description" in item ? item : undefined;
@@ -412,6 +809,24 @@ function PresetForm({ item, label, onSaved, reload }: {
 
   return <section className="card stack grow">
     <h2>{item ? `编辑${label}：${item.name}` : `新建${label}`}</h2>
+    {label === "音色" && (
+      <div className="voice-scope-banner">
+        <span>本地音色（Qwen3-TTS）· 免费离线，可用于分镜与口播。</span>
+        {activeCloudVoice && onSwitchToLocal && (
+          <div className="row wrap" style={{ gap: 8 }}>
+            <span>当前「口播工坊」默认使用的是云端音色「{activeCloudVoice.name}」</span>
+            <button
+              type="button"
+              className="btn small"
+              disabled={switchingVoice}
+              onClick={() => void onSwitchToLocal()}
+            >
+              {switchingVoice ? "切换中…" : "切回本地 Qwen3-TTS"}
+            </button>
+          </div>
+        )}
+      </div>
+    )}
     <form className="stack" onSubmit={(event) => {
       event.preventDefault();
       void run(async () => {
@@ -474,9 +889,13 @@ function PresetForm({ item, label, onSaved, reload }: {
     {label === "场景" && <div className="stack tight">
       <h3>场景图</h3>
       <p className="muted small">{scene ? "按描述生成或直接上传，任选一种。" : "先保存场景，再选择生成或上传。"}</p>
-      {scene?.image && <a href={API_BASE + scene.image} target="_blank" rel="noreferrer">
-        <img src={API_BASE + scene.image} alt={`${scene.name} · 场景图`} style={{ maxWidth: "100%", maxHeight: 320 }} />
-      </a>}
+      {scene?.image && (
+        <Image
+          src={API_BASE + scene.image}
+          alt={`${scene.name} · 场景图`}
+          styles={{ root: { maxWidth: 320 }, image: { maxHeight: 240, objectFit: "contain", borderRadius: 8 } }}
+        />
+      )}
       <div><button className="btn" disabled={!scene || dirty || busy || !!job} onClick={() => void run(async () => {
         if (!scene) return;
         const result = await api.generateSceneImage(scene.id);

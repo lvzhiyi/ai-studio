@@ -83,9 +83,26 @@ export class ExplainerController {
     return this.service.deleteVolcengineVoice(scopeOf(req));
   }
 
+  @Post('voice/volcengine/preview')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  async previewVolcengineVoice(@Req() req: StudioRequest, @Res() res: Response, @Body() body: unknown) {
+    const abort = new AbortController();
+    res.once('close', () => abort.abort());
+    const timer = setTimeout(() => abort.abort(), 45_000);
+    try {
+      const wav = await this.service.previewVolcengineVoice(scopeOf(req), body, abort.signal);
+      if (res.destroyed) return;
+      res.status(200).type('audio/wav');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.send(wav);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   @Get('avatar/status')
-  avatarStatus(@Req() req: StudioRequest) {
-    return this.service.getAvatarStatus(scopeOf(req));
+  avatarStatus(@Req() req: StudioRequest, @Query('checkColab') checkColab?: string) {
+    return this.service.getAvatarStatus(scopeOf(req), checkColab === '1');
   }
 
   @Get(':id')
@@ -130,6 +147,11 @@ export class ExplainerController {
   polish(@Req() req: StudioRequest, @Param('id') id: string, @Body() body: unknown) {
     const f = body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
     return this.service.polishWithTake(scopeOf(req), id, f.personalTake);
+  }
+
+  @Post(':id/check-voice')
+  checkVoice(@Req() req: StudioRequest, @Param('id') id: string, @Body() body: unknown) {
+    return this.service.checkVoice(scopeOf(req), id, body);
   }
 
   @Post(':id/synthesize-voice')

@@ -171,9 +171,9 @@ class MuseTalkPipeline:
             dtype=dtype,
         )
 
-    def extract_audio_chunks(self, wav_path: Path, *, fps: int = 25) -> mx.array:
+    def extract_audio_chunks(self, wav_path: Path | np.ndarray, *, fps: int = 25) -> mx.array:
         """Convert audio file into per-frame Whisper cross-attn chunks (N, 50, 384)."""
-        wav = load_audio_16k_mono(wav_path)
+        wav = wav_path if isinstance(wav_path, np.ndarray) else load_audio_16k_mono(wav_path)
         segs = [wav[i : i + N_SAMPLES] for i in range(0, max(len(wav), 1), N_SAMPLES)]
         feats = []
         for seg in segs:

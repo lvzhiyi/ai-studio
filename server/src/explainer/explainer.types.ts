@@ -16,16 +16,24 @@ export type ExplainerVisualType =
   | 'screen_demo'
   | 'info_card';
 export type ExplainerCardKind = 'metric' | 'bullets' | 'compare' | 'pitfalls';
+export type LocalAvatarModel = 'local_musetalk' | 'local_latentsync';
 export type ExplainerAvatarModel =
-  | 'local_musetalk'
+  | LocalAvatarModel
+  | 'colab_latentsync'
   | 'kling_avatar_v2_std'
   | 'kling_avatar_v2_pro'
   | 'omnihuman_v1_5';
 export type ExplainerAvatarScope = 'key_presenter' | 'all_on_camera';
 
+export interface LocalAvatarOptions {
+  enhance: boolean;
+  shortenPauses: boolean;
+  tempo: number;
+}
+
 export interface ExplainerAvatarModelInfo {
   id: ExplainerAvatarModel;
-  provider: 'local' | 'cloud';
+  provider: 'local' | 'colab' | 'cloud';
   label: string;
   endpoint: string;
   pricePerSecUsd: number;
@@ -40,6 +48,12 @@ export interface ExplainerAvatarLocalStatus {
   hasDefaultPortrait: boolean;
   hasDefaultBaseVideo: boolean;
   reason?: string;
+  latentsync?: {
+    available: boolean;
+    cached: boolean;
+    modelRepo: string;
+    reason: string | null;
+  };
 }
 
 export interface ExplainerAvatarStatus {
@@ -47,6 +61,11 @@ export interface ExplainerAvatarStatus {
   providerLabel?: string;
   defaultModel: ExplainerAvatarModel;
   local: ExplainerAvatarLocalStatus;
+  colab?: {
+    available: boolean;
+    phase?: 'starting' | 'ready' | 'offline' | 'error';
+    reason?: string;
+  };
   models: ExplainerAvatarModelInfo[];
 }
 
@@ -61,6 +80,7 @@ export interface GenerateAvatarItemResult {
 export interface GenerateAvatarResult {
   project: ExplainerProject;
   results: GenerateAvatarItemResult[];
+  jobId?: string;
 }
 
 export interface ExplainerChapter {
@@ -104,6 +124,7 @@ export interface SynthesizeVoiceItemResult {
 export interface SynthesizeVoiceResult {
   project: ExplainerProject;
   results: SynthesizeVoiceItemResult[];
+  jobId?: string;
 }
 
 export interface ExplainerSegment {
@@ -127,8 +148,15 @@ export interface ExplainerSegment {
   recordingHasVideo?: boolean;
   recordingDurationSec?: number;
   voiceProvider?: 'local' | 'volcengine';
+  voiceSpeedRatio?: number;
+  /** 合成时的模型与音色指纹。老录音可能只有来源和语速。 */
+  voiceModelKey?: string;
   avatarModel?: ExplainerAvatarModel;
   avatarGeneratedAt?: string;
+  /** 本段已生成视频使用的参数。修改项目偏好不影响已有视频。 */
+  localAvatarOptions?: LocalAvatarOptions;
+  /** 本机调整节奏前的原始 WAV 时长，供切换云端时校验与估算。 */
+  sourceAudioDurationSec?: number;
   brollAsset?: string;
   brollKind?: 'image' | 'video';
 }
@@ -241,6 +269,7 @@ export interface ExplainerProject {
   avatarCharacterId?: string;
   avatarModel?: ExplainerAvatarModel;
   avatarPrompt?: string;
+  localAvatarOptions?: LocalAvatarOptions;
   trimSilence: boolean;
   coverTitle: string;
   coverSubtitle: string;

@@ -1,11 +1,13 @@
+import { Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EngineError } from '../agent/engine-port';
 import type { EnginePreviewJob, StudioEngineAdapter } from '../agent/studio-engine.adapter';
+import { BudgetExceededException } from '../cost/cost.types';
 import type { ModelSettings } from '../llm/model-settings';
-import { AutopilotService } from './autopilot.service';
+import { AutopilotService, validateWebhookUrl } from './autopilot.service';
 import { VlogStore, type Character } from './vlog.store';
 
 describe('AutopilotService（指数退避重试与仅重跑失败片段）', () => {
@@ -208,5 +210,149 @@ describe('AutopilotService（指数退避重试与仅重跑失败片段）', () 
     expect(exporting.phase).toBe('exporting');
     const succeeded = await service.advance(owner, task.id);
     expect(succeeded.phase).toBe('succeeded');
+  });
+
+  it('覆盖 start 复用/清理、waiting_portrait 退避与流转、get/listByOwner 与 BudgetExceededException', async () => {
+    const warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    let fakeNow = 1_700_000_000_000;
+    const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    const { project, episode } = setupEpisode(1);
+    store.updateRender(owner, project.id, episode.id, {
+      shots: { 1: { jobId: 'old-j1', requestId: 'req-1', rejected: true } },
+      export: { jobId: 'old-exp', requestId: 'req-exp', rejected: true },
+    });
+
+    const advSpy = jest.spyOn(service, 'advance').mockImplementation(async (_o, id) => service.get(owner, id));
+    const started = service.start({
+      owner,
+      projectId: project.id,
+      episodeId: episode.id,
+      portraitJobId: 'pj-1',
+    });
+    expect(started.phase).toBe('waiting_portrait');
+    const cleanedEp = store.renderEpisode(owner, project.id, episode.id);
+    expect(cleanedEp.render?.shots[1]).toBeUndefined();
+    expect(cleanedEp.render?.export).toBeUndefined();
+
+    // 重复 start 复用已有任务并补充 webhookUrl
+    const reused = service.start({
+      owner,
+      projectId: project.id,
+      episodeId: episode.id,
+      webhookUrl: 'http://127.0.0.1/hook',
+    });
+    expect(reused.id).toBe(started.id);
+    expect(reused.webhookUrl).toBe('http://127.0.0.1/hook');
+    advSpy.mockRestore();
+
+    // get 与 listByOwner
+    expect(service.get(owner, started.id).id).toBe(started.id);
+    expect(service.listByOwner(owner).length).toBe(1);
+    expect(() => service.get(owner, '00000000-0000-4000-8000-000000000000')).toThrow(NotFoundException);
+
+    // waiting_portrait: running -> retryable failure -> succeeded -> rendering_shots
+    engine.characterJobStatus.mockResolvedValueOnce({ id: 'pj-1', status: 'running', stage: null, progress: null });
+    const stillWaiting = await service.advance(owner, started.id);
+    expect(stillWaiting.phase).toBe('waiting_portrait');
+
+    engine.characterJobStatus.mockResolvedValueOnce({
+      id: 'pj-1', status: 'failed', stage: null, progress: null, retryable: true, errorKind: 'busy',
+    });
+    engine.generatePortrait.mockResolvedValueOnce({ id: 'pj-2', status: 'queued', stage: null, progress: null });
+    const retriedPortrait = await service.advance(owner, started.id);
+    expect(retriedPortrait.portraitJobId).toBe('pj-2');
+    expect(retriedPortrait.retryCount).toBe(1);
+
+    // nextRetryAt 未到期直接返回
+    const skipped = await service.advance(owner, started.id);
+    expect(skipped.portraitJobId).toBe('pj-2');
+    expect(engine.characterJobStatus).toHaveBeenCalledTimes(2);
+
+    fakeNow += 35;
+    engine.characterJobStatus.mockResolvedValueOnce({ id: 'pj-2', status: 'succeeded', stage: null, progress: null });
+    engine.characters.mockResolvedValue([{ ...character, portrait: '/files/new-p.png' }]);
+    engine.submitVlog.mockResolvedValueOnce({ id: 's1', status: 'queued', stage: null, progress: null });
+    const advanced = await service.advance(owner, started.id);
+    expect(engine.characterJobStatus).toHaveBeenCalledTimes(3);
+    expect(advanced.phase).toBe('rendering_shots');
+
+    // BudgetExceededException 与非重试 portrait 失败 + webhook 投递
+    const prevFetch = global.fetch;
+    const fetchMock = jest.fn().mockResolvedValue(new Response('{}', { status: 200 }));
+    global.fetch = fetchMock as unknown as typeof fetch;
+    try {
+      const ep2 = setupEpisode(1);
+      engine.characterJobStatus.mockResolvedValueOnce({ id: 'pj-bad', status: 'failed', stage: null, progress: null, retryable: false });
+      const t2 = service.start({
+        owner,
+        projectId: ep2.project.id,
+        episodeId: ep2.episode.id,
+        portraitJobId: 'pj-bad',
+        webhookUrl: 'http://127.0.0.1/cb',
+      });
+      const failPortrait = await service.advance(owner, t2.id);
+      expect(failPortrait.phase).toBe('failed');
+      expect(failPortrait.webhookDelivered).toBe(true);
+
+      // retryFailed 各分支：无任务 404、portrait 失败无定妆照重提、portrait 运行中
+      await expect(service.retryFailed(owner, '00000000-0000-4000-8000-000000000000')).rejects.toThrow(NotFoundException);
+      engine.characterJobStatus.mockResolvedValueOnce({ id: 'pj-bad', status: 'failed', stage: null, progress: null });
+      engine.characters.mockResolvedValue([{ ...character, portrait: null }]);
+      engine.generatePortrait.mockResolvedValueOnce({ id: 'pj-3', status: 'queued', stage: null, progress: null });
+      engine.characterJobStatus.mockResolvedValueOnce({ id: 'pj-3', status: 'running', stage: null, progress: null });
+      const resumedP = await service.retryFailed(owner, t2.id, { webhookUrl: '' });
+      expect(resumedP.portraitJobId).toBe('pj-3');
+      expect(resumedP.phase).toBe('waiting_portrait');
+
+      // BudgetExceededException + webhook HTTP 500 失败落盘
+      engine.characterJobStatus.mockRejectedValueOnce(new BudgetExceededException('超过日预算', 'daily', 10, 10));
+      const budgetFail = await service.advance(owner, t2.id);
+      expect(budgetFail.phase).toBe('failed');
+      expect(budgetFail.lastError).toBe('budget_exceeded');
+
+      fetchMock.mockResolvedValue(new Response('err', { status: 500 }));
+      engine.characterJobStatus
+        .mockResolvedValueOnce({ id: 'pj-3', status: 'failed', stage: null, progress: null, retryable: false })
+        .mockResolvedValueOnce({ id: 'pj-4', status: 'failed', stage: null, progress: null, retryable: false });
+      engine.generatePortrait.mockResolvedValueOnce({ id: 'pj-4', status: 'queued', stage: null, progress: null });
+      const hookFail = await service.retryFailed(owner, t2.id, { webhookUrl: 'http://127.0.0.1/cb2' });
+      expect(hookFail.phase).toBe('failed');
+      expect(hookFail.webhookError).toBe('HTTP 500');
+    } finally {
+      global.fetch = prevFetch;
+      nowSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('tick() 调度与中止、单段超长拦截与 validateWebhookUrl 边界', async () => {
+    const warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const { project, episode } = setupEpisode(1);
+    models.videoMaxDuration.mockReturnValue(2);
+    const t = service.start({ owner, projectId: project.id, episodeId: episode.id });
+    const tooLong = await service.advance(owner, t.id);
+    expect(tooLong.phase).toBe('failed');
+    expect(tooLong.error).toContain('最多支持 2 秒');
+
+    // tick 跳过终态并推进活跃任务
+    const ep2 = setupEpisode(1);
+    models.videoMaxDuration.mockReturnValue(15);
+    const advSpy = jest.spyOn(service, 'advance').mockResolvedValue({} as never);
+    service.start({ owner, projectId: ep2.project.id, episodeId: ep2.episode.id });
+    await new Promise((r) => setImmediate(r));
+    advSpy.mockClear();
+    advSpy.mockRejectedValueOnce(new Error('tick boom'));
+    await service.tick();
+    expect(warnSpy).toHaveBeenCalledWith('Autopilot 后台推进异常，将在下一周期重试');
+    advSpy.mockRestore();
+
+    service.onModuleDestroy();
+    await service.tick();
+
+    expect(validateWebhookUrl(undefined)).toBeUndefined();
+    expect(validateWebhookUrl('')).toBeUndefined();
+    expect(validateWebhookUrl('https://hooks.example.com/cb')).toBe('https://hooks.example.com/cb');
+    expect(() => validateWebhookUrl('ftp://bad')).toThrow();
+    warnSpy.mockRestore();
   });
 });

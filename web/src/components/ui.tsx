@@ -113,10 +113,15 @@ export function Field({
   children: ReactNode;
 }) {
   const cls = ["field", size ? `field-${size}` : "", className ?? ""].filter(Boolean).join(" ");
+  const inlineHint = size === "full" || size === "lg";
   return (
     <label className={cls}>
-      <span className="field-label">{label}{hint ? <span className="hint">{hint}</span> : null}</span>
+      <span className="field-label">
+        <span className="field-label-text">{label}</span>
+        {hint && inlineHint ? <span className="hint">{hint}</span> : null}
+      </span>
       {children}
+      {hint && !inlineHint ? <span className="field-help">{hint}</span> : null}
     </label>
   );
 }

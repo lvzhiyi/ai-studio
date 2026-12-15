@@ -56,15 +56,17 @@ def get_whisper_chunk(
     """
     feat_len_per_frame = 2 * (pad_left + pad_right + 1)  # 10
     idx_mult = audio_fps / fps
-    num_frames = math.floor((librosa_length / sr) * fps)
-    actual_length = math.floor((librosa_length / sr) * audio_fps)
+    # Cover the last partial frame. Floating-point floor also loses exact
+    # boundaries such as 18560 samples at 25 fps (29 frames).
+    num_frames = (librosa_length * fps + sr - 1) // sr
+    actual_length = (librosa_length * audio_fps + sr - 1) // sr
     wf = stacked[:, :actual_length, ...]
     # #914: splice prior-window tail as left context before zero-padding.
     if prefix is not None:
         wf = mx.concatenate([prefix, wf], axis=1)
     pad = math.ceil(idx_mult)
-    zeros_l = mx.zeros_like(wf[:, : pad * pad_left])
-    zeros_r = mx.zeros_like(wf[:, : pad * 3 * pad_right])
+    zeros_l = mx.zeros((wf.shape[0], pad * pad_left, *wf.shape[2:]), dtype=wf.dtype)
+    zeros_r = mx.zeros((wf.shape[0], pad * 3 * pad_right, *wf.shape[2:]), dtype=wf.dtype)
     wf = mx.concatenate([zeros_l, wf, zeros_r], axis=1)
 
     clips = []
