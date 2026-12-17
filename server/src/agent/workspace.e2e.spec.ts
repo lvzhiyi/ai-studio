@@ -26,6 +26,7 @@ describe('托管工作台', () => {
   let bob: string;
   const job = '1130-120000-abcd';
   const purged: string[] = [];
+  const jobQueries: string[] = [];
   const aliceScope = createHash('sha256').update('alice').digest('hex');
   const roleId = 'a'.repeat(32);
   const voiceId = 'c'.repeat(32);
@@ -127,7 +128,13 @@ describe('托管工作台', () => {
       }
       res.setHeader('Content-Type', 'application/json');
       if (path === '/api/storyboards') res.end(JSON.stringify([{ file: a.file }, { file: b.file }]));
-      else if (path === '/api/jobs') res.end(JSON.stringify([{ id: job, project: a.file }]));
+      else if (path === '/api/jobs') {
+        jobQueries.push(req.url || '');
+        res.end(JSON.stringify([
+          { id: job, project: a.file },
+          { id: 'unowned-job', project: 'agent-run-00000000-0000-0000-0000-000000000000.json' },
+        ]));
+      }
       else if (path?.startsWith(`/api/jobs/${job}`)) res.end(JSON.stringify({ id: job, project: a.file }));
       else if (path?.startsWith('/api/storyboards/') && req.method === 'PUT') {
         let data = '';
@@ -892,6 +899,39 @@ describe('托管工作台', () => {
     expect(video.headers.get('content-disposition')).toContain('attachment');
     expect(video.headers.get('cache-control')).toBe('no-store');
     expect(await video.text()).toBe('test');
+  });
+
+  it('GET /api/jobs 转发并钳制 limit 参数，同时保持账号隔离', async () => {
+    expect((await request('/api/jobs?limit=200')).status).toBe(401);
+
+    jobQueries.length = 0;
+    const defaultRes = await request('/api/jobs', alice);
+    expect(defaultRes.status).toBe(200);
+    expect(await defaultRes.json()).toEqual([{ id: job, project: a.file }]);
+    const defaultParams = new URL(jobQueries.pop()!, 'http://127.0.0.1').searchParams;
+    expect(defaultParams.getAll('project')).toEqual([a.file]);
+    expect(defaultParams.has('limit')).toBe(false);
+
+    const limitRes = await request('/api/jobs?limit=200', alice);
+    expect(limitRes.status).toBe(200);
+    expect(await limitRes.json()).toEqual([{ id: job, project: a.file }]);
+    const limitParams = new URL(jobQueries.pop()!, 'http://127.0.0.1').searchParams;
+    expect(limitParams.getAll('project')).toEqual([a.file]);
+    expect(limitParams.get('limit')).toBe('200');
+
+    const bobRes = await request('/api/jobs?limit=200', bob);
+    expect(bobRes.status).toBe(200);
+    expect(await bobRes.json()).toEqual([]);
+    const bobParams = new URL(jobQueries.pop()!, 'http://127.0.0.1').searchParams;
+    expect(bobParams.getAll('project')).toEqual([b.file]);
+    expect(bobParams.get('limit')).toBe('200');
+
+    for (const [raw, expected] of [['0', '1'], ['999', '500'], ['abc', null], ['-5', null]] as const) {
+      const res = await request(`/api/jobs?limit=${encodeURIComponent(raw)}`, alice);
+      expect(res.status).toBe(200);
+      const params = new URL(jobQueries.pop()!, 'http://127.0.0.1').searchParams;
+      expect(params.get('limit')).toBe(expected);
+    }
   });
 
   it('本地引用不会传入引擎，退出后会话失效', async () => {

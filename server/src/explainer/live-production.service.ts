@@ -16,6 +16,12 @@ function warning(err: unknown) {
   return err instanceof HttpException ? err.message : '后期处理未完成，请稍后重试';
 }
 
+function jobTimestamp(): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `[${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}]`;
+}
+
 function slots(p: ExplainerProject, layout: LiveLayout): string[] {
   if (layout === 'whole') return [WHOLE];
   if (layout !== 'segments') throw new BadRequestException('请选择整条或分段录制');
@@ -91,12 +97,35 @@ export class LiveProductionService {
       const flags = options(input);
       const hint = p.segments.filter(s => slot === WHOLE || s.id === slot)
         .flatMap(s => keywords(s)).join('、').slice(0, 200);
+      const slotLabel = slot === WHOLE ? '整条' : (p.segments.find(s => s.id === slot)?.label || slot);
+      const job = await this.engine.startExternalJob?.({
+        kind: 'explainer-live',
+        title: `${p.title} · 轻录制后期（${slotLabel}）`,
+        argv: ['explainer-live', id, slot],
+        project: `explainer:${owner}:${id}:live`,
+        queue: 'local',
+        lines: [`${jobTimestamp()} 轻录制：开始后期处理（${slotLabel}）`],
+      });
       let take: LiveTake;
       try {
         const edit = await this.engine.processLiveTake(owner, id, { sourceAsset, hint, ...flags });
+        if (job?.id) {
+          await this.engine.updateExternalJob?.(job.id, {
+            stage: '后期处理',
+            status: 'succeeded',
+            lines: [`${jobTimestamp()} 轻录制：后期处理完成（${edit.durationSec}s · 精简 ${edit.removedCount} 处）`],
+          });
+        }
         take = { ...edit, sourceAsset, ...flags };
         take.matches = matchLiveVisuals(take, p.segments, slot);
       } catch (err) {
+        if (job?.id) {
+          await this.engine.updateExternalJob?.(job.id, {
+            stage: '后期处理',
+            status: 'failed',
+            lines: [`${jobTimestamp()} 轻录制：后期处理失败（${warning(err)}）`],
+          });
+        }
         this.unchanged(p);
         // 失败的重录不能替换可用版本。首次录制则留存原片，允许重试。
         if (previous?.asset) throw new BadRequestException(warning(err) + '。已保留上次录制。');
@@ -128,7 +157,35 @@ export class LiveProductionService {
     for (const key of keys) {
       takes[key] = { ...takes[key], matches: matchLiveVisuals(takes[key], p.segments, key) };
     }
-    const result = await this.engine.renderLiveFilm(p.owner, p.id, p.aspectRatio || '9:16', keys.map(k => takes[k]));
+    const job = await this.engine.startExternalJob?.({
+      kind: 'explainer-live',
+      title: `${p.title} · 轻录制合成成片`,
+      argv: ['explainer-live', p.id, 'render', layout],
+      project: `explainer:${p.owner}:${p.id}:live`,
+      queue: 'local',
+      lines: [`${jobTimestamp()} 轻录制：开始合成成片（${layout === 'whole' ? '整条' : `${keys.length} 段`}）`],
+    });
+    let result: { filmAsset: string; filmDurationSec: number };
+    try {
+      result = await this.engine.renderLiveFilm(p.owner, p.id, p.aspectRatio || '9:16', keys.map(k => takes[k]));
+    } catch (err) {
+      if (job?.id) {
+        await this.engine.updateExternalJob?.(job.id, {
+          stage: '合成成片',
+          status: 'failed',
+          lines: [`${jobTimestamp()} 轻录制：合成成片失败（${warning(err)}）`],
+        });
+      }
+      throw err;
+    }
+    if (job?.id) {
+      const durationText = typeof result.filmDurationSec === 'number' ? `（${result.filmDurationSec}s）` : '';
+      await this.engine.updateExternalJob?.(job.id, {
+        stage: '合成成片',
+        status: 'succeeded',
+        lines: [`${jobTimestamp()} 轻录制：合成成片完成${durationText}`],
+      });
+    }
     this.unchanged(p);
     return { project: this.store.save(p.owner, { ...p, live: { layout, takes, ...result } }) };
   }

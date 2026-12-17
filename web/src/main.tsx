@@ -12,7 +12,6 @@ import { Projects } from "./pages/Projects";
 import { ProjectPage } from "./pages/Project";
 import { JobDetail, Jobs } from "./pages/Jobs";
 import { Calibrate } from "./pages/Calibrate";
-import { History } from "./pages/History";
 import { Quick } from "./pages/Quick";
 import { Agent } from "./pages/Agent";
 import { Assets } from "./pages/Assets";
@@ -26,7 +25,7 @@ import { MANAGED, SessionGate } from "./session";
 
 type NavKey =
   | "" | "intelligence" | "explainer" | "batches" | "publish" | "dance"
-  | "vlog" | "drama" | "assets" | "models" | "lab" | "jobs" | "history" | "calibrate";
+  | "vlog" | "drama" | "assets" | "models" | "lab" | "jobs" | "calibrate";
 
 const NAV_GROUPS: Array<{ title: string; items: Array<[NavKey, string]> }> = [
   {
@@ -59,7 +58,6 @@ const NAV_GROUPS: Array<{ title: string; items: Array<[NavKey, string]> }> = [
     items: [
       ["jobs", "任务"],
       ["lab", "实验室"],
-      ["history", "运行历史"],
       ["calibrate", "阈值校准"],
     ],
   },
@@ -101,8 +99,6 @@ function NavIcon({ name }: { name: NavKey }) {
       return <svg {...svgProps}><path d="M10 2v6.3L4.8 18.2A2 2 0 0 0 6.6 21h10.8a2 2 0 0 0 1.8-2.8L14 8.3V2" /><path d="M8.5 2h7M7 15h10" /></svg>;
     case "jobs":
       return <svg {...svgProps}><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" /></svg>;
-    case "history":
-      return <svg {...svgProps}><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>;
     case "calibrate":
       return <svg {...svgProps}><circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="2" /><path d="M12 2v3M12 19v3M2 12h3M19 12h3" /></svg>;
   }
@@ -162,15 +158,17 @@ function App({ user, logout }: { user?: string; logout?: () => void }) {
   const oldCharacterLink = page === "characters";
   const oldProjectsLink = page === "projects";
   const oldQuickLink = page === "quick";
+  const oldHistoryLink = page === "history";
   useEffect(() => {
     if (oldIncubatorLink) window.location.replace(href("intelligence"));
     if (oldScriptLink) window.location.replace(href("agent"));
     if (oldCharacterLink) window.location.replace(href("assets", "characters"));
     if (oldProjectsLink) window.location.replace(href("drama"));
     if (oldQuickLink) window.location.replace(href("lab", ...rest));
-  }, [oldIncubatorLink, oldScriptLink, oldCharacterLink, oldProjectsLink, oldQuickLink]);
+    if (oldHistoryLink) window.location.replace(href("jobs"));
+  }, [oldIncubatorLink, oldScriptLink, oldCharacterLink, oldProjectsLink, oldQuickLink, oldHistoryLink]);
   let body;
-  const selected = oldIncubatorLink ? "intelligence" : oldScriptLink ? "agent" : oldCharacterLink ? "assets" : oldProjectsLink ? "drama" : oldQuickLink ? "lab" : page ?? "";
+  const selected = oldIncubatorLink ? "intelligence" : oldScriptLink ? "agent" : oldCharacterLink ? "assets" : oldProjectsLink ? "drama" : oldQuickLink ? "lab" : oldHistoryLink ? "jobs" : page ?? "";
   switch (selected) {
     case "": body = <Dashboard />; break;
     case "intelligence": body = <Intelligence />; break;
@@ -186,7 +184,6 @@ function App({ user, logout }: { user?: string; logout?: () => void }) {
     case "p": body = <ProjectPage file={rest[0]} tab={rest[1] || "shots"} />; break;
     case "lab": body = <Quick tab={rest[0]} />; break;
     case "jobs": body = rest[0] ? <JobDetail id={rest[0]} /> : <Jobs />; break;
-    case "history": body = <History />; break;
     case "calibrate": body = <Calibrate />; break;
     default: body = <div className="pad">页面不存在</div>;
   }

@@ -1324,7 +1324,7 @@ export class StudioEngineAdapter implements EngineAdapter {
   }
 
   async startExternalJob(body: {
-    kind: 'explainer-voice' | 'explainer-avatar';
+    kind: 'explainer-voice' | 'explainer-avatar' | 'explainer-live' | 'explainer-export';
     title: string;
     argv: string[];
     project: string;

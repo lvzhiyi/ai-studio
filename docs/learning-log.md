@@ -446,3 +446,19 @@ ai-tools 和镜头本合并成一个仓库 ai-studio，放在 `/Users/lv/work/AI
 ### 待同步：跃迁工作台
 
 - 2026-12-17：完成情报中心全盘优化（Bing 新闻与编码精读、实时吐字进度、OwnerLock 并发锁、自定义雷达赛道、后台定时巡检与工作台交互升级）；三端类型检查、单测与 server 覆盖率均达标。当前没有可写入的跃迁工作台目标，按 CLAUDE.md 保留此条待同步。
+
+## 2026-12-17 · 运行历史页面退场与任务队列留存治理
+
+**做了什么**
+- **前端入口做减法与任务页升级**：移除侧边栏独立「运行历史」页面（`History.tsx`）、总览页「最近 10 次运行耗时」卡片及未使用 `api.history` 接口，旧链接 `#/history` 自动重定向至 `#/jobs`，保留 `StackedBars.tsx` 供短剧项目「报告」Tab 使用；新增 `web/src/job-filter.ts`（模块归类、状态/模块/关键词筛选与实时/历史合并）及单测 `web/tests/job-filter.test.mjs`，升级 `Jobs.tsx` 默认加载最近 200 条任务、支持筛选与口播/动作复刻/发布中心跳转，并重新构建同步 `engine/studio/web/static/`。
+- **Engine 留存治理与 Vlog 阶段修复**：`engine/studio/metrics.py` 为全局 `output/runs.csv` 增加 `MAX_HISTORY_ROWS = 200` 尾截断与 `artifact_path` 原子写回，为单项目 `runs/` 增加 `MAX_PROJECT_RUNS = 30` 清理，并为 `_Null` 补全 `stage()`；`engine/studio/pipeline.py` 为 `_vlog`（`--vlog-export`）与 `_vlog_variant` 补全 `video` 阶段计时；`engine/studio/web/jobs.py` 增加默认 14 天 / 200 条终态任务自动清理（永不误删 `queued`/`running`，同步清理 `.json`、`.log`、`tmp/job-prompts/*.jsonl` 及去重索引，支持环境变量与 `config.toml [queue]` 覆盖）；`engine/studio/web/app.py` 扩展外部任务白名单至 `explainer-live` 与 `explainer-export`。
+- **Server 长耗时外部任务接入与分页透传**：`studio-engine.adapter.ts` 扩展外部任务类型；`live-production.service.ts` 与 `explainer.service.ts` 分别接入轻录制后期/成片合成（`explainer-live`）和素材包预览导出（`explainer-export`）脱敏日志追踪；`workspace.controller.ts` 的 `GET /api/jobs` 支持校验并透传 `limit`（1..500）。
+
+**验证**
+- `cd engine && uv run python -m unittest discover -s tests`：219 项单测全部通过（含新增 `test_metrics_retention.py` 与更新 `test_job_recovery.py`）
+- `cd server && npm run typecheck && npm run test:cov`：52 suites / 349 tests 全部通过，覆盖率 Lines 91.34%（>=90%）、Branches 78.12%（>=75%）
+- `cd web && npm run typecheck && node --test tests/*.test.mjs && npm run build`：类型检查与构建通过并同步静态产物，44/44 单测通过
+
+### 待同步：跃迁工作台
+
+- 2026-12-17：完成「运行历史」页面退场、任务与指标留存上限治理、Vlog 阶段统计修复、轻录制与导出外部任务接入及「任务」页模块筛选升级；三端类型检查、单测与 server 覆盖率均达标。当前没有可写入的跃迁工作台目标，按 CLAUDE.md 保留此条待同步。

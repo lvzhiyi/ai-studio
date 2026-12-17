@@ -1646,4 +1646,80 @@ describe('ExplainerModule 口播工坊', () => {
     const deleted = await controller.deleteMedia(req, proj.id, 'value', 'recording');
     expect(deleted.project.segments.find((s) => s.id === 'value')?.voiceSpeedRatio).toBeUndefined();
   });
+
+  test('exportPack 上报 explainer-export 任务状态且日志不含脚本台词，失败时上报脱敏错误并原样抛出', async () => {
+    const req = {} as StudioRequest;
+    const startExternalJob = jest.fn(async () => ({ id: 'job-export-1' }));
+    const updateExternalJob = jest.fn(async () => undefined);
+    const { controller, engine, mockPack } = createHarness({
+      llm: { streamText: () => null },
+      engine: { startExternalJob, updateExternalJob },
+    });
+
+    const proj = await controller.create(req, {
+      topic: '导出任务日志测试',
+      autoGenerate: false,
+    });
+
+    // 1. 无预览成片导出成功
+    await controller.exportPack(req, proj.id);
+    expect(startExternalJob).toHaveBeenCalledWith({
+      kind: 'explainer-export',
+      title: `${proj.title} · 导出素材包与预览`,
+      argv: ['explainer-export', proj.id],
+      project: `explainer:local:${proj.id}:export`,
+      queue: 'local',
+      lines: [expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\] 导出：开始打包素材与预览$/)],
+    });
+    expect(updateExternalJob).toHaveBeenCalledWith('job-export-1', {
+      stage: '打包导出',
+      status: 'succeeded',
+      lines: [expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\] 导出：打包完成（已录制 1\/1 段 · 仅素材包）$/)],
+    });
+
+    // 2. 含预览成片导出成功 & 日志不包含台词/prompt
+    updateExternalJob.mockClear();
+    mockPack.previewAsset = 'guided_preview.mp4';
+    await controller.exportPack(req, proj.id);
+    expect(updateExternalJob).toHaveBeenCalledWith('job-export-1', {
+      stage: '打包导出',
+      status: 'succeeded',
+      lines: [expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\] 导出：打包完成（已录制 1\/1 段 · 含预览成片）$/)],
+    });
+    const allLogs = JSON.stringify([startExternalJob.mock.calls, updateExternalJob.mock.calls]);
+    for (const secret of [proj.segments[0].narration, mockPack.prompt, '第一句话']) {
+      expect(allLogs).not.toContain(secret);
+    }
+
+    // 3. HttpException 失败上报其 message 并原样抛出
+    updateExternalJob.mockClear();
+    const httpErr = new BadRequestException('缺少音频文件');
+    jest.mocked(engine.exportExplainerPack).mockRejectedValueOnce(httpErr);
+    await expect(controller.exportPack(req, proj.id)).rejects.toBe(httpErr);
+    expect(updateExternalJob).toHaveBeenCalledWith('job-export-1', {
+      stage: '打包导出',
+      status: 'failed',
+      lines: [expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\] 导出：打包失败（缺少音频文件）$/)],
+    });
+
+    // 4. 非 HttpException 失败上报脱敏文案并原样抛出
+    updateExternalJob.mockClear();
+    const rawErr = new Error('internal /secret/path leak');
+    jest.mocked(engine.exportExplainerPack).mockRejectedValueOnce(rawErr);
+    await expect(controller.exportPack(req, proj.id)).rejects.toBe(rawErr);
+    expect(updateExternalJob).toHaveBeenCalledWith('job-export-1', {
+      stage: '打包导出',
+      status: 'failed',
+      lines: [expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\] 导出：打包失败（导出失败）$/)],
+    });
+    expect(JSON.stringify(updateExternalJob.mock.calls)).not.toContain('internal /secret/path leak');
+
+    // 5. startExternalJob 返回 null 时跳过 updateExternalJob
+    startExternalJob.mockResolvedValue(null as unknown as { id: string });
+    updateExternalJob.mockClear();
+    await controller.exportPack(req, proj.id);
+    jest.mocked(engine.exportExplainerPack).mockRejectedValueOnce(rawErr);
+    await expect(controller.exportPack(req, proj.id)).rejects.toBe(rawErr);
+    expect(updateExternalJob).not.toHaveBeenCalled();
+  });
 });

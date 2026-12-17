@@ -2023,7 +2023,36 @@ export class ExplainerService {
         },
       }),
     };
-    const pack = await this.engine.exportExplainerPack(owner, id, payload);
+    const job = await this.engine.startExternalJob?.({
+      kind: 'explainer-export',
+      title: `${project.title} · 导出素材包与预览`,
+      argv: ['explainer-export', id],
+      project: `explainer:${owner}:${id}:export`,
+      queue: 'local',
+      lines: [`${jobTimestamp()} 导出：开始打包素材与预览`],
+    });
+    let pack: ExplainerPackSummary;
+    try {
+      pack = await this.engine.exportExplainerPack(owner, id, payload);
+    } catch (err) {
+      if (job?.id) {
+        const msg = err instanceof HttpException ? err.message : '导出失败';
+        await this.engine.updateExternalJob?.(job.id, {
+          stage: '打包导出',
+          status: 'failed',
+          lines: [`${jobTimestamp()} 导出：打包失败（${msg}）`],
+        });
+      }
+      throw err;
+    }
+    if (job?.id) {
+      const previewStatus = pack.previewAsset === 'guided_preview.mp4' ? '含预览成片' : '仅素材包';
+      await this.engine.updateExternalJob?.(job.id, {
+        stage: '打包导出',
+        status: 'succeeded',
+        lines: [`${jobTimestamp()} 导出：打包完成（已录制 ${pack.recordedCount}/${pack.segmentCount} 段 · ${previewStatus}）`],
+      });
+    }
     this.assertUnchanged(owner, project);
     const saved = this.store.save(owner, {
       ...project,

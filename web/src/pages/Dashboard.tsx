@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { AGENT_BASE } from "../agent-api";
-import { api, fmtSec, fmtTime, SUBJECT_LABELS } from "../api";
+import { api, fmtTime, SUBJECT_LABELS } from "../api";
 import { BATCH_STAGE_LABELS } from "../batch-api";
-import { StackedBars } from "../components/StackedBars";
 import { CheckBadge, Empty, ErrorBox, Field, JobBadge, Loading, jobElapsed } from "../components/ui";
 import { costApi, fmtTokens, fmtUsd, type CostSummaryResponse } from "../cost-api";
 import { href, useAsync, useOnProjectJobFinished, useToast } from "../hooks";
@@ -486,11 +485,6 @@ function EngineOverviewSection() {
     try { await api.checks(); reload(); } finally { setChecking(false); }
   };
   const fails = data.checks.filter((c) => c.status === "fail").length;
-  const bars = data.history.slice().reverse().map((r) => ({
-    id: r.time + r.command, label: r.time.slice(5, 16), sub: `${r.project} · ${r.command.replace(/^studio /, "")}`,
-    status: r.status,
-    values: { images: +r.images_sec || 0, audio: +r.audio_sec || 0, i2v: +r.i2v_sec || 0, subtitle: +r.subtitle_sec || 0, video: +r.video_sec || 0 },
-  }));
 
   return (
     <>
@@ -509,26 +503,19 @@ function EngineOverviewSection() {
         </div>
       </section>
 
-      <div className="grid2">
-        <section className="card">
-          <div className="card-head"><h2>最近的任务</h2><a href={href("jobs")} className="small">全部 →</a></div>
-          {data.recent_jobs.length ? (
-            <ul className="list">
-              {data.recent_jobs.map((j) => (
-                <li key={j.id}><a href={href("jobs", j.id)} className="list-row">
-                  <JobBadge status={j.status} /><span className="grow">{j.title}</span>
-                  <span className="muted small">{fmtTime(j.created)} · {jobElapsed(j)}</span>
-                </a></li>
-              ))}
-            </ul>
-          ) : <div className="muted">还没有从网页提交过任务</div>}
-        </section>
-        <section className="card">
-          <div className="card-head"><h2>最近 10 次运行耗时</h2><a href={href("history")} className="small">运行历史 →</a></div>
-          <StackedBars bars={bars} height={200} />
-          {data.history[0] ? <div className="muted small">最近一次：{data.history[0].project} · {fmtSec(data.history[0].total_sec)}</div> : null}
-        </section>
-      </div>
+      <section className="card">
+        <div className="card-head"><h2>最近的任务</h2><a href={href("jobs")} className="small">全部 →</a></div>
+        {data.recent_jobs.length ? (
+          <ul className="list">
+            {data.recent_jobs.map((j) => (
+              <li key={j.id}><a href={href("jobs", j.id)} className="list-row">
+                <JobBadge status={j.status} /><span className="grow">{j.title}</span>
+                <span className="muted small">{fmtTime(j.created)} · {jobElapsed(j)}</span>
+              </a></li>
+            ))}
+          </ul>
+        ) : <div className="muted">还没有从网页提交过任务</div>}
+      </section>
     </>
   );
 }

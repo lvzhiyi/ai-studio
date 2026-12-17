@@ -385,11 +385,15 @@ export class WorkspaceController {
   }
 
   @Get('api/jobs')
-  async jobs(@Req() req: StudioRequest) {
+  async jobs(@Req() req: StudioRequest, @Query('limit') rawLimit?: string) {
     const owned = new Set(this.store.projects(this.user(req)).map((run) => run.file));
     if (!owned.size) return [];
     const query = new URLSearchParams();
     for (const file of owned) query.append('project', file);
+    if (rawLimit && /^\d+$/.test(rawLimit)) {
+      const limit = Math.min(500, Math.max(1, Number(rawLimit)));
+      query.set('limit', String(limit));
+    }
     const jobs = await this.json<EngineJob[]>(`/api/jobs?${query}`);
     return jobs.filter((job) => job.project && owned.has(job.project));
   }

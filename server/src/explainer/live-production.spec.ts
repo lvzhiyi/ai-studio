@@ -168,4 +168,102 @@ describe('真人录制', () => {
     expect(controller.status(req, id, 's')).toEqual({ status: 'done' });
     expect(await controller.close(req, id, 's')).toEqual({ closed: true });
   });
+
+  it('轻录制后期与合成成片按 explainer-live 上报脱敏任务日志，未提供任务接口时向后兼容', async () => {
+    const startExternalJob = jest.fn(async () => ({ id: 'job-live-1' }));
+    const updateExternalJob = jest.fn(async () => undefined);
+    const jobEngine = { ...mock, startExternalJob, updateExternalJob } as unknown as StudioEngineAdapter;
+    const liveWithJobs = new LiveProductionService(store, jobEngine, bridge);
+
+    // 1. 分段后期成功上报（不含台词/转写文本）
+    await liveWithJobs.record('local', id, 'disk', {}, { body, mime: 'video/mp4' });
+    expect(startExternalJob).toHaveBeenCalledWith({
+      kind: 'explainer-live',
+      title: '演示 · 轻录制后期（下载）',
+      argv: ['explainer-live', id, 'disk'],
+      project: `explainer:local:${id}:live`,
+      queue: 'local',
+      lines: [expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\] 轻录制：开始后期处理（下载）$/)],
+    });
+    expect(updateExternalJob).toHaveBeenCalledWith('job-live-1', {
+      stage: '后期处理',
+      status: 'succeeded',
+      lines: [expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\] 轻录制：后期处理完成（6\.5s · 精简 1 处）$/)],
+    });
+    const successLogs = JSON.stringify([startExternalJob.mock.calls, updateExternalJob.mock.calls]);
+    for (const secret of [spoken.transcript, '只有一点二兆', '敲回车', '压缩包']) {
+      expect(successLogs).not.toContain(secret);
+    }
+
+    // 2. 整条后期失败上报脱敏错误（内部 Error 与 BadRequestException）
+    startExternalJob.mockClear();
+    updateExternalJob.mockClear();
+    mock.processLiveTake.mockRejectedValueOnce(new Error('raw transcript leak: 内部异常'));
+    const failedFirst = await liveWithJobs.record('local', id, WHOLE, {}, { body, mime: 'video/mp4' });
+    expect(failedFirst.warning).toBe('后期处理未完成，请稍后重试');
+    expect(startExternalJob).toHaveBeenCalledWith(expect.objectContaining({
+      title: '演示 · 轻录制后期（整条）',
+      argv: ['explainer-live', id, WHOLE],
+    }));
+    expect(updateExternalJob).toHaveBeenCalledWith('job-live-1', {
+      stage: '后期处理',
+      status: 'failed',
+      lines: [expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\] 轻录制：后期处理失败（后期处理未完成，请稍后重试）$/)],
+    });
+    expect(JSON.stringify(updateExternalJob.mock.calls)).not.toContain('raw transcript leak');
+
+    updateExternalJob.mockClear();
+    mock.processLiveTake.mockRejectedValueOnce(new BadRequestException('无声'));
+    await liveWithJobs.record('local', id, WHOLE, {});
+    expect(updateExternalJob).toHaveBeenCalledWith('job-live-1', {
+      stage: '后期处理',
+      status: 'failed',
+      lines: [expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\] 轻录制：后期处理失败（无声）$/)],
+    });
+
+    // 3. 合成成片成功上报 & 缺失时长兼容 & 失败上报脱敏并原样抛出
+    startExternalJob.mockClear();
+    updateExternalJob.mockClear();
+    await liveWithJobs.record('local', id, WHOLE, {});
+    expect(startExternalJob).toHaveBeenCalledTimes(2);
+    expect(startExternalJob).toHaveBeenNthCalledWith(2, {
+      kind: 'explainer-live',
+      title: '演示 · 轻录制合成成片',
+      argv: ['explainer-live', id, 'render', 'whole'],
+      project: `explainer:local:${id}:live`,
+      queue: 'local',
+      lines: [expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\] 轻录制：开始合成成片（整条）$/)],
+    });
+    expect(updateExternalJob).toHaveBeenNthCalledWith(2, 'job-live-1', {
+      stage: '合成成片',
+      status: 'succeeded',
+      lines: [expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\] 轻录制：合成成片完成（6\.5s）$/)],
+    });
+
+    updateExternalJob.mockClear();
+    mock.renderLiveFilm.mockResolvedValueOnce({ filmAsset });
+    await liveWithJobs.render('local', id, 'whole');
+    expect(updateExternalJob).toHaveBeenCalledWith('job-live-1', {
+      stage: '合成成片',
+      status: 'succeeded',
+      lines: [expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\] 轻录制：合成成片完成$/)],
+    });
+
+    updateExternalJob.mockClear();
+    const renderErr = new Error('ffmpeg secret detail');
+    mock.renderLiveFilm.mockRejectedValueOnce(renderErr);
+    await expect(liveWithJobs.render('local', id, 'whole')).rejects.toBe(renderErr);
+    expect(updateExternalJob).toHaveBeenCalledWith('job-live-1', {
+      stage: '合成成片',
+      status: 'failed',
+      lines: [expect.stringMatching(/^\[\d{2}:\d{2}:\d{2}\] 轻录制：合成成片失败（后期处理未完成，请稍后重试）$/)],
+    });
+    expect(JSON.stringify(updateExternalJob.mock.calls)).not.toContain('ffmpeg secret detail');
+
+    // 4. startExternalJob 返回 null 时跳过 updateExternalJob 且不影响正常流程
+    startExternalJob.mockResolvedValue(null as unknown as { id: string });
+    updateExternalJob.mockClear();
+    await liveWithJobs.record('local', id, WHOLE, {});
+    expect(updateExternalJob).not.toHaveBeenCalled();
+  });
 });

@@ -918,7 +918,7 @@ async def job_external_start(request: Request):
     if not isinstance(body, dict):
         raise ValueError("请求体格式不正确")
     kind = body.get("kind")
-    if kind not in ("explainer-voice", "explainer-avatar"):
+    if kind not in ("explainer-voice", "explainer-avatar", "explainer-live", "explainer-export"):
         raise ValueError("不支持的外部任务类型")
     title = body.get("title")
     if not isinstance(title, str) or not title.strip() or len(title.strip()) > 160:

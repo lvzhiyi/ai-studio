@@ -9,7 +9,11 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
+from starlette.testclient import TestClient
+
+from studio import prompt_trace
 from studio.artifacts import artifact_path
+from studio.web import app as web_app
 from studio.web import jobs
 
 
@@ -227,5 +231,192 @@ class JobRecoveryTest(unittest.TestCase):
             self.assertEqual(restored_job.status, "failed")
             restored.load_lines(restored_job)
             self.assertIn("HTTP 429", "\n".join(restored_job.lines))
+
+    def test_retention_config_resolution_precedence(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STUDIO_JOB_MAX_RETAINED", None)
+            os.environ.pop("STUDIO_JOB_RETENTION_DAYS", None)
+            with patch.object(jobs, "load_config", return_value={}):
+                self.assertEqual(jobs.resolve_max_retained_jobs(), jobs.DEFAULT_MAX_RETAINED_JOBS)
+                self.assertEqual(jobs.resolve_retention_days(), jobs.DEFAULT_RETENTION_DAYS)
+            with patch.object(jobs, "load_config", return_value={"queue": {"max_retained_jobs": 50, "retention_days": 7}}):
+                self.assertEqual(jobs.resolve_max_retained_jobs(), 50)
+                self.assertEqual(jobs.resolve_retention_days(), 7)
+            with patch.object(jobs, "load_config", return_value={"queue": {"max_retained_jobs": 0, "retention_days": -3}}):
+                self.assertEqual(jobs.resolve_max_retained_jobs(), jobs.DEFAULT_MAX_RETAINED_JOBS)
+                self.assertEqual(jobs.resolve_retention_days(), jobs.DEFAULT_RETENTION_DAYS)
+
+        with patch.dict(os.environ, {"STUDIO_JOB_MAX_RETAINED": "80", "STUDIO_JOB_RETENTION_DAYS": "0"}), \
+                patch.object(jobs, "load_config", return_value={"queue": {"max_retained_jobs": 50, "retention_days": 7}}):
+            self.assertEqual(jobs.resolve_max_retained_jobs(), 80)
+            self.assertEqual(jobs.resolve_retention_days(), 0)
+            self.assertEqual(jobs.resolve_max_retained_jobs(15), 15)
+            self.assertEqual(jobs.resolve_max_retained_jobs(0), 1)
+            self.assertEqual(jobs.resolve_retention_days(3), 3)
+            self.assertEqual(jobs.resolve_retention_days(-1), 0)
+
+        with patch.dict(os.environ, {"STUDIO_JOB_MAX_RETAINED": "0", "STUDIO_JOB_RETENTION_DAYS": "bad"}), \
+                patch.object(jobs, "load_config", return_value={"queue": {"max_retained_jobs": 42, "retention_days": 5}}):
+            self.assertEqual(jobs.resolve_max_retained_jobs(), 42)
+            self.assertEqual(jobs.resolve_retention_days(), 5)
+
+    def test_count_based_pruning_cleans_artifacts_and_preserves_active_jobs(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(jobs, "JOBS_DIR", Path(directory) / "jobs"), \
+                patch.object(prompt_trace, "DIRECTORY", Path(directory) / "prompts"), \
+                patch.object(jobs.threading.Thread, "start"):
+            prompt_trace.DIRECTORY.mkdir(parents=True, exist_ok=True)
+            manager = jobs.JobManager(max_retained_jobs=2, retention_days=0)
+
+            queued_job = manager.submit("run", ["run", "storyboards/q.json"], "排队中", "q.json", request_id="req-q")
+            running_job = manager.start_external("explainer-live", "进行中", ["explainer-live"], "explainer:local:p1:live")
+
+            j1 = manager.submit("run", ["run", "storyboards/1.json"], "任务1", "1.json", request_id="req-1")
+            j2 = manager.start_external("explainer-export", "任务2", ["explainer-export"], "explainer:local:p2:export")
+            j3 = manager.submit("run", ["run", "storyboards/3.json"], "任务3", "3.json", request_id="req-3")
+
+            for j in (j1, j2, j3):
+                (prompt_trace.DIRECTORY / f"{j.id}.jsonl").write_text('{"stage":"test"}\n', encoding="utf-8")
+                (jobs.JOBS_DIR / f"{j.id}.log").write_text("log line\n", encoding="utf-8")
+                (jobs.JOBS_DIR / f"{j.id}.tmp").write_text("tmp", encoding="utf-8")
+
+            manager.cancel(j1.id)
+            manager.update_external(j2.id, status="succeeded")
+            manager.cancel(j3.id)
+
+            self.assertNotIn(j1.id, manager.jobs)
+            self.assertNotIn(j1.id, manager.order)
+            self.assertNotIn("req-1", manager.requests)
+            for ext in ("json", "log", "tmp"):
+                self.assertFalse((jobs.JOBS_DIR / f"{j1.id}.{ext}").exists())
+            self.assertFalse((prompt_trace.DIRECTORY / f"{j1.id}.jsonl").exists())
+
+            # Reusing req-1 after pruning is allowed because requests index was cleaned.
+            reused = manager.submit("run", ["run", "storyboards/new.json"], "新任务", "new.json", request_id="req-1")
+            self.assertNotEqual(reused.id, j1.id)
+
+            # Active jobs and newest 2 terminal jobs remain untouched.
+            self.assertIn(queued_job.id, manager.jobs)
+            self.assertIn(running_job.id, manager.jobs)
+            self.assertIn(j2.id, manager.jobs)
+            self.assertIn(j3.id, manager.jobs)
+            self.assertTrue((jobs.JOBS_DIR / f"{j2.id}.json").exists())
+            self.assertTrue((prompt_trace.DIRECTORY / f"{j2.id}.jsonl").exists())
+
+            # Restarting with lower max_retained_jobs prunes in _load_history().
+            # Note: _load_history sorts self.order by created timestamp; running_job becomes failed on restart
+            # and j3 was created last among the terminal jobs, so j3 is the newest terminal job kept.
+            restored = jobs.JobManager(max_retained_jobs=1, retention_days=0)
+            self.assertIn(queued_job.id, restored.jobs)
+            self.assertIn(reused.id, restored.jobs)
+            self.assertNotIn(j2.id, restored.jobs)
+            self.assertNotIn(running_job.id, restored.jobs)
+            self.assertFalse((jobs.JOBS_DIR / f"{j2.id}.json").exists())
+            terminal_ids = [jid for jid, job in restored.jobs.items() if job.status in ("succeeded", "failed", "cancelled")]
+            self.assertEqual(terminal_ids, [j3.id])
+
+    def test_age_based_pruning(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(jobs, "JOBS_DIR", Path(directory) / "jobs"), \
+                patch.object(prompt_trace, "DIRECTORY", Path(directory) / "prompts"), \
+                patch.object(jobs.threading.Thread, "start"):
+            prompt_trace.DIRECTORY.mkdir(parents=True, exist_ok=True)
+            now = 1_700_000_000.0
+            manager = jobs.JobManager(max_retained_jobs=50, retention_days=0)
+
+            old_done = jobs.Job(
+                id="0101-000001-old-done", kind="run", title="old done", argv=["run"],
+                status="succeeded", created=now - 20 * 86400, finished=now - 15 * 86400, request_id="req-old-done",
+            )
+            old_no_finish = jobs.Job(
+                id="0101-000002-old-nofinish", kind="run", title="old fail", argv=["run"],
+                status="failed", created=now - 15 * 86400, finished=None,
+            )
+            fresh_finish = jobs.Job(
+                id="0101-000003-fresh-finish", kind="run", title="fresh cancel", argv=["run"],
+                status="cancelled", created=now - 20 * 86400, finished=now - 2 * 86400,
+            )
+            old_queued = jobs.Job(
+                id="0101-000004-old-queued", kind="run", title="old queued", argv=["run"],
+                status="queued", created=now - 30 * 86400,
+            )
+            old_running = jobs.Job(
+                id="0101-000005-old-running", kind="run", title="old running", argv=["run"],
+                status="running", created=now - 30 * 86400, started=now - 30 * 86400,
+            )
+            for j in (old_done, old_no_finish, fresh_finish, old_queued, old_running):
+                manager.jobs[j.id] = j
+                manager.order.append(j.id)
+                if j.request_id:
+                    manager.requests[j.request_id] = j
+                manager._persist(j)
+                (jobs.JOBS_DIR / f"{j.id}.log").write_text("line\n", encoding="utf-8")
+                (prompt_trace.DIRECTORY / f"{j.id}.jsonl").write_text("{}\n", encoding="utf-8")
+
+            with manager.lock:
+                self.assertEqual(manager._prune_history(now=now), 0)
+            self.assertEqual(len(manager.jobs), 5)
+
+            manager.retention_days = 14
+            with manager.lock:
+                pruned = manager._prune_history(now=now)
+            self.assertEqual(pruned, 2)
+            self.assertNotIn(old_done.id, manager.jobs)
+            self.assertNotIn(old_no_finish.id, manager.jobs)
+            self.assertNotIn("req-old-done", manager.requests)
+            self.assertFalse((jobs.JOBS_DIR / f"{old_done.id}.json").exists())
+            self.assertFalse((jobs.JOBS_DIR / f"{old_done.id}.log").exists())
+            self.assertFalse((prompt_trace.DIRECTORY / f"{old_done.id}.jsonl").exists())
+
+            self.assertIn(fresh_finish.id, manager.jobs)
+            self.assertIn(old_queued.id, manager.jobs)
+            self.assertIn(old_running.id, manager.jobs)
+
+    def test_execute_triggers_pruning_on_completion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            jobs_dir = root / "jobs"
+            fake_pkg = root / "studio"
+            fake_pkg.mkdir()
+            (fake_pkg / "__init__.py").write_text("", encoding="utf-8")
+            (fake_pkg / "cli.py").write_text("import sys\nprint('ok')\n", encoding="utf-8")
+
+            with patch.object(jobs, "JOBS_DIR", jobs_dir), \
+                    patch.object(jobs, "ROOT", root), \
+                    patch.object(prompt_trace, "DIRECTORY", root / "prompts"):
+                manager = jobs.JobManager(python=sys.executable, max_retained_jobs=1, retention_days=0)
+                first = manager.start_external("explainer-live", "旧外部任务", ["explainer-live"])
+                manager.update_external(first.id, status="succeeded")
+                self.assertIn(first.id, manager.jobs)
+
+                second = manager.submit("run", ["run", "storyboards/done.json"], "子进程任务", "done.json")
+                deadline = time.time() + 5
+                while manager.get(second.id).status in ("queued", "running") and time.time() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(manager.get(second.id).status, "succeeded")
+                self.assertNotIn(first.id, manager.jobs)
+                self.assertFalse((jobs_dir / f"{first.id}.json").exists())
+
+    def test_external_job_start_kind_whitelist(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(jobs, "JOBS_DIR", Path(directory)):
+            with patch.object(jobs.threading.Thread, "start"):
+                mgr = jobs.JobManager()
+            with patch.object(web_app, "jobs", mgr), \
+                    TestClient(web_app.create_app()) as client:
+                for kind in ("explainer-voice", "explainer-avatar", "explainer-live", "explainer-export"):
+                    resp = client.post(
+                        "/api/jobs/external",
+                        json={"kind": kind, "title": f"测试 {kind}", "argv": [kind, "p1"], "project": f"explainer:local:p1:{kind}"},
+                    )
+                    self.assertEqual(resp.status_code, 201, msg=resp.text)
+                    self.assertEqual(resp.json()["kind"], kind)
+
+                bad = client.post(
+                    "/api/jobs/external",
+                    json={"kind": "unknown-kind", "title": "非法任务", "argv": ["unknown"]},
+                )
+                self.assertEqual(bad.status_code, 400)
+                self.assertIn("不支持的外部任务类型", bad.json()["error"])
 
 

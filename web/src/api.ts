@@ -7,7 +7,7 @@ export interface Check { name: string; status: Status; detail: string }
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 export interface Job {
   id: string; kind: string; title: string; argv: string[]; command: string;
-  project: string | null; status: JobStatus;
+  project: string | null; status: JobStatus; queue?: "local" | "remote";
   created: number; started: number | null; finished: number | null;
   returncode: number | null; progress: [number, number] | null; stage: string | null;
   line_count: number; lines?: string[];
@@ -111,10 +111,9 @@ export interface Project {
   preview: string | null; subtitles: string | null; qa_report: string | null; runs: RunRow[];
   storyboard_locked?: boolean;
 }
-export interface HistoryRow { [k: string]: string }
 export interface Overview {
   checks: Check[]; jobs: { current: Job | null; queued: number }; recent_jobs: Job[];
-  history: HistoryRow[]; storyboards: number;
+  storyboards: number;
 }
 export interface LabelPair { key: string; a: string; b: string; a_url: string; b_url: string; character: string }
 export interface Calibration {
@@ -236,7 +235,6 @@ export const api = {
   overview: () => req<Overview>("GET", "/api/overview"),
   checks: () => req<Check[]>("GET", "/api/checks"),
   config: () => req<Record<string, unknown>>("GET", "/api/config"),
-  history: (project?: string) => req<HistoryRow[]>("GET", "/api/history" + (project ? `?project=${enc(project)}` : "")),
   storyboards: () => req<StoryboardItem[]>("GET", "/api/storyboards"),
   newStoryboard: (file: string, title: string) => req<{ file: string }>("POST", "/api/storyboards", { file, title }),
   storyboard: (file: string) => req<{ file: string; data: Storyboard }>("GET", `/api/storyboards/${enc(file)}`),
@@ -317,7 +315,7 @@ export const api = {
   script: (file: string) => req<string>("GET", `/api/scripts/${enc(file)}`),
   saveScript: (file: string, text: string) => req<{ file: string }>("POST", "/api/scripts", { file, text }),
   calibrations: () => req<Calibration[]>("GET", "/api/calibrations"),
-  jobs: () => req<Job[]>("GET", "/api/jobs"),
+  jobs: (limit?: number) => req<Job[]>("GET", "/api/jobs" + (limit ? `?limit=${limit}` : "")),
   quickImages: () => req<{ directory: string; filenames: string[] }>('GET', '/api/quick-images'),
   labItems: () => req<LabItemsResponse>('GET', '/api/lab/items'),
   labDownloadUrl: (name: string) => `${API_BASE}/api/lab/download/${enc(name)}`,

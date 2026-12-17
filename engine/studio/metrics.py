@@ -17,11 +17,13 @@ from __future__ import annotations
 import csv
 import json
 import platform
+import shutil
 import subprocess
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from .artifacts import artifact_path
 from .config import ROOT
 
 STAGE_NAMES = {"images": "出图 + 质检", "audio": "配音", "i2v": "图生视频", "subtitle": "字幕", "video": "预览视频"}
@@ -30,6 +32,8 @@ HISTORY_FIELDS = ["time", "project", "git", "status", "command", "t2i", "edit", 
                   "images_sec", "audio_sec", "subtitle_sec", "video_sec", "images", "attempts",
                   "first_pass", "avg_image_sec", "tts_lines", "avg_tts_sec", "i2v_sec", "i2v_clips",
                   "i2v_sec_per_video_sec"]
+MAX_HISTORY_ROWS = 200
+MAX_PROJECT_RUNS = 30
 
 
 def _git() -> str:
@@ -151,14 +155,31 @@ class Metrics:
         prev = _previous(self.project, self.meta["command"])
         (run_dir / "report.md").write_text(_report(data, prev), encoding="utf-8")
         _append_history(self.meta, s, status)
+        _prune_project_runs(self.out / "runs", keep=MAX_PROJECT_RUNS)
         return run_dir
 
 
 # ---------------------------------------------------------------- 历史
-def _append_history(meta: dict, s: dict, status: str) -> None:
+def _prune_project_runs(runs_root: Path, keep: int = MAX_PROJECT_RUNS) -> None:
+    if keep <= 0 or not runs_root.is_dir():
+        return
+    dirs = sorted(
+        (d for d in runs_root.iterdir() if d.is_dir() and not d.is_symlink()),
+        key=lambda d: d.name,
+        reverse=True,
+    )
+    for old in dirs[keep:]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def _append_history(meta: dict, s: dict, status: str, max_rows: int = MAX_HISTORY_ROWS) -> None:
     HISTORY.parent.mkdir(parents=True, exist_ok=True)
-    _migrate_history()
-    new = not HISTORY.exists()
+    if HISTORY.exists():
+        _migrate_history()
+        with open(HISTORY, encoding="utf-8", newline="") as f:
+            rows = list(csv.DictReader(f))
+    else:
+        rows = []
     st = s["stage_sec"]
     row = {
         "time": meta["started"], "project": meta["project"], "git": meta["git"], "status": status,
@@ -170,11 +191,13 @@ def _append_history(meta: dict, s: dict, status: str) -> None:
         "i2v_sec": st.get("i2v", ""), "i2v_clips": s["i2v_clips"] or "",
         "i2v_sec_per_video_sec": s["i2v_sec_per_video_sec"] or "",
     }
-    with open(HISTORY, "a", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=HISTORY_FIELDS)
-        if new:
-            w.writeheader()
-        w.writerow(row)
+    rows.append(row)
+    if max_rows > 0 and len(rows) > max_rows:
+        rows = rows[-max_rows:]
+    with artifact_path(HISTORY) as temp, open(temp, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=HISTORY_FIELDS, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(rows)
 
 
 def _migrate_history() -> None:
@@ -285,6 +308,10 @@ def _report(data: dict, prev: dict | None) -> str:
 
 class _Null:
     """不记录指标时的占位对象，调用方不用到处判断 None。"""
+
+    @contextmanager
+    def stage(self, name: str):
+        yield {}
 
     def event(self, *a, **k) -> None:
         pass

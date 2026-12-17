@@ -33,6 +33,8 @@ from .. import prompt_trace
 JOBS_DIR = ROOT / "output" / "_web" / "jobs"
 MAX_LINES = 5000
 DEFAULT_REMOTE_CONCURRENCY = 3
+DEFAULT_MAX_RETAINED_JOBS = 200
+DEFAULT_RETENTION_DAYS = 14
 _PROGRESS = re.compile(r"\[(\d+)/(\d+)\]")
 _STAGE_HINTS = [  # 流水线日志（"[时:分:秒] 出图：……"）以这些字开头时，更新"当前在做什么"
     ("定妆照", "定妆照"), ("出图", "出图 + 质检"), ("第 ", "出图 + 质检"), ("质检", "出图 + 质检"),
@@ -46,27 +48,41 @@ _UPSTREAM_5XX_RE = re.compile(r"HTTP(?:\s+Error)?\s+5\d\d\b|\b50[0234]\b.*(?:Bad
 _TIMEOUT_RE = re.compile(r"\bTimeoutError\b|\btimed out\b|请求失败或超时|\bReadTimeout\b|\bConnectTimeout\b|\bConnectionResetError\b|\bRemoteDisconnected\b", re.IGNORECASE)
 
 
-def resolve_remote_concurrency(override: int | None = None) -> int:
-    """解析远端云 API 并发上限：显式参数 > 环境变量 STUDIO_REMOTE_CONCURRENCY > config.toml [queue].remote_concurrency > 默认 3。"""
+def _resolve_queue_int(override: int | None, env_name: str, cfg_key: str, default: int, minimum: int) -> int:
     if override is not None:
-        return max(1, int(override))
-    env_raw = os.environ.get("STUDIO_REMOTE_CONCURRENCY")
+        return max(minimum, int(override))
+    env_raw = os.environ.get(env_name)
     if env_raw is not None and env_raw.strip():
         try:
             val = int(env_raw.strip())
-            if val >= 1:
+            if val >= minimum:
                 return val
         except ValueError:
             pass
     try:
-        cfg_val = load_config().get("queue", {}).get("remote_concurrency")
-        if cfg_val is not None:
+        cfg_val = (load_config().get("queue") or {}).get(cfg_key)
+        if cfg_val is not None and not isinstance(cfg_val, bool):
             val = int(cfg_val)
-            if val >= 1:
+            if val >= minimum:
                 return val
     except Exception:
         pass
-    return DEFAULT_REMOTE_CONCURRENCY
+    return default
+
+
+def resolve_remote_concurrency(override: int | None = None) -> int:
+    """解析远端云 API 并发上限：显式参数 > 环境变量 STUDIO_REMOTE_CONCURRENCY > config.toml [queue].remote_concurrency > 默认 3。"""
+    return _resolve_queue_int(override, "STUDIO_REMOTE_CONCURRENCY", "remote_concurrency", DEFAULT_REMOTE_CONCURRENCY, 1)
+
+
+def resolve_max_retained_jobs(override: int | None = None) -> int:
+    """解析历史任务最大保留条数：显式参数 > 环境变量 STUDIO_JOB_MAX_RETAINED > config.toml [queue].max_retained_jobs > 默认 200。"""
+    return _resolve_queue_int(override, "STUDIO_JOB_MAX_RETAINED", "max_retained_jobs", DEFAULT_MAX_RETAINED_JOBS, 1)
+
+
+def resolve_retention_days(override: int | None = None) -> int:
+    """解析历史任务保留天数（0 表示关闭按天数清理）：显式参数 > 环境变量 STUDIO_JOB_RETENTION_DAYS > config.toml [queue].retention_days > 默认 14。"""
+    return _resolve_queue_int(override, "STUDIO_JOB_RETENTION_DAYS", "retention_days", DEFAULT_RETENTION_DAYS, 0)
 
 
 def classify_job_queue(kind: str, argv: list[str], media_env: dict[str, str] | None) -> str:
@@ -153,7 +169,13 @@ class Job:
 
 
 class JobManager:
-    def __init__(self, python: str | None = None, remote_concurrency: int | None = None):
+    def __init__(
+        self,
+        python: str | None = None,
+        remote_concurrency: int | None = None,
+        max_retained_jobs: int | None = None,
+        retention_days: int | None = None,
+    ):
         self.python = python or sys.executable
         self.jobs: dict[str, Job] = {}
         self.order: list[str] = []
@@ -162,6 +184,8 @@ class JobManager:
         self.remote_q: "queue.Queue[str]" = queue.Queue()
         self.remote_concurrency = resolve_remote_concurrency(remote_concurrency)
         self.remote_semaphore = threading.Semaphore(self.remote_concurrency)
+        self.max_retained_jobs = resolve_max_retained_jobs(max_retained_jobs)
+        self.retention_days = resolve_retention_days(retention_days)
         self.lock = threading.RLock()
         self.proc: subprocess.Popen | None = None
         self.current: str | None = None
@@ -258,7 +282,8 @@ class JobManager:
                 self._append(job, str(line)[:500])
             if progress is not None and len(progress) == 2:
                 job.progress = [int(progress[0]), int(progress[1])]
-            if status in ("succeeded", "failed", "cancelled"):
+            terminal = status in ("succeeded", "failed", "cancelled")
+            if terminal:
                 job.status = status
                 job.finished = time.time()
                 job.returncode = 0 if status == "succeeded" else 1
@@ -267,6 +292,8 @@ class JobManager:
                 else:
                     job.error_kind, job.retryable = None, False
             self._persist(job)
+            if terminal:
+                self._prune_history()
             return job
 
     @staticmethod
@@ -290,6 +317,7 @@ class JobManager:
                 self._clear_reference(job)
                 self._append(job, "（排队中被取消）")
                 self._persist(job)
+                self._prune_history()
             elif job.status == "running":
                 proc = self.procs.get(job_id) or (self.proc if self.current == job_id else None)
                 if proc is not None:
@@ -327,15 +355,48 @@ class JobManager:
                     raise ProjectBusy('请先取消或完成该项目的排队任务')
                 remove_files()
                 for job in list(self.jobs.values()):
-                    if not self._belongs(job, project):
-                        continue
-                    (prompt_trace.DIRECTORY / f'{job.id}.jsonl').unlink(missing_ok=True)
-                    for suffix in ('log', 'json', 'tmp'):
-                        (JOBS_DIR / f'{job.id}.{suffix}').unlink(missing_ok=True)
-                    del self.jobs[job.id]
-                    self.order.remove(job.id)
-                    if job.request_id:
-                        self.requests.pop(job.request_id, None)
+                    if self._belongs(job, project):
+                        self._remove_job_locked(job)
+
+    def _remove_job_locked(self, job: Job) -> None:
+        """在 self.lock 保护下彻底移除单个任务及其磁盘日志/提示快照/去重索引。"""
+        (prompt_trace.DIRECTORY / f"{job.id}.jsonl").unlink(missing_ok=True)
+        for suffix in ("log", "json", "tmp"):
+            (JOBS_DIR / f"{job.id}.{suffix}").unlink(missing_ok=True)
+        self.jobs.pop(job.id, None)
+        try:
+            self.order.remove(job.id)
+        except ValueError:
+            pass
+        if job.request_id and self.requests.get(job.request_id) is job:
+            self.requests.pop(job.request_id, None)
+
+    def _prune_history(self, now: float | None = None) -> int:
+        """在 self.lock 保护下按过期天数与最大保留条数清理已结束任务，永不清理 queued / running。"""
+        now_ts = time.time() if now is None else now
+        terminal_statuses = ("succeeded", "failed", "cancelled")
+        pruned = 0
+        if self.retention_days > 0:
+            cutoff = now_ts - self.retention_days * 86400
+            for jid in list(self.order):
+                job = self.jobs.get(jid)
+                if not job or job.status not in terminal_statuses:
+                    continue
+                ts = job.finished if job.finished is not None else job.created
+                if ts < cutoff:
+                    self._remove_job_locked(job)
+                    pruned += 1
+        terminal = [
+            self.jobs[jid]
+            for jid in list(self.order)
+            if jid in self.jobs and self.jobs[jid].status in terminal_statuses
+        ]
+        excess = len(terminal) - self.max_retained_jobs
+        if excess > 0:
+            for job in terminal[:excess]:
+                self._remove_job_locked(job)
+                pruned += 1
+        return pruned
 
     def _force_kill(self, job_id: str) -> None:
         with self.lock:
@@ -500,6 +561,7 @@ class JobManager:
             if self.current == job.id:
                 self.proc, self.current = None, None
             self._persist(job)
+            self._prune_history()
 
     def _append(self, job: Job, line: str) -> None:
         line = line.rstrip()
@@ -566,6 +628,8 @@ class JobManager:
                     self.remote_q.put(job_id)
                 else:
                     self.q.put(job_id)
+        with self.lock:
+            self._prune_history()
 
     def load_lines(self, job: Job) -> None:
         with self.lock:

@@ -128,70 +128,71 @@ def _vlog(sb: dict, out: Path, cfg: dict, m, shot_id: int | None, redo: bool) ->
     if not all(clip.is_file() for clip in clips):
         raise ValueError('所有节拍都生成后才能合成')
     import tempfile
-    _log('预览视频：合成 Vlog')
-    i2v_meta_path = out / 'clips' / 'i2v.json'
-    i2v_meta = json.loads(i2v_meta_path.read_text(encoding='utf-8')) if i2v_meta_path.is_file() else {}
-    vc_ready = vc.make_engine(cfg) is not None
-    i2v_dirty = False
-    with tempfile.TemporaryDirectory(dir=out) as folder:
-        temp = Path(folder)
-        tracks = []
-        multi = len(timeline) > 1
-        for idx, (shot, row, clip) in enumerate(zip(sb['shots'], timeline, clips)):
-            if (row.get('line') or '').strip() and vc_ready:
-                cur_vc = i2v_meta.get(row['name'], {}).get('voice_convert')
-                if not (isinstance(cur_vc, dict) and cur_vc.get('status') == 'ok'):
-                    try:
-                        vc_info = vc.unify_clip_voice(clip, shot, sb, cfg)
-                    except Exception as e:
-                        vc_info = {'status': 'failed', 'error': f'{type(e).__name__}: {str(e)[:120]}'}
-                        _log(f"  ⚠ 镜头 {row['name']} 音色补转失败（已保留原声）：{vc_info['error']}")
-                    else:
-                        if vc_info.get('status') == 'ok':
-                            _log(f"镜头 {row['name']}：已补完音色统一（{vc_info['voice']} · {vc_info['engine']}，{vc_info['sec']:.1f}s）")
-                    i2v_meta.setdefault(row['name'], {})['voice_convert'] = vc_info
-                    i2v_dirty = True
-            tracks.append(video.make_clip_from_video(
-                clip, None, row['duration'], temp / clip.name, vcfg,
-                strict=True,
-                fade_in=0.08 if (multi and idx > 0) else 0.0,
-                fade_out=0.08 if (multi and idx < len(timeline) - 1) else 0.0,
-            ))
-            row['speech'] = row['duration'] if (row.get('line') or '').strip() else 0.0
-        if i2v_dirty:
-            with artifact_path(i2v_meta_path) as target_meta:
-                target_meta.write_text(json.dumps(i2v_meta, ensure_ascii=False, indent=2), encoding='utf-8')
-        _subtitle(timeline, temp, cfg, language=sb.get('defaults', {}).get('language', 'zh'))
-        lang = sb.get('defaults', {}).get('language', 'zh')
-        srt = temp / 'subtitles.srt'
-        if srt.exists():
-            with artifact_path(out / 'subtitles.srt') as target_srt:
-                shutil.copyfile(srt, target_srt)
-        base = temp / 'base.mp4'
-        video.concat(tracks, None, base, language=lang)
-        cues = subtitle.build_cues(
-            [(t["start"], t["start"] + t["speech"], t["line"]) for t in timeline if t["line"] and t["speech"]],
-            language=lang,
-        )
-        pack = packaging.normalize_packaging(sb.get('packaging'), fallback_title=sb.get('title', ''))
-        final = temp / 'preview.mp4'
-        total_duration = round(sum(row['duration'] for row in timeline), 3)
-        packaging.apply_video_packaging(
-            base,
-            cues,
-            final,
-            pack,
-            width=vcfg['width'],
-            height=vcfg['height'],
-            duration=total_duration,
-            language=lang,
-            srt=srt if srt.stat().st_size else None,
-        )
-        final.replace(out / 'preview.mp4')
-        if pack['generate_cover']:
-            packaging.generate_cover(out, sb, out / 'cover.png', pack, language=lang)
-        else:
-            (out / 'cover.png').unlink(missing_ok=True)
+    with m.stage("video"):
+        _log('预览视频：合成 Vlog')
+        i2v_meta_path = out / 'clips' / 'i2v.json'
+        i2v_meta = json.loads(i2v_meta_path.read_text(encoding='utf-8')) if i2v_meta_path.is_file() else {}
+        vc_ready = vc.make_engine(cfg) is not None
+        i2v_dirty = False
+        with tempfile.TemporaryDirectory(dir=out) as folder:
+            temp = Path(folder)
+            tracks = []
+            multi = len(timeline) > 1
+            for idx, (shot, row, clip) in enumerate(zip(sb['shots'], timeline, clips)):
+                if (row.get('line') or '').strip() and vc_ready:
+                    cur_vc = i2v_meta.get(row['name'], {}).get('voice_convert')
+                    if not (isinstance(cur_vc, dict) and cur_vc.get('status') == 'ok'):
+                        try:
+                            vc_info = vc.unify_clip_voice(clip, shot, sb, cfg)
+                        except Exception as e:
+                            vc_info = {'status': 'failed', 'error': f'{type(e).__name__}: {str(e)[:120]}'}
+                            _log(f"  ⚠ 镜头 {row['name']} 音色补转失败（已保留原声）：{vc_info['error']}")
+                        else:
+                            if vc_info.get('status') == 'ok':
+                                _log(f"镜头 {row['name']}：已补完音色统一（{vc_info['voice']} · {vc_info['engine']}，{vc_info['sec']:.1f}s）")
+                        i2v_meta.setdefault(row['name'], {})['voice_convert'] = vc_info
+                        i2v_dirty = True
+                tracks.append(video.make_clip_from_video(
+                    clip, None, row['duration'], temp / clip.name, vcfg,
+                    strict=True,
+                    fade_in=0.08 if (multi and idx > 0) else 0.0,
+                    fade_out=0.08 if (multi and idx < len(timeline) - 1) else 0.0,
+                ))
+                row['speech'] = row['duration'] if (row.get('line') or '').strip() else 0.0
+            if i2v_dirty:
+                with artifact_path(i2v_meta_path) as target_meta:
+                    target_meta.write_text(json.dumps(i2v_meta, ensure_ascii=False, indent=2), encoding='utf-8')
+            _subtitle(timeline, temp, cfg, language=sb.get('defaults', {}).get('language', 'zh'))
+            lang = sb.get('defaults', {}).get('language', 'zh')
+            srt = temp / 'subtitles.srt'
+            if srt.exists():
+                with artifact_path(out / 'subtitles.srt') as target_srt:
+                    shutil.copyfile(srt, target_srt)
+            base = temp / 'base.mp4'
+            video.concat(tracks, None, base, language=lang)
+            cues = subtitle.build_cues(
+                [(t["start"], t["start"] + t["speech"], t["line"]) for t in timeline if t["line"] and t["speech"]],
+                language=lang,
+            )
+            pack = packaging.normalize_packaging(sb.get('packaging'), fallback_title=sb.get('title', ''))
+            final = temp / 'preview.mp4'
+            total_duration = round(sum(row['duration'] for row in timeline), 3)
+            packaging.apply_video_packaging(
+                base,
+                cues,
+                final,
+                pack,
+                width=vcfg['width'],
+                height=vcfg['height'],
+                duration=total_duration,
+                language=lang,
+                srt=srt if srt.stat().st_size else None,
+            )
+            final.replace(out / 'preview.mp4')
+            if pack['generate_cover']:
+                packaging.generate_cover(out, sb, out / 'cover.png', pack, language=lang)
+            else:
+                (out / 'cover.png').unlink(missing_ok=True)
 
 
 def _vlog_variant(sb: dict, out: Path, cfg: dict, m, variant_lang: str) -> None:
@@ -243,53 +244,54 @@ def _vlog_variant(sb: dict, out: Path, cfg: dict, m, variant_lang: str) -> None:
                 wav.unlink(missing_ok=True)
 
     import tempfile
-    _log(f'预览视频：派生 {variant_lang} 版本')
-    with tempfile.TemporaryDirectory(dir=vdir) as folder:
-        temp = Path(folder)
-        tracks = []
-        multi = len(timeline) > 1
-        for idx, (row, clip) in enumerate(zip(timeline, clips)):
-            wav = audio_dir / f"{row['name']}.wav"
-            aud = wav if row['line'] and wav.is_file() else None
-            speech = duration(aud) if aud else 0.0
-            tracks.append(video.make_clip_from_video(
-                clip, aud, row['duration'], temp / clip.name, vcfg,
-                strict=True, speech=speech,
-                fade_in=0.08 if (multi and idx > 0) else 0.0,
-                fade_out=0.08 if (multi and idx < len(timeline) - 1) else 0.0,
-            ))
-            row['speech'] = min(speech, row['duration'])
-        _subtitle(timeline, temp, cfg, language=variant_lang)
-        srt = temp / 'subtitles.srt'
-        if srt.exists():
-            with artifact_path(vdir / 'subtitles.srt') as target_srt:
-                shutil.copyfile(srt, target_srt)
-        base = temp / 'base.mp4'
-        video.concat(tracks, None, base, language=variant_lang)
-        cues = subtitle.build_cues(
-            [(t['start'], t['start'] + t['speech'], t['line']) for t in timeline if t['line'] and t['speech']],
-            language=variant_lang,
-        )
-        topic = str(variant.get('topic') or sb.get('title', ''))
-        pack = packaging.normalize_packaging(variant.get('packaging') or sb.get('packaging'), fallback_title=topic)
-        final = temp / 'preview.mp4'
-        total_duration = round(sum(row['duration'] for row in timeline), 3)
-        packaging.apply_video_packaging(
-            base,
-            cues,
-            final,
-            pack,
-            width=vcfg['width'],
-            height=vcfg['height'],
-            duration=total_duration,
-            language=variant_lang,
-            srt=srt if srt.stat().st_size else None,
-        )
-        final.replace(vdir / 'preview.mp4')
-        if pack['generate_cover']:
-            packaging.generate_cover(out, {**sb, 'title': topic}, vdir / 'cover.png', pack, language=variant_lang)
-        else:
-            (vdir / 'cover.png').unlink(missing_ok=True)
+    with m.stage("video"):
+        _log(f'预览视频：派生 {variant_lang} 版本')
+        with tempfile.TemporaryDirectory(dir=vdir) as folder:
+            temp = Path(folder)
+            tracks = []
+            multi = len(timeline) > 1
+            for idx, (row, clip) in enumerate(zip(timeline, clips)):
+                wav = audio_dir / f"{row['name']}.wav"
+                aud = wav if row['line'] and wav.is_file() else None
+                speech = duration(aud) if aud else 0.0
+                tracks.append(video.make_clip_from_video(
+                    clip, aud, row['duration'], temp / clip.name, vcfg,
+                    strict=True, speech=speech,
+                    fade_in=0.08 if (multi and idx > 0) else 0.0,
+                    fade_out=0.08 if (multi and idx < len(timeline) - 1) else 0.0,
+                ))
+                row['speech'] = min(speech, row['duration'])
+            _subtitle(timeline, temp, cfg, language=variant_lang)
+            srt = temp / 'subtitles.srt'
+            if srt.exists():
+                with artifact_path(vdir / 'subtitles.srt') as target_srt:
+                    shutil.copyfile(srt, target_srt)
+            base = temp / 'base.mp4'
+            video.concat(tracks, None, base, language=variant_lang)
+            cues = subtitle.build_cues(
+                [(t['start'], t['start'] + t['speech'], t['line']) for t in timeline if t['line'] and t['speech']],
+                language=variant_lang,
+            )
+            topic = str(variant.get('topic') or sb.get('title', ''))
+            pack = packaging.normalize_packaging(variant.get('packaging') or sb.get('packaging'), fallback_title=topic)
+            final = temp / 'preview.mp4'
+            total_duration = round(sum(row['duration'] for row in timeline), 3)
+            packaging.apply_video_packaging(
+                base,
+                cues,
+                final,
+                pack,
+                width=vcfg['width'],
+                height=vcfg['height'],
+                duration=total_duration,
+                language=variant_lang,
+                srt=srt if srt.stat().st_size else None,
+            )
+            final.replace(vdir / 'preview.mp4')
+            if pack['generate_cover']:
+                packaging.generate_cover(out, {**sb, 'title': topic}, vdir / 'cover.png', pack, language=variant_lang)
+            else:
+                (vdir / 'cover.png').unlink(missing_ok=True)
 
 
 def _run(sb: dict, out: Path, cfg: dict, only: str | None, force: bool, m, shots: set[str] | None = None) -> None:
