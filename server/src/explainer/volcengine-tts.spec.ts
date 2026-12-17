@@ -282,7 +282,12 @@ describe('VolcengineTtsService', () => {
         new Response(JSON.stringify({ header: { code: 45000010, message: 'grant not found' } }), { status: 401 }),
       )
       .mockResolvedValueOnce(new Response(ndjson, { status: 200 }));
-    const fallbackWav = await svc.synthesize('local', '旧版双头回退测试');
+    const fallbackWav = await svc.synthesize('local', '旧版双头回退测试', {
+      sectionId: 'group-id', direction: '自然提问',
+    });
+    const fallbackParams = JSON.parse(String((fetchMock.mock.calls[2][1] as RequestInit).body)).req_params;
+    expect(fallbackParams.section_id).toBe('group-id');
+    expect(fallbackParams).not.toHaveProperty('context_texts');
     expect(fallbackWav.subarray(0, 4).toString('ascii')).toBe('RIFF');
     const fallbackHeaders = (fetchMock.mock.calls[2][1] as RequestInit).headers as Record<string, string>;
     expect(fallbackHeaders['X-Api-App-Key']).toBe('app-987654321');

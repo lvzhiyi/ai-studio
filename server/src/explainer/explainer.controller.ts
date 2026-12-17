@@ -28,17 +28,25 @@ import type {
 } from './explainer.types';
 
 const SEG_ASSET_RE = /^seg_([a-zA-Z0-9_-]{1,32})_(rec\.(mp4|wav)|broll\.(png|mp4))$/;
+const COVER_CANDIDATE_RE = /^cover_[0-9a-f]{32}_(portrait|product|metric)_(16_9|6_7|9_16|3_4)\.png$/;
 
 function resolveAssetSpec(asset: string): { type: string; downloadName?: string } | null {
-  if (asset === 'final.mp4') return { type: 'video/mp4', downloadName: 'explainer-final.mp4' };
+  if (/^live_(?:raw|edit|film)_[a-f0-9]{32}\.(mp4|mov|webm)$/.test(asset)) {
+    const type = asset.endsWith('.mov') ? 'video/quicktime' : asset.endsWith('.webm') ? 'video/webm' : 'video/mp4';
+    return { type, downloadName: asset.startsWith('live_film_') ? 'studio-live.mp4' : asset };
+  }
+  if (asset === 'guided_preview.mp4') return { type: 'video/mp4', downloadName: 'guided-preview.mp4' };
   if (asset === 'aroll_merged.mp4') return { type: 'video/mp4', downloadName: 'explainer-aroll-clean.mp4' };
   if (asset === 'chatcut_pack.zip') return { type: 'application/zip', downloadName: 'explainer-chatcut-pack.zip' };
   if (asset === 'cover.png') return { type: 'image/png', downloadName: 'explainer-cover-9x16.png' };
   if (asset === 'cover_6_7.png') return { type: 'image/png', downloadName: 'explainer-cover-6x7.png' };
   if (asset === 'cover_16_9.png') return { type: 'image/png', downloadName: 'explainer-cover-16x9.png' };
+  if (asset === 'cover_3_4.png') return { type: 'image/png', downloadName: 'explainer-cover-3x4.png' };
+  if (asset === 'cover_source.png' || COVER_CANDIDATE_RE.test(asset)) {
+    return { type: 'image/png', downloadName: asset };
+  }
   if (asset === 'avatar_portrait.png') return { type: 'image/png', downloadName: 'explainer-avatar-portrait.png' };
   if (asset === 'avatar_base.mp4') return { type: 'video/mp4', downloadName: 'explainer-avatar-base.mp4' };
-  if (asset === 'subtitles.srt') return { type: 'text/plain; charset=utf-8', downloadName: 'explainer.srt' };
   const m = SEG_ASSET_RE.exec(asset);
   if (!m) return null;
   if (asset.endsWith('.mp4')) return { type: 'video/mp4' };
@@ -213,11 +221,12 @@ export class ExplainerController {
   }
 
   @Put(':id/segments/:segId/recording')
-  uploadRecording(@Req() req: StudioRequest, @Param('id') id: string, @Param('segId') segId: string) {
+  uploadRecording(@Req() req: StudioRequest, @Param('id') id: string, @Param('segId') segId: string,
+    @Query('fullScreen') fullScreen?: string) {
     const mime = String(req.headers['content-type'] || 'application/octet-stream').split(';', 1)[0].trim();
     const buf = req.body;
     if (!Buffer.isBuffer(buf) || !buf.length) throw new BadRequestException('请上传有效的录制视频或音频');
-    return this.service.uploadRecording(scopeOf(req), id, segId, buf, mime);
+    return this.service.uploadRecording(scopeOf(req), id, segId, buf, mime, fullScreen === '1');
   }
 
   @Put(':id/segments/:segId/broll')
@@ -234,10 +243,20 @@ export class ExplainerController {
     return this.service.deleteSegmentMedia(scopeOf(req), id, segId, slot);
   }
 
-  @Post(':id/compose')
-  @Throttle({ default: { limit: 20, ttl: 60_000 } })
-  compose(@Req() req: StudioRequest, @Param('id') id: string) {
-    return this.service.compose(scopeOf(req), id);
+  @Put(':id/cover-source')
+  uploadCoverSource(@Req() req: StudioRequest, @Param('id') id: string) {
+    const mime = String(req.headers['content-type'] || '').split(';', 1)[0].trim().toLowerCase();
+    const buf = req.body;
+    if (!Buffer.isBuffer(buf) || !buf.length || !['image/png', 'image/jpeg', 'image/webp'].includes(mime)) {
+      throw new BadRequestException('请上传 PNG、JPEG 或 WebP 格式的封面底图');
+    }
+    return this.service.uploadCoverSource(scopeOf(req), id, buf, mime);
+  }
+
+  @Post(':id/covers')
+  @Throttle({ default: { limit: 30, ttl: 60_000 } })
+  generateCovers(@Req() req: StudioRequest, @Param('id') id: string) {
+    return this.service.generateCovers(scopeOf(req), id);
   }
 
   @Post(':id/export-pack')

@@ -74,8 +74,8 @@ export class PublishController {
   createPack(@Req() req: StudioRequest, @Body() body: unknown) {
     const fields = record(body);
     const sourceKind = fields.sourceKind;
-    if (sourceKind !== 'vlog' && sourceKind !== 'dance_clone' && sourceKind !== 'drama') {
-      throw new BadRequestException('sourceKind 必须为 vlog 或 dance_clone');
+    if (sourceKind !== 'vlog' && sourceKind !== 'dance_clone' && sourceKind !== 'drama' && sourceKind !== 'explainer') {
+      throw new BadRequestException('来源须为口播工坊、Vlog 或动作复刻');
     }
     const projectId = typeof fields.projectId === 'string' ? fields.projectId.trim() : '';
     if (!UUID.test(projectId)) {
@@ -106,6 +106,28 @@ export class PublishController {
     return this.publish.createPackFromSource(scopeOf(req), payload);
   }
 
+  @Put('packs/:id/cover')
+  @Throttle({ default: { limit: 30, ttl: 60_000 } })
+  saveCover(@Req() req: StudioRequest, @Param('id') id: string, @Body() body: unknown) {
+    return this.publish.saveCover(scopeOf(req), id, record(body));
+  }
+
+  @Post('packs/:id/sync-source')
+  syncSource(@Req() req: StudioRequest, @Param('id') id: string, @Body() body: unknown) {
+    const fields = record(body);
+    return this.publish.syncSource(scopeOf(req), id, fields.updatedAt, fields.refreshCover === true);
+  }
+
+  @Put('packs/:id/master-video')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  uploadVideo(@Req() req: StudioRequest, @Param('id') id: string) {
+    if (!req.is('video/mp4') || (req.headers['content-encoding'] ?? 'identity') !== 'identity') {
+      throw new BadRequestException('请上传未压缩传输的 MP4 成片');
+    }
+    const length = req.headers['content-length'];
+    return this.publish.uploadVideo(scopeOf(req), id, req, length === undefined ? undefined : Number(length));
+  }
+
   @Delete('packs/:id')
   deletePack(@Req() req: StudioRequest, @Param('id') id: string) {
     return this.publish.deletePack(scopeOf(req), id);
@@ -118,6 +140,14 @@ export class PublishController {
       throw new BadRequestException('请传入 platforms 数组');
     }
     return this.publish.addVariants(scopeOf(req), id, fields.platforms);
+  }
+
+  @Delete('packs/:id/variants/:variantId')
+  removeVariant(
+    @Req() req: StudioRequest, @Param('id') id: string, @Param('variantId') variantId: string,
+    @Query('updatedAt') updatedAt: string,
+  ) {
+    return this.publish.removeVariant(scopeOf(req), id, variantId, updatedAt);
   }
 
   @Put('packs/:id/variants/:variantId')

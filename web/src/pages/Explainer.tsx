@@ -1,7 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import { Modal } from 'antd';
 import { api } from '../api';
 import { planAvatarBatch } from '../avatar-batch';
+import { FilePickerButton } from '../components/FilePickerButton';
+import { THEME_ACCENTS } from '../explainer-cover';
+import { avatarTiming, isKeyPresenterVisual, produceExplainer, voiceSpeed, type Delivery } from '../explainer-production';
+import { BeatSheet, FlowSection, PresentationField } from './ExplainerGuidance';
+import { LiveRecordingRoom, ProductionModePicker } from './LiveRecordingRoom';
+import { liveDraftIssue, liveProgress, pickRecorderMime } from '../explainer-live';
+import { publishApi } from '../publish-api';
 import { useConfirmAction } from '../components/WorkspaceTheme';
 import { Empty, ErrorBox, Field, Loading } from '../components/ui';
 import {
@@ -27,6 +34,8 @@ import {
   type ExplainerVisualType,
   type GenerateAvatarItemResult,
   type LocalAvatarOptions,
+  type PresentationStyle,
+  type ProductionMode,
   type SynthesizeVoiceItemResult,
   type VoiceCheck,
 } from '../explainer-api';
@@ -57,15 +66,6 @@ const GRAPH_LAYOUT_LABELS: Record<ExplainerGraphLayout, string> = {
   unlock_cards: '解锁卡片阵列 (unlock_cards)',
 };
 
-const THEME_ACCENTS: Record<
-  ExplainerThemeAccent,
-  { label: string; desc: string; hex: string; fg: string }
-> = {
-  lime: { label: '荧光黄绿', desc: '#D9FF3F · 经典高反差', hex: '#D9FF3F', fg: '#11120b' },
-  cyan: { label: '科技青蓝', desc: '#38BDF8 · AI 工程风', hex: '#38BDF8', fg: '#061a28' },
-  amber: { label: '琥珀橙', desc: '#FF9F1C · 案例拆解风', hex: '#FF9F1C', fg: '#1e1200' },
-};
-
 const CALLOUT_PRESETS: Array<{ id: string; label: string; box?: Omit<ExplainerCalloutBox, 'label'> }> = [
   { id: 'none', label: '无高光框' },
   { id: 'center', label: '居中主视窗', box: { x: 0.12, y: 0.18, w: 0.76, h: 0.58 } },
@@ -80,13 +80,6 @@ const CARD_KIND_LABELS: Record<ExplainerCardKind, string> = {
   compare: '新旧对比卡',
   pitfalls: '避坑清单卡',
 };
-
-const BGM_LABELS = {
-  none: '无 BGM（纯干声）',
-  tech: '科技感轻节奏',
-  warm: '轻松叙事氛围',
-  tense: '紧凑悬疑节奏',
-} as const;
 
 const BUILTIN_VOICE_OPTIONS = ['Vivian', 'Serena', 'Dylan', 'Eric', 'Ryan', 'Aiden'];
 const AVATAR_BASE_MAX_SECONDS = 60;
@@ -180,22 +173,13 @@ function localLatentSyncIssue(status: ExplainerAvatarStatus | null, checking: bo
   return '';
 }
 
-function isKeyPresenterVisual(seg: Pick<ExplainerSegment, 'id' | 'visualType'>): boolean {
-  return (
-    seg.visualType === 'talking_full' ||
-    seg.visualType === 'talking_head' ||
-    seg.visualType === 'split_agenda' ||
-    seg.id === 'hook' ||
-    seg.id === 'cta'
-  );
-}
-
 function isSegmentVoiceSpeedStale(
   seg: ExplainerSegment,
   voiceProfile: { speedRatio?: number } | undefined,
+  guided: boolean,
 ): boolean {
   if (!voiceProfile || seg.voiceProvider !== 'volcengine' || !seg.recordingAsset) return false;
-  const target = typeof voiceProfile.speedRatio === 'number' ? voiceProfile.speedRatio : 1;
+  const target = voiceSpeed(voiceProfile.speedRatio, guided);
   const actual = typeof seg.voiceSpeedRatio === 'number' ? seg.voiceSpeedRatio : 1;
   return Math.abs(actual - target) > 0.001;
 }
@@ -231,6 +215,7 @@ interface VoiceReview {
 function VoiceReviewModal({ check, segments, engineNotice, refreshSummary, keepSummary, refreshVideoCount, choose }: VoiceReview) {
   const count = check.mismatches.length;
   const cloud = check.provider === 'volcengine';
+  const canKeep = !segments.some(seg => seg.recordingOutdated);
   const rows = segments.flatMap((seg, index) => {
     const issue = check.mismatches.find(item => item.segId === seg.id);
     return issue ? [{ seg, number: index + 1, reason: issue.reason }] : [];
@@ -240,7 +225,7 @@ function VoiceReviewModal({ check, segments, engineNotice, refreshSummary, keepS
       title={`有 ${count} 段配音与当前设置不一致`}>
       <div className="stack" style={{ marginTop: 14 }}>
         <div>
-          当前声音模型为 <strong>{cloud ? '火山引擎' : '本地'} · {check.model}</strong>，合成语速为 <strong>{check.speedRatio}×</strong>。
+          当前声音模型为 <strong>{cloud ? '火山引擎' : '本地'} · {check.model}</strong>，基准语速为 <strong>{check.speedRatio}×</strong>。
         </div>
         <div style={{ maxHeight: '32vh', overflowY: 'auto' }}>
           {rows.map(({ seg, number, reason }) => (
@@ -253,12 +238,13 @@ function VoiceReviewModal({ check, segments, engineNotice, refreshSummary, keepS
         <div className="stack tight small">
           <div><strong>重配后生成</strong> · {refreshSummary}</div>
           <div>只重配上面列出的音频{rows.some(({ seg }) => seg.recordingHasVideo) && '，并移除对应的旧出镜视频'}。{cloud && '这些段落的台词会发送到火山引擎，可能消耗配音额度。'}</div>
-          <div><strong>沿用原配音</strong> · {keepSummary}</div>
+          {canKeep ? <div><strong>沿用原配音</strong> · {keepSummary}</div>
+            : <div>台词或节奏已更改，需要重配后再生成分身。</div>}
           <div className="muted">{engineNotice}</div>
         </div>
         <div className="row wrap" style={{ justifyContent: 'flex-end' }}>
           <button type="button" className="btn ghost" onClick={() => choose('cancel')}>取消</button>
-          <button type="button" className="btn" onClick={() => choose('keep')}>沿用原配音生成 {segments.length} 段</button>
+          {canKeep && <button type="button" className="btn" onClick={() => choose('keep')}>沿用原配音生成 {segments.length} 段</button>}
           <button type="button" className="btn primary" onClick={() => choose('resynthesize')}>
             {refreshVideoCount === count ? `只重配并生成这 ${count} 段` : `重配 ${count} 段并生成 ${refreshVideoCount} 段`}
           </button>
@@ -270,11 +256,13 @@ function VoiceReviewModal({ check, segments, engineNotice, refreshSummary, keepS
 
 function LocalAvatarControls({
   latentSync,
+  guided,
   options,
   onChange,
   disabled,
 }: {
   latentSync: boolean;
+  guided: boolean;
   options: LocalAvatarOptions;
   onChange: (options: LocalAvatarOptions) => void;
   disabled: boolean;
@@ -295,6 +283,7 @@ function LocalAvatarControls({
         <label className="check-opt small">
           <input
             type="checkbox"
+            disabled={guided}
             checked={options.shortenPauses}
             onChange={(e) => onChange({ ...options, shortenPauses: e.target.checked })}
           />
@@ -304,6 +293,7 @@ function LocalAvatarControls({
           配音后期变速
           <select
             className="ctrl-compact explainer-num"
+            disabled={guided}
             value={options.tempo}
             onChange={(e) => onChange({ ...options, tempo: Number(e.target.value) })}
           >
@@ -328,7 +318,8 @@ function LocalAvatarControls({
         {latentSync
           ? <p>本机以 512 × 512 像素处理人脸，仅支持动态底片。首次渲染较慢，建议先试一段短配音。</p>
           : <p>增强口型适合自然闭口的安静底片，优化停顿时的闭口和嘴周融合。开启保留原生 25 fps，关闭使用经典 30 fps。</p>}
-        <p>每次从原始 WAV 处理一次，保留音调和原文件。后期倍速独立于火山合成语速，会叠加在已有配音上。</p>
+        <p>{guided ? '边操作边讲解保留原速与句间停顿，字幕和演示画面按配音时间安排。'
+          : '每次从原始 WAV 处理一次，保留音调和原文件。后期倍速独立于火山合成语速，会叠加在已有配音上。'}</p>
       </div>
     </fieldset>
   );
@@ -760,21 +751,6 @@ function matchCalloutPresetId(box?: ExplainerCalloutBox): string {
   return hit ? hit.id : 'custom';
 }
 
-function pickRecorderMime(withVideo: boolean): string {
-  if (typeof MediaRecorder === 'undefined') return '';
-  const candidates = withVideo
-    ? [
-        'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
-        'video/mp4',
-        'video/webm;codecs=vp8,opus',
-        'video/webm;codecs=h264,opus',
-        'video/webm',
-        'video/webm;codecs=vp9,opus',
-      ]
-    : ['audio/webm;codecs=opus', 'audio/mp4', 'audio/webm'];
-  return candidates.find((m) => MediaRecorder.isTypeSupported(m)) ?? '';
-}
-
 function TeleprompterRecorder({
   segment,
   aspectRatio,
@@ -1188,6 +1164,19 @@ function TeleprompterRecorder({
   );
 }
 
+// 取消只阻止后续任务，已经提交的合成由服务端完成，避免重复扣费。
+function useProductionRun() {
+  const run = useRef<AbortController | null>(null);
+  useEffect(() => () => run.current?.abort(), []);
+  return run;
+}
+
+function productionError(error: unknown) {
+  if (error instanceof Error && error.name === 'AbortError') return '已停止后续步骤，已完成的素材保留在项目中。';
+  if (error instanceof Error && error.name === 'TimeoutError') return '请求超时。请先查看任务记录与项目状态，确认结果后再继续。';
+  return (error as Error).message || '制作未完成，请检查项目状态';
+}
+
 function ExplainerList({ draftId }: { draftId?: string }) {
   const toast = useToast();
   const confirmAction = useConfirmAction();
@@ -1200,13 +1189,33 @@ function ExplainerList({ draftId }: { draftId?: string }) {
   const [formatPreset, setFormatPreset] = useState<ExplainerFormatPreset>('tutorial_16_9');
   const [themeAccent, setThemeAccent] = useState<ExplainerThemeAccent>('lime');
   const [mode, setMode] = useState<ExplainerMode>('voice_clone');
+  const [productionMode, setProductionMode] = useState<ProductionMode>('avatar');
+  const live = productionMode === 'live';
   const [targetDuration, setTargetDuration] = useState<ExplainerDuration>(180);
   const [creating, setCreating] = useState(false);
+  const [style, setStyle] = useState<PresentationStyle>('guided');
+  const [delivery, setDelivery] = useState<'script' | Delivery>('script');
+  const [defaultPresenter, setDefaultPresenter] = useState<ExplainerAvatarModel | ''>('');
+  const [progress, setProgress] = useState('');
+  const production = useProductionRun();
+  const wide = formatPreset === 'tutorial_16_9';
+  const automatic = !live && mode === 'voice_clone' && wide && delivery !== 'script';
+  const { data: defaults, loading: checkingDefaults } = useAsync(
+    () => automatic ? explainerApi.avatarStatus() : Promise.resolve(null), [automatic],
+  );
+  const automaticModels = (defaults?.models || []).filter(model => model.provider === 'cloud' || model.id === 'local_musetalk');
+  const presenterModel = automaticModels.find(model => model.id === defaultPresenter);
+  const defaultIssue = !defaultPresenter ? '' : checkingDefaults ? '正在检查分身素材…'
+    : !presenterModel || !defaults ? '未获取到分身状态，请重新选择。'
+    : presenterModel.provider === 'cloud'
+      ? !defaults.configured ? '请先在模型管理配置 fal.ai。' : !defaults.local.hasDefaultPortrait ? '请先把一张人像照设为全局默认。' : ''
+      : !defaults.local.available ? '本机 MuseTalk 尚未就绪。'
+      : !(defaults.local.hasDefaultBaseVideo || defaults.local.hasDefaultPortrait) ? '请先将底片或人像照设为全局默认。' : '';
 
   function selectFormatPreset(next: ExplainerFormatPreset) {
     setFormatPreset(next);
     if (next === 'tutorial_16_9') {
-      if (targetDuration === 60 || targetDuration === 90) setTargetDuration(180);
+      if (targetDuration === 60) setTargetDuration(180);
     } else {
       if (targetDuration === 180 || targetDuration === 300) setTargetDuration(60);
     }
@@ -1214,8 +1223,12 @@ function ExplainerList({ draftId }: { draftId?: string }) {
 
   async function handleCreate(e: FormEvent) {
     e.preventDefault();
-    if (!topic.trim() || creating) return;
+    if (!topic.trim() || creating || production.current || (automatic && defaultIssue)) return;
     setCreating(true);
+    setProgress('正在生成口播稿与画面安排…');
+    const controller = new AbortController();
+    production.current = controller;
+    let createdId: string | undefined;
     try {
       const aspectRatio: ExplainerAspectRatio = formatPreset === 'tutorial_16_9' ? '16:9' : '9:16';
       const created = await explainerApi.create({
@@ -1223,19 +1236,43 @@ function ExplainerList({ draftId }: { draftId?: string }) {
         context: context.trim() || undefined,
         personalTake: personalTake.trim() || undefined,
         sourceUrls: draft?.sourceUrls,
-        mode,
+        productionMode,
+        mode: live ? 'talking_head' : mode,
         formatPreset,
+        presentationStyle: wide ? style : 'classic',
         aspectRatio,
         themeAccent,
         targetDuration,
         autoGenerate: true,
       });
-      toast('口播脚本已生成', 'ok');
+      createdId = created.id;
+      if (automatic) {
+        if (created.scriptSource !== 'ai') throw new Error('文字模型未返回有效脚本，已保留模板。请核对稿件后继续制作。');
+        const result = await produceExplainer(explainerApi, created, {
+          destination: delivery, signal: controller.signal, progress: setProgress, confirm: confirmAction,
+          presenter: presenterModel ? {
+            model: presenterModel, useDefault: true, scope: 'key_presenter',
+            localAvatarOptions: avatarTiming(DEFAULT_LOCAL_AVATAR, style === 'guided'),
+          } : undefined,
+        });
+        if (controller.signal.aborted) return;
+        if (result) toast(result.notice, result.hasWarnings ? 'info' : 'ok');
+        else toast('已保留当前稿件和配音，可在项目中继续制作', 'info');
+      } else {
+        toast(created.scriptSource === 'ai' ? '口播脚本已生成' : '文字模型未返回有效脚本，已生成模板', 'info');
+      }
+      if (controller.signal.aborted) return;
       go('explainer', created.id);
     } catch (err) {
-      toast((err as Error).message, 'fail');
+      if (!controller.signal.aborted) {
+        toast(productionError(err), 'fail');
+        if (createdId) go('explainer', createdId);
+      }
     } finally {
+      production.current = null;
+      setProgress('');
       setCreating(false);
+      reload();
     }
   }
 
@@ -1245,7 +1282,7 @@ function ExplainerList({ draftId }: { draftId?: string }) {
         <div>
           <h1>口播工坊</h1>
           <div className="muted">
-            热点直达 16:9 秋芝风深度教程 / 9:16 竖屏快讯 → 声音克隆（Qwen3-TTS 优先 · 火山引擎兜底）+ 静音录屏任务 → 一键装配 ChatCut 6 轨成片
+            从主题生成脚本和分镜。可以自动配音，让数字人出镜，也可以自己讲，由工坊完成后期。
           </div>
         </div>
         <a className="btn small" href={href('intelligence')}>
@@ -1255,6 +1292,10 @@ function ExplainerList({ draftId }: { draftId?: string }) {
 
       <form className="card stack" onSubmit={handleCreate}>
         <h2>新建一期口播</h2>
+        <ProductionModePicker value={productionMode} disabled={creating} onChange={next => {
+          setProductionMode(next);
+          setDelivery('script');
+        }} />
 
         <div className="stack tight">
           <span className="field-label">成片形态</span>
@@ -1266,11 +1307,11 @@ function ExplainerList({ draftId }: { draftId?: string }) {
               onClick={() => selectFormatPreset('tutorial_16_9')}
             >
               <div className="row wrap" style={{ justifyContent: 'space-between', width: '100%' }}>
-                <strong>16:9 秋芝风深度教程（2–5 分钟 · 推荐）</strong>
+                <strong>横屏实操教程</strong>
                 <span className="badge ok">16:9 横屏</span>
               </div>
               <span className="muted small">
-                多章节结构 + 知识图谱 + 高光框静音录屏 + 16:9 封面，适合 B 站 / YouTube / 视频号深度教程
+                用问题引导操作，给观众留出看结果的时间。支持分句配音、录屏和动态图卡。
               </span>
             </button>
             <button
@@ -1345,12 +1386,16 @@ function ExplainerList({ draftId }: { draftId?: string }) {
         </div>
 
         <div className="form-row">
-          <Field size="sm" label="出镜模式">
-            <select value={mode} disabled={creating} onChange={(e) => setMode(e.target.value as ExplainerMode)}>
+          {wide && <PresentationField value={style} onChange={setStyle} disabled={creating} />}
+          {!live && <Field size="sm" label="出镜模式">
+            <select value={mode} disabled={creating} onChange={(e) => {
+              setMode(e.target.value as ExplainerMode);
+              if (e.target.value === 'talking_head') setDelivery('script');
+            }}>
               <option value="talking_head">真人露脸 + 演示/图谱</option>
               <option value="voice_clone">声音克隆 + 数字分身 / 纯配音</option>
             </select>
-          </Field>
+          </Field>}
           <Field size="sm" label="目标时长">
             <select
               value={targetDuration}
@@ -1359,6 +1404,7 @@ function ExplainerList({ draftId }: { draftId?: string }) {
             >
               {formatPreset === 'tutorial_16_9' ? (
                 <>
+                  <option value={90}>90 秒（精简实操）</option>
                   <option value={180}>180 秒（3 分钟深度教程）</option>
                   <option value={300}>300 秒（5 分钟完整实操）</option>
                 </>
@@ -1370,10 +1416,45 @@ function ExplainerList({ draftId }: { draftId?: string }) {
               )}
             </select>
           </Field>
-          <button className="btn primary" disabled={creating || !topic.trim()}>
-            {creating ? '正在生成脚本与章节…' : '创建并生成口播脚本'}
+          {!live && wide && mode === 'voice_clone' && (
+            <Field label="自动制作到" size="md">
+              <select value={delivery} disabled={creating} onChange={e => setDelivery(e.target.value as typeof delivery)}>
+                <option value="script">口播稿 · 先审稿或准备录屏</option>
+                <option value="pack">{style === 'guided' ? '本地预览 MP4 和素材包' : '配音和本地素材包'}</option>
+                <option value="chatcut">配音、素材包和 ChatCut 工程</option>
+              </select>
+            </Field>
+          )}
+          {automatic && (
+            <Field label="主出镜段" size="md">
+              <select value={defaultPresenter} disabled={creating || checkingDefaults}
+                onChange={e => setDefaultPresenter(e.target.value as typeof defaultPresenter)}>
+                <option value="">纯配音和图卡</option>
+                {automaticModels.map(model => <option key={model.id} value={model.id}>
+                  {AVATAR_MODEL_SHORT_LABELS[model.id]}
+                  {model.provider === 'cloud' ? ` · 默认照片 · $${model.pricePerSecUsd}/秒` : ' · 默认分身'}
+                </option>)}
+              </select>
+            </Field>
+          )}
+          <button className="btn primary" disabled={creating || !topic.trim() || Boolean(automatic && defaultIssue)}>
+            {creating ? '正在制作…' : live ? '生成脚本并进入录制间' : automatic ? '从主题一键制作' : '创建并生成口播脚本'}
           </button>
         </div>
+        {automatic && (
+          <div className="stack tight small">
+            {defaultIssue && <span role="status">{defaultIssue}</span>}
+            {presenterModel?.provider === 'cloud' && <p>用全局默认人像照与配音生成出镜视频。发送至 fal.ai 前，会根据配音时长请你确认预估费用。</p>}
+            {presenterModel?.provider === 'local' && <p>本机 MuseTalk 使用默认底片或人像，首次可能下载模型。</p>}
+            <p className="muted">
+              使用当前声音模型。选用火山时会上传台词并消耗配音额度。没有录屏时用图卡演示，真实操作可在工作区补充。制作期间请保持此页打开。
+            </p>
+          </div>
+        )}
+        {progress && <div className="explainer-busy-banner" role="status">
+          {progress}
+          {automatic && <button className="btn small" type="button" onClick={() => production.current?.abort()}>此步完成后停止</button>}
+        </div>}
       </form>
 
       <section className="card stack">
@@ -1388,14 +1469,16 @@ function ExplainerList({ draftId }: { draftId?: string }) {
           <div className="explainer-grid">
             {list.map((item) => {
               const recCount = item.segments.filter((s) => Boolean(s.recordingAsset)).length;
+              const recording = item.productionMode === 'live' ? liveProgress(item) : null;
               const aspect = item.aspectRatio || (item.formatPreset === 'tutorial_16_9' ? '16:9' : '9:16');
               const accent = item.themeAccent ? THEME_ACCENTS[item.themeAccent] : null;
               return (
                 <article className="explainer-project-card" key={item.id}>
                   <div className="row wrap" style={{ justifyContent: 'space-between' }}>
                     <div className="row wrap" style={{ gap: 6 }}>
-                      <span className={`badge ${item.finalReady ? 'ok' : 'warn'}`}>
-                        {item.finalReady ? '已合成成片' : '编辑/录制中'}
+                      <span className={`badge ${(recording ? item.live?.filmAsset : item.chatcutSyncedAt || item.lastPackExportedAt) ? 'ok' : 'warn'}`}>
+                        {recording ? (item.live?.filmAsset ? '已出片' : '待录制或合成')
+                          : item.chatcutSyncedAt ? '已同步 ChatCut' : item.lastPackExportedAt ? '已导出素材包' : '编辑/录制中'}
                       </span>
                       <span className="chip">{aspect}</span>
                       {accent && (
@@ -1407,14 +1490,14 @@ function ExplainerList({ draftId }: { draftId?: string }) {
                       )}
                     </div>
                     <span className="muted small explainer-num">
-                      {item.targetDuration}s · 配音 {recCount}/{item.segments.length} 段
+                      {item.targetDuration}s · {recording ? `实录 ${recording.done}/${recording.total}` : `配音 ${recCount}/${item.segments.length} 段`}
                     </span>
                   </div>
                   <a href={href('explainer', item.id)} style={{ fontWeight: 600, fontSize: 15 }}>
                     {item.title}
                   </a>
                   <span className="muted small">
-                    {item.mode === 'talking_head' ? '真人露脸' : '声音克隆'} · 更新于{' '}
+                    {recording ? '真人轻录制' : item.mode === 'talking_head' ? '真人露脸' : '声音克隆'} · 更新于{' '}
                     {new Date(item.updatedAt).toLocaleString('zh-CN', { hour12: false })}
                   </span>
                   <div className="row wrap" style={{ marginTop: 'auto', justifyContent: 'space-between' }}>
@@ -1448,58 +1531,21 @@ function ExplainerList({ draftId }: { draftId?: string }) {
   );
 }
 
-function FilePickerButton({
-  accept,
-  disabled,
-  disabledReason,
-  className = 'btn small',
-  children,
-  onFile,
-}: {
-  accept: string;
-  disabled?: boolean;
-  disabledReason?: string;
-  className?: string;
-  children: ReactNode;
-  onFile: (file: File) => void;
-}) {
-  const inputRef = useRef<HTMLInputElement | null>(null);
-  return (
-    <>
-      <button
-        type="button"
-        className={className}
-        disabled={disabled}
-        title={disabled ? disabledReason : undefined}
-        onClick={() => inputRef.current?.click()}
-      >
-        {children}
-      </button>
-      <input
-        ref={inputRef}
-        type="file"
-        accept={accept}
-        hidden
-        disabled={disabled}
-        onChange={(e) => {
-          const file = e.target.files?.[0];
-          e.currentTarget.value = '';
-          if (file) onFile(file);
-        }}
-      />
-    </>
-  );
-}
-
 function ExplainerWorkspace({ id }: { id: string }) {
   const toast = useToast();
   const { refresh: refreshJobs } = useJobs();
   const confirmAction = useConfirmAction();
-  const voices = useAsync(api.voices, []);
-  const characters = useAsync(api.characters, []);
-
-  const [project, setProject] = useState<ExplainerProject | null>(null);
-  const [renderTask, setRenderTask] = useState<{ id?: string; status: string; stage?: string; progress?: [number, number] | null } | null>(null);
+  const [project, setDraftProject] = useState<ExplainerProject | null>(null);
+  const live = project?.productionMode === 'live';
+  const useAvatar = Boolean(project && !live);
+  const voices = useAsync(() => useAvatar ? api.voices() : Promise.resolve([]), [useAvatar]);
+  const characters = useAsync(() => useAvatar ? api.characters() : Promise.resolve([]), [useAvatar]);
+  // 只有工作区发生编辑时才保存，单纯打开发布包不会更新口播项目的来源版本。
+  const savedProject = useRef<ExplainerProject | null>(null);
+  const setProject = useCallback((next: ExplainerProject) => {
+    savedProject.current = next;
+    setDraftProject(next);
+  }, []);
   const [loadError, setLoadError] = useState('');
   const [busy, setBusy] = useState('');
   const [personalTakeInput, setPersonalTakeInput] = useState('');
@@ -1522,6 +1568,11 @@ function ExplainerWorkspace({ id }: { id: string }) {
   const [synthResults, setSynthResults] = useState<SynthesizeVoiceItemResult[] | null>(null);
   const [synthJobId, setSynthJobId] = useState<string | null>(null);
   const [busyNotice, setBusyNotice] = useState('');
+  const [autoDelivery, setAutoDelivery] = useState<Delivery>('pack');
+  const [autoPresenter, setAutoPresenter] = useState(false);
+  const [refreshGenerated, setRefreshGenerated] = useState(false);
+  const [autoError, setAutoError] = useState('');
+  const production = useProductionRun();
 
   const [avatarStatus, setAvatarStatus] = useState<ExplainerAvatarStatus | null>(null);
   const [avatarScope, setAvatarScope] = useState<ExplainerAvatarScope>('key_presenter');
@@ -1565,32 +1616,30 @@ function ExplainerWorkspace({ id }: { id: string }) {
     try {
       const res = await explainerApi.detail(id);
       setProject(res.project);
-      setRenderTask(res.renderTask);
       setPersonalTakeInput(res.project.personalTake || '');
       if (res.project.avatarModel) setAvatarModel(res.project.avatarModel);
       else setAvatarModel('local_musetalk');
-      setLocalAvatarOptions(res.project.localAvatarOptions ?? DEFAULT_LOCAL_AVATAR);
+      setLocalAvatarOptions(avatarTiming(res.project.localAvatarOptions ?? DEFAULT_LOCAL_AVATAR, res.project.presentationStyle === 'guided'));
       setAvatarPrompt(res.project.avatarPrompt || '');
       if (res.project.avatarCharacterId) setAvatarCharId(res.project.avatarCharacterId);
       setLoadError('');
     } catch (err) {
       setLoadError((err as Error).message);
     }
-  }, [id]);
+  }, [id, setProject]);
 
   useEffect(() => {
     void loadDetail();
+  }, [loadDetail]);
+
+  useEffect(() => {
+    if (!project?.id || live) return;
     void loadChatCutStatus();
     void loadVoiceModel();
-  }, [loadDetail, loadChatCutStatus, loadVoiceModel]);
+  }, [project?.id, live, loadChatCutStatus, loadVoiceModel]);
 
-  const isComposing = Boolean(renderTask && (renderTask.status === 'queued' || renderTask.status === 'running'));
-  const actionDisabled = Boolean(busy) || isComposing;
-  const actionDisabledReason = isComposing
-    ? '合片进行中，完成后即可替换'
-    : busy
-      ? '当前有正在执行的任务，请稍候'
-      : undefined;
+  const actionDisabled = Boolean(busy);
+  const actionDisabledReason = busy ? '当前有正在执行的任务，请稍候' : undefined;
 
   useEffect(() => {
     if (!previewMedia) return;
@@ -1602,10 +1651,10 @@ function ExplainerWorkspace({ id }: { id: string }) {
   }, [previewMedia]);
   const colab = avatarStatus?.colab;
   const colabReady = isColabReady(colab);
-  const pauseColabChecks = isColabAvatarSelected && !colabReady && (Boolean(busy) || isComposing);
+  const pauseColabChecks = isColabAvatarSelected && !colabReady && Boolean(busy);
 
   useEffect(() => {
-    if (project?.id !== id || pauseColabChecks) return;
+    if (live || project?.id !== id || pauseColabChecks) return;
     const controller = new AbortController();
     let timer: number | undefined;
 
@@ -1634,24 +1683,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
       window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', check);
     };
-  }, [project?.id, id, isColabAvatarSelected, isLocalLatentSyncSelected, pauseColabChecks, avatarRefresh]);
-
-  useEffect(() => {
-    if (!isComposing) return;
-    const timer = window.setInterval(() => {
-      void explainerApi.detail(id).then((res) => {
-        setProject(res.project);
-        setRenderTask(res.renderTask);
-        if (res.renderTask?.status === 'succeeded') {
-          setMediaVersion((v) => v + 1);
-          toast('成片与封面已合成 ✅', 'ok');
-        } else if (res.renderTask?.status === 'failed') {
-          toast('合片失败，请查看任务日志', 'fail');
-        }
-      }).catch(() => {});
-    }, 2000);
-    return () => window.clearInterval(timer);
-  }, [id, isComposing, toast]);
+  }, [project?.id, id, live, isColabAvatarSelected, isLocalLatentSyncSelected, pauseColabChecks, avatarRefresh]);
 
   const chapterMap = useMemo(() => {
     return new Map((project?.chapters || []).map((c) => [c.id, c]));
@@ -1680,27 +1712,43 @@ function ExplainerWorkspace({ id }: { id: string }) {
   if (!project) return <Loading />;
 
   const activeProject = project;
-  const isWide = activeProject.aspectRatio === '16:9';
-  const accentMeta = THEME_ACCENTS[activeProject.themeAccent || 'lime'];
+  const scriptDirty = activeProject !== savedProject.current || personalTakeInput.trim() !== (activeProject.personalTake ?? '');
+  const isWide = activeProject.aspectRatio === '16:9' || (!activeProject.aspectRatio && activeProject.formatPreset === 'tutorial_16_9');
+  const guided = isWide && activeProject.presentationStyle === 'guided';
+  const baseVoiceSpeed = voiceSpeed(activeVoiceProfile?.speedRatio, guided);
+  const accent = activeProject.themeAccent ?? 'lime';
+  const accentMeta = THEME_ACCENTS[accent];
   const screenWalkthroughSegs = activeProject.segments.filter((s) => s.visualType === 'screen_walkthrough');
   const walkthroughDoneCount = screenWalkthroughSegs.filter((s) => Boolean(s.brollAsset)).length;
   const selectedLocalVoice = activeProject.voiceId
     ? voices.data?.find((v) => v.id === activeProject.voiceId)
     : undefined;
   const unrecordedCount = activeProject.segments.filter((s) => !s.recordingAsset).length;
-  const staleVoiceSegs = activeProject.segments.filter((s) => isSegmentVoiceSpeedStale(s, activeVoiceProfile));
+  const staleVoiceSegs = activeProject.segments.filter(s => isSegmentVoiceSpeedStale(s, activeVoiceProfile, guided));
+  const outdatedAudio = activeProject.segments.filter(s => s.voiceProvider && s.recordingAsset &&
+    (s.recordingOutdated || (guided && !s.speechCues?.length)));
+  const outdatedManual = activeProject.segments.filter(s => !s.voiceProvider && s.recordingAsset && s.recordingOutdated);
+  const previewAsset = activeProject.previewAsset;
 
-  async function saveChanges(next: ExplainerProject, silent = false, manageBusy = true, expectedUpdatedAt?: string) {
+  async function saveChanges(next: ExplainerProject, silent = false, manageBusy = true, expectedUpdatedAt = next.updatedAt) {
+    if (next.productionMode === 'live') {
+      const issue = liveDraftIssue(next.segments);
+      if (issue) {
+        toast(issue, 'fail');
+        return null;
+      }
+    }
     if (manageBusy) setBusy('save');
     try {
       const saved = await explainerApi.update(activeProject.id, {
         expectedUpdatedAt,
+        productionMode: next.productionMode ?? 'avatar',
         title: next.title,
         topic: next.topic,
         mode: next.mode,
         formatPreset: next.formatPreset,
+        presentationStyle: next.presentationStyle ?? 'classic',
         aspectRatio: next.aspectRatio,
-        themeAccent: next.themeAccent,
         targetDuration: next.targetDuration,
         voiceId: next.voiceId || '',
         builtinVoice: next.builtinVoice,
@@ -1708,9 +1756,8 @@ function ExplainerWorkspace({ id }: { id: string }) {
         avatarPrompt: avatarPrompt.trim(),
         ...(isLocalAvatarSelected && { localAvatarOptions }),
         trimSilence: next.trimSilence,
-        coverTitle: next.coverTitle,
-        coverSubtitle: next.coverSubtitle,
-        packaging: next.packaging,
+        themeAccent: next.themeAccent,
+        personalTake: personalTakeInput.trim(),
         chapters: next.chapters,
         segments: next.segments,
       });
@@ -1725,8 +1772,47 @@ function ExplainerWorkspace({ id }: { id: string }) {
     }
   }
 
+  async function openPublishCenter() {
+    setBusy('publish');
+    try {
+      const local = activeProject.localAvatarOptions ?? DEFAULT_LOCAL_AVATAR;
+      const changed = activeProject !== savedProject.current
+        || personalTakeInput.trim() !== (activeProject.personalTake ?? '')
+        || avatarModel !== (activeProject.avatarModel ?? 'local_musetalk')
+        || avatarPrompt.trim() !== (activeProject.avatarPrompt ?? '')
+        || (isLocalAvatarSelected && (local.enhance !== localAvatarOptions.enhance
+          || local.shortenPauses !== localAvatarOptions.shortenPauses || local.tempo !== localAvatarOptions.tempo));
+      if (changed && !await saveChanges(activeProject, true, false, activeProject.updatedAt)) return;
+      const pack = await publishApi.createPack({ sourceKind: 'explainer', projectId: activeProject.id });
+      go('publish', 'pack', pack.id);
+    } catch (err) {
+      toast((err as Error).message, 'fail');
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function saveLiveDraft() {
+    return scriptDirty ? saveChanges(activeProject, true, false) : activeProject;
+  }
+
+  async function changeProductionMode(next: ProductionMode) {
+    if (busy || recordingSegId || avatarCameraOpen) return;
+    setBusy('mode');
+    try {
+      const saved = await saveChanges({ ...activeProject, productionMode: next }, true, false);
+      if (saved && (saved.productionMode ?? 'avatar') !== next) toast('切换失败，请更新服务端后重试。', 'fail');
+    } finally {
+      setBusy('');
+    }
+  }
+
   function updateSegment(segId: string, patch: Partial<ExplainerSegment>) {
-    setProject((curr) =>
+    const saved = savedProject.current?.segments.find(seg => seg.id === segId);
+    if (patch.narration !== undefined && saved?.recordingAsset) {
+      patch = { ...patch, recordingOutdated: saved.recordingOutdated || saved.narration !== patch.narration.trim() };
+    }
+    setDraftProject((curr) =>
       curr
         ? {
             ...curr,
@@ -1736,13 +1822,44 @@ function ExplainerWorkspace({ id }: { id: string }) {
     );
   }
 
+  function changeStyle(style: PresentationStyle) {
+    const nextGuided = style === 'guided';
+    setDraftProject({ ...activeProject, presentationStyle: style, trimSilence: nextGuided ? false : activeProject.trimSilence });
+    setLocalAvatarOptions(avatarTiming(localAvatarOptions, nextGuided));
+  }
+
+  async function importFlow(seg: ExplainerSegment, file: File) {
+    if (!file.type.startsWith('video/')) return toast('请上传整段带声视频', 'fail');
+    if (file.size > 40 * 1024 * 1024) return toast('视频不能超过 40 MB', 'fail');
+    if (seg.recordingAsset && !await confirmAction(`替换「${seg.label}」的配音和视频？将使用导入视频的原声与全屏画面。`)) return;
+    setBusy('flow');
+    try {
+      if (await saveChanges(activeProject, true, false, activeProject.updatedAt)) {
+        const res = await explainerApi.uploadRecording(activeProject.id, seg.id, file, { fullScreen: true });
+        setProject(res.project);
+        setMediaVersion(v => v + 1);
+        if (!res.uploaded.hasVideo) throw new Error('仅检测到音频，请检查视频轨道');
+        toast('已导入视频，使用原声和全屏画面', 'ok');
+      }
+    } catch (err) {
+      toast((err as Error).message, 'fail');
+    } finally {
+      setBusy('');
+    }
+  }
+
   async function handleRegenerateScript() {
-    if (!(await confirmAction('重新用 AI 生成口播稿？（已录制的视频/音频与演示素材会保留）'))) return;
+    const uploads = activeProject.segments.filter(seg => seg.brollAsset || (seg.recordingAsset && !seg.voiceProvider));
+    const mediaNote = uploads.length
+      ? `当前有 ${uploads.length} 段包含实录、Flow 视频或演示素材。只有编号相同的段落会沿用素材。段落被删除或重新编号后，原素材将不再出现在新稿中。台词变化后需核对并替换对应实录或 Flow 视频。`
+      : '段落结构可能变化，台词改变后需要重新配音。';
+    const liveNote = live ? '脚本与要点会重排，已录视频不会跟着改词。请核对新分镜和原声，必要时重录并重新合成。' : '';
+    if (!(await confirmAction(`重新用 AI 生成口播稿？${liveNote}${live && !uploads.length ? '' : mediaNote}`))) return;
     setBusy('script');
     setBusyNotice('正在保存并调用文字模型重写全部段落口播稿与知识图谱，请稍候…');
     toast('已开始 AI 重写口播稿，请稍候…', 'info');
     try {
-      await saveChanges(activeProject, true, false);
+      if (!(await saveChanges(activeProject, true, false))) return;
       const updated = await explainerApi.generateScript(activeProject.id, {
         mode: activeProject.mode,
         targetDuration: activeProject.targetDuration,
@@ -1765,7 +1882,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
     setBusyNotice('正在将你的真实实测融入脚本…');
     toast('正在融合你的真实体验…', 'info');
     try {
-      await saveChanges(activeProject, true, false);
+      if (!(await saveChanges(activeProject, true, false))) return;
       const updated = await explainerApi.polish(activeProject.id, personalTakeInput.trim());
       setProject(updated);
       toast('已将你的真实实测融入脚本', 'ok');
@@ -1779,6 +1896,10 @@ function ExplainerWorkspace({ id }: { id: string }) {
 
   async function handleSynthesizeVoice(singleSegIds?: string[]) {
     const single = Boolean(singleSegIds?.length);
+    const overwritten = activeProject.segments.filter(s => s.recordingAsset &&
+      (single ? singleSegIds!.includes(s.id) : synthOverwrite));
+    if (overwritten.some(s => !s.voiceProvider || s.recordingHasVideo) &&
+        !await confirmAction(`重配并替换 ${overwritten.length} 段录音或视频？对应的旧实录和出镜视频将被移除，演示素材保留。`)) return;
     setBusy('synth');
     setBusyNotice('正在保存当前音色与台词配置…');
     toast(
@@ -1814,6 +1935,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
           const res = await explainerApi.synthesizeVoice(activeProject.id, {
             segIds: [seg.id],
             overwrite: single || synthOverwrite,
+            expectedUpdatedAt: latestProj.updatedAt,
             ...(currentJobId && { jobId: currentJobId }),
             jobIndex: i + 1,
             jobTotal: targets.length,
@@ -1892,6 +2014,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
   async function handleUploadBroll(segId: string, file: File) {
     setBusy(`broll:${segId}`);
     try {
+      if (live && !await saveLiveDraft()) return;
       const res = await explainerApi.uploadBroll(activeProject.id, segId, file);
       setProject(res.project);
       const nextUrl = `${explainerApi.mediaUrl(activeProject.id, res.uploaded.asset)}?v=${mediaVersion + 1}&t=${Date.now()}`;
@@ -1912,6 +2035,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
   async function handleDeleteMedia(segId: string, slot: 'recording' | 'broll') {
     setBusy(`del:${segId}`);
     try {
+      if (live && !await saveLiveDraft()) return;
       const res = await explainerApi.deleteMedia(activeProject.id, segId, slot);
       setProject(res.project);
       setMediaVersion((v) => v + 1);
@@ -1969,6 +2093,44 @@ function ExplainerWorkspace({ id }: { id: string }) {
   const avatarBaseVideoUrl = activeProject.avatarBaseVideoAsset
     ? `${explainerApi.mediaUrl(activeProject.id, activeProject.avatarBaseVideoAsset)}?v=${mediaVersion}`
     : '';
+
+  async function handleProduce() {
+    if (live || production.current || busy || recordingSegId) return;
+    const controller = new AbortController();
+    production.current = controller;
+    setBusy('produce');
+    setBusyNotice('保存当前设置与口播稿…');
+    setAutoError('');
+    try {
+      const saved = await saveChanges(activeProject, true, false, activeProject.updatedAt);
+      if (!saved) return;
+      const result = await produceExplainer(explainerApi, saved, {
+        destination: autoDelivery, refreshGenerated, signal: controller.signal, confirm: confirmAction,
+        presenter: autoPresenter ? {
+          model: activeAvatarModelSpec, scope: avatarScope, localAvatarOptions, prompt: avatarPrompt.trim(),
+        } : undefined,
+        progress: (message, current) => {
+          setProject(current);
+          setBusyNotice(message);
+        },
+      });
+      if (!result) return;
+      setProject(result.project);
+      setPackSummary(result.pack);
+      setChatcutSyncResult(result.chatcut ?? null);
+      toast(result.notice, result.hasWarnings ? 'info' : 'ok');
+    } catch (err) {
+      setAutoError(productionError(err));
+      await loadDetail();
+    } finally {
+      production.current = null;
+      setRefreshGenerated(false);
+      setBusy('');
+      setBusyNotice('');
+      setMediaVersion(v => v + 1);
+      refreshJobs();
+    }
+  }
 
   async function handleUploadAvatarPortrait(blob: Blob) {
     setBusy('avatar-img');
@@ -2131,7 +2293,12 @@ function ExplainerWorkspace({ id }: { id: string }) {
     setBusyNotice('正在逐段检查配音模型和语速…');
     try {
       // 先检查整个选择范围，再按用户的决定确定实际要生成的视频。
-      const check = await explainerApi.checkVoice(activeProject, initialTargetSegs.map(seg => seg.id));
+      const saved = await saveChanges(activeProject, true, false);
+      if (!saved) return;
+      const selection = initialTargetSegs.map(seg => seg.id);
+      const outdated = saved.segments.find(seg => selection.includes(seg.id) && seg.recordingOutdated && !seg.voiceProvider);
+      if (outdated) throw new Error(`「${outdated.label}」台词已改动，请先核对并替换实录`);
+      const check = await explainerApi.checkVoice(saved, selection);
       void loadVoiceModel();
       const original = planAvatarBatch(initialTargetSegs);
       const refresh = planAvatarBatch(initialTargetSegs, check.mismatches);
@@ -2169,7 +2336,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
       if (check.mismatches.length) {
         const decision = await new Promise<VoiceDecision>((resolve) => {
           setVoiceReview({
-            check, segments: initialTargetSegs, engineNotice,
+            check, segments: saved.segments.filter(seg => selection.includes(seg.id)), engineNotice,
             refreshSummary: describeBatch(refresh), keepSummary: describeBatch(original),
             refreshVideoCount: refresh.videos.length,
             choose: (choice) => { setVoiceReview(null); resolve(choice); },
@@ -2188,9 +2355,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
         if (tooLong) throw new Error(`「${tooLong.label}」的原始配音超过 LatentSync 单段 ${activeAvatarModelSpec.maxDurationSec} 秒上限，请先拆分。`);
       };
       ensureLength(plan.videos.filter(seg => !toRefresh.includes(seg.id)));
-      setBusyNotice(`正在保存设置并准备生成 ${targetIds.length} 段数字分身…`);
-      const saved = await saveChanges(activeProject, true, false, activeProject.updatedAt);
-      if (!saved) return;
+      setBusyNotice(`正在准备生成 ${targetIds.length} 段数字分身…`);
 
       let latestProj = saved;
       for (const [index, segId] of toRefresh.entries()) {
@@ -2238,6 +2403,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
         try {
           const res = await explainerApi.generateAvatar(activeProject.id, {
             segIds: [seg.id],
+            expectedUpdatedAt: latestProj.updatedAt,
             model: avatarModel,
             ...(batchLocalOptions && { localAvatarOptions: batchLocalOptions }),
             ...(isColabAvatarSelected && { colabConfirmed: true }),
@@ -2296,25 +2462,6 @@ function ExplainerWorkspace({ id }: { id: string }) {
     }
   }
 
-  async function handleCompose() {
-    setBusy('compose');
-    setBusyNotice(isWide ? '正在提交 16:9 程序化动效与本地粗剪任务…' : '正在提交本地快速粗剪预览任务…');
-    toast(isWide ? '正在提交 16:9 本地粗剪预览任务…' : '已提交本地快速粗剪预览任务', 'info');
-    try {
-      const saved = await saveChanges(activeProject, true, false);
-      if (!saved) return;
-      const res = await explainerApi.compose(activeProject.id);
-      setProject(res.project);
-      setRenderTask(res.job);
-      toast('本地粗剪任务已开始渲染', 'info');
-    } catch (err) {
-      toast((err as Error).message, 'fail');
-    } finally {
-      setBusy('');
-      setBusyNotice('');
-    }
-  }
-
   async function handleExportPack() {
     setBusy('pack');
     setBusyNotice(isWide ? '正在本地渲染 16:9 知识图谱、章节条与卡点音效素材包…' : '正在导出标准化 ChatCut / 剪映素材包…');
@@ -2322,6 +2469,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
     try {
       const saved = await saveChanges(activeProject, true, false);
       if (!saved) return;
+      if (saved.segments.some(s => s.recordingOutdated)) throw new Error('部分录音与当前台词或节奏不符，请先更新配音或实录。');
       const res = await explainerApi.exportPack(activeProject.id);
       setProject(res.project);
       setPackSummary(res.pack);
@@ -2342,6 +2490,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
     try {
       const saved = await saveChanges(activeProject, true, false);
       if (!saved) return;
+      if (saved.segments.some(s => s.recordingOutdated)) throw new Error('部分录音与当前台词或节奏不符，请先更新配音或实录。');
       const res = await explainerApi.sendToChatCut(activeProject.id);
       setProject(res.project);
       setPackSummary(res.pack);
@@ -2378,6 +2527,30 @@ function ExplainerWorkspace({ id }: { id: string }) {
     }
   }
 
+  const accentPicker = (
+    <div className="row wrap">
+      <span className="small muted">全片高亮色</span>
+      {(Object.keys(THEME_ACCENTS) as ExplainerThemeAccent[]).map((key) => {
+        const meta = THEME_ACCENTS[key];
+        const active = accent === key;
+        return (
+          <button
+            key={key}
+            type="button"
+            className={`explainer-accent-pill compact ${active ? 'active' : ''}`}
+            style={{ '--pill-accent': meta.hex } as CSSProperties}
+            aria-pressed={active}
+            disabled={actionDisabled}
+            onClick={() => setDraftProject({ ...activeProject, themeAccent: key })}
+          >
+            <span className="explainer-accent-dot" style={{ background: meta.hex }} />
+            <span>{meta.label}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+
   return (
     <div
       className="explainer stack"
@@ -2393,12 +2566,12 @@ function ExplainerWorkspace({ id }: { id: string }) {
             <span className={`badge ${activeProject.scriptSource === 'ai' ? 'ok' : 'warn'}`}>
               {activeProject.scriptSource === 'ai' ? 'AI 口播稿' : '结构化模板'}
             </span>
-            <span className="chip">{isWide ? '16:9 秋芝风深度教程' : '9:16 竖屏口播'}</span>
+            <span className="chip">{isWide ? '16:9 横屏教程' : '9:16 竖屏口播'}</span>
             <span className="row" style={{ gap: 5 }}>
               <span className="explainer-accent-dot" style={{ background: accentMeta.hex }} />
               {accentMeta.label}
             </span>
-            <span>· {activeProject.mode === 'talking_head' ? '真人露脸模式' : '声音克隆/纯配音模式'}</span>
+            <span>· {live ? '真人轻录制' : activeProject.mode === 'talking_head' ? '真人露脸模式' : '声音克隆/纯配音模式'}</span>
             <span>· 目标 {activeProject.targetDuration}s</span>
           </div>
         </div>
@@ -2414,50 +2587,149 @@ function ExplainerWorkspace({ id }: { id: string }) {
           <button
             type="button"
             className="btn small"
-            disabled={Boolean(busy) || isComposing}
+            disabled={Boolean(busy)}
             onClick={() => void handleRegenerateScript()}
           >
             {busy === 'script' ? '生成中…' : 'AI 重写口播稿'}
           </button>
+          {!live && <>
           <button
             type="button"
             className="btn small"
-            disabled={Boolean(busy) || isComposing}
+            disabled={Boolean(busy)}
             onClick={() => void handleExportPack()}
           >
             {busy === 'pack' ? '打包中…' : '导出 ChatCut/剪映素材包'}
           </button>
           <button
             type="button"
-            className="btn primary"
-            disabled={Boolean(busy) || isComposing}
+            className="btn small"
+            disabled={Boolean(busy)}
             onClick={() => void handleSendToChatCut()}
           >
-            {busy === 'chatcut' ? '同步到 ChatCut…' : '一键发送到 ChatCut Desktop（自动装配 6 轨）'}
+            {busy === 'chatcut' ? '同步到 ChatCut…' : '发送到 ChatCut'}
+          </button>
+          </>}
+          <button
+            type="button"
+            className="btn primary"
+            disabled={Boolean(busy || recordingSegId)}
+            title={recordingSegId ? '请先结束录制' : '保存当前编辑，前往发布中心设计封面和生成发布文案'}
+            onClick={() => void openPublishCenter()}
+          >
+            {busy === 'publish' ? '正在打开发布包…' : '前往发布中心 →'}
           </button>
         </div>
       </div>
 
-      {/* 全局设置与封面 */}
+      {/* 全局设置 */}
+      <ProductionModePicker value={activeProject.productionMode ?? 'avatar'}
+        disabled={Boolean(busy || recordingSegId || avatarCameraOpen)}
+        onChange={next => void changeProductionMode(next)} />
       {busyNotice && (
         <div className="explainer-busy-banner" role="status" aria-live="polite">
           <span className="badge job-running">处理中</span>
           <span>{busyNotice}</span>
+          {busy === 'produce' && (
+            <button type="button" className="btn small" onClick={() => production.current?.abort()}>
+              此步完成后停止
+            </button>
+          )}
         </div>
       )}
+      {live && (
+        <LiveRecordingRoom project={activeProject} dirty={scriptDirty}
+          disabled={Boolean(busy && busy !== 'live')}
+          onLock={locked => setBusy(locked ? 'live' : '')}
+          beforeStart={saveLiveDraft}
+          onProject={next => {
+            setProject(next);
+            setMediaVersion(v => v + 1);
+            refreshJobs();
+          }} />
+      )}
+      {!live && isWide && (
+        <section className="card stack tight explainer-auto">
+          <div className="row wrap">
+            <h2>自动制作</h2>
+            <span className="muted small">当前稿件 → 配音 → {autoPresenter && '分身 → '}画面与字幕 → {autoDelivery === 'chatcut' ? 'ChatCut 工程' : '素材包'}</span>
+          </div>
+          <div className="form-row">
+            <PresentationField value={activeProject.presentationStyle} disabled={actionDisabled} onChange={changeStyle} />
+            <Field label="交付到" size="sm">
+              <select value={autoDelivery} disabled={actionDisabled} onChange={e => setAutoDelivery(e.target.value as Delivery)}>
+                <option value="pack">{guided ? '预览 MP4 和素材包' : '本地素材包'}</option>
+                <option value="chatcut">ChatCut 新工程</option>
+              </select>
+            </Field>
+            <label className="check-opt small">
+              <input type="checkbox" disabled={actionDisabled} checked={autoPresenter} onChange={e => setAutoPresenter(e.target.checked)} />
+              补齐分身 · {AVATAR_MODEL_SHORT_LABELS[avatarModel]}
+            </label>
+            <label className="check-opt small">
+              <input type="checkbox" disabled={actionDisabled} checked={refreshGenerated} onChange={e => setRefreshGenerated(e.target.checked)} />
+              更新失效配音并移除对应旧分身
+            </label>
+            <button type="button" className="btn primary"
+              disabled={Boolean(busy || recordingSegId || outdatedManual.length || (autoPresenter && (!avatarSourceReady || !avatarEngineReady)))}
+              onClick={() => void handleProduce()}>
+              {busy === 'produce' ? '制作中…' : '按当前稿一键制作'}
+            </button>
+          </div>
+          {guided && (
+            <p className="small">
+              按提问、操作和回应分句，给观众留出看结果的时间。火山配音基准最高 1.05×，自动保留停顿。切换风格后可用“AI 重写口播稿”重排内容。
+            </p>
+          )}
+          <p className="muted small">
+            只补齐缺失素材，保留实录和已上传的画面。无录屏时用图卡说明。选用火山时会上传台词，可能消耗额度。请保持页面打开，中断后可继续。
+          </p>
+          {outdatedManual.length > 0 && (
+            <div className="error-box" role="alert">
+              {outdatedManual.map(seg => `「${seg.label}」`).join('、')}的台词已变更。请先替换对应实录或 Flow 视频，自动制作会保留手动上传的声音。
+            </div>
+          )}
+          {autoPresenter && (
+            <p className="small">
+              {!avatarSourceReady ? missingAvatarSource : !avatarEngineReady ? avatarEngineIssue :
+                `按下方分身设置生成${avatarScope === 'key_presenter' ? '主出镜段' : '全部非章节卡段'}。${
+                  isFalAvatarSelected ? '会上传人像和配音，按秒计费，生成前确认费用。' :
+                  isColabAvatarSelected ? '会上传底片和配音，运行前确认使用 Colab 计算单元。' : '使用本机算力，首次可能下载模型。'}`}
+            </p>
+          )}
+          {autoError && <div className="error-box" role="alert">{autoError}</div>}
+          {(activeProject.lastPackExportedAt || previewAsset) && (
+            <div className="row wrap">
+              {previewAsset && <>
+                <button className="btn small" type="button" disabled={actionDisabled} onClick={() => setPreviewMedia({
+                  title: '上次导出的预览', kind: 'video', url: `${explainerApi.mediaUrl(id, previewAsset)}?v=${mediaVersion}`,
+                })}>播放上次预览</button>
+                <a className="btn small" href={explainerApi.mediaUrl(id, previewAsset, true)}>下载预览 MP4</a>
+              </>}
+              <a className="btn small" href={explainerApi.mediaUrl(id, 'chatcut_pack.zip', true)}>下载上次素材包</a>
+              {activeProject.chatcutProjectId && <button type="button" className="btn small" disabled={actionDisabled}
+                onClick={() => void handleOpenChatCutProject()}>打开 ChatCut 工程</button>}
+            </div>
+          )}
+        </section>
+      )}
+      <div className="stack" inert={busy === 'produce' || busy === 'mode' || (live && Boolean(busy))}>
       <section className="card stack">
+        {live && <h2>脚本与分镜</h2>}
         <div className="form-grid cols-3">
           <Field size="full" label="作品标题">
             <input
               maxLength={80}
               value={activeProject.title}
-              onChange={(e) => setProject({ ...activeProject, title: e.target.value })}
+              onChange={(e) => setDraftProject({ ...activeProject, title: e.target.value })}
             />
           </Field>
+          {live && isWide && <PresentationField value={activeProject.presentationStyle} disabled={actionDisabled} onChange={changeStyle} />}
+          {!live && <>
           <Field size="full" label="出镜模式">
             <select
               value={activeProject.mode}
-              onChange={(e) => setProject({ ...activeProject, mode: e.target.value as ExplainerMode })}
+              onChange={(e) => setDraftProject({ ...activeProject, mode: e.target.value as ExplainerMode })}
             >
               <option value="talking_head">真人露脸 + 演示/图谱</option>
               <option value="voice_clone">声音克隆 + 数字分身 / 纯配音</option>
@@ -2469,9 +2741,9 @@ function ExplainerWorkspace({ id }: { id: string }) {
               onChange={(e) => {
                 const v = e.target.value;
                 if (v.startsWith('asset:')) {
-                  setProject({ ...activeProject, voiceId: v.slice(6) });
+                  setDraftProject({ ...activeProject, voiceId: v.slice(6) });
                 } else {
-                  setProject({ ...activeProject, voiceId: undefined, builtinVoice: v.slice(8) });
+                  setDraftProject({ ...activeProject, voiceId: undefined, builtinVoice: v.slice(8) });
                 }
               }}
             >
@@ -2487,89 +2759,27 @@ function ExplainerWorkspace({ id }: { id: string }) {
               ))}
             </select>
           </Field>
-          <Field size="full" label={isWide ? '16:9 封面大字' : '视频号 6:7 封面大字'}>
-            <input
-              maxLength={24}
-              value={activeProject.coverTitle}
-              onChange={(e) => setProject({ ...activeProject, coverTitle: e.target.value })}
-            />
-          </Field>
-          <Field size="full" label="封面副标题">
-            <input
-              maxLength={32}
-              value={activeProject.coverSubtitle}
-              onChange={(e) => setProject({ ...activeProject, coverSubtitle: e.target.value })}
-            />
-          </Field>
-          <Field size="full" label="背景音乐（人声自动闪避）">
-            <select
-              value={activeProject.packaging.bgmPreset}
-              onChange={(e) =>
-                setProject({
-                  ...activeProject,
-                  packaging: {
-                    ...activeProject.packaging,
-                    bgmPreset: e.target.value as ExplainerProject['packaging']['bgmPreset'],
-                  },
-                })
-              }
-            >
-              {(Object.keys(BGM_LABELS) as Array<keyof typeof BGM_LABELS>).map((k) => (
-                <option key={k} value={k}>
-                  {BGM_LABELS[k]}
-                </option>
-              ))}
-            </select>
-          </Field>
+          </>}
         </div>
 
         <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
-          <div className="row wrap">
-            <span className="small muted">品牌高亮色：</span>
-            {(Object.keys(THEME_ACCENTS) as ExplainerThemeAccent[]).map((key) => {
-              const meta = THEME_ACCENTS[key];
-              const active = (activeProject.themeAccent || 'lime') === key;
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  className={`explainer-accent-pill compact ${active ? 'active' : ''}`}
-                  style={{ '--pill-accent': meta.hex } as CSSProperties}
-                  onClick={() => setProject({ ...activeProject, themeAccent: key })}
-                >
-                  <span className="explainer-accent-dot" style={{ background: meta.hex }} />
-                  <span>{meta.label}</span>
-                </button>
-              );
-            })}
-          </div>
-          <div className="row wrap">
+          {accentPicker}
+          {!live && <div className="row wrap">
             <label className="check-opt">
               <input
                 type="checkbox"
-                checked={activeProject.trimSilence}
-                onChange={(e) => setProject({ ...activeProject, trimSilence: e.target.checked })}
+                checked={!guided && activeProject.trimSilence}
+                disabled={guided || actionDisabled}
+                onChange={(e) => setDraftProject({ ...activeProject, trimSilence: e.target.checked })}
               />
-              合片和导出时自动裁切长停顿
+              导出素材包时自动裁切长停顿
             </label>
-            <label className="check-opt">
-              <input
-                type="checkbox"
-                checked={activeProject.packaging.hardSubtitles}
-                onChange={(e) =>
-                  setProject({
-                    ...activeProject,
-                    packaging: { ...activeProject.packaging, hardSubtitles: e.target.checked },
-                  })
-                }
-              />
-              烧录安全区双行字幕
-            </label>
-          </div>
+          </div>}
         </div>
       </section>
 
       {/* 声音克隆配音栏（跟随模型管理选定声音模型） */}
+      {!live && <>
       <section className="card stack explainer-voice-card">
         <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
           <div className="stack tight">
@@ -2577,7 +2787,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
               <h2>声音克隆配音栏</h2>
               <span className="badge ok">
                 {activeVoiceProfile
-                  ? `当前声音模型：${activeVoiceProfile.name}${activeVoiceProfile.speakerId ? `（${activeVoiceProfile.speakerId}）` : ''}${activeVoiceProfile.speedRatio && activeVoiceProfile.speedRatio !== 1 ? ` · ${activeVoiceProfile.speedRatio}x` : ''}`
+                  ? `当前声音模型：${activeVoiceProfile.name}${activeVoiceProfile.speakerId ? `（${activeVoiceProfile.speakerId}）` : ''} · ${guided ? '基准 ' : ''}${baseVoiceSpeed}×`
                   : '当前声音模型：本地 Qwen3-TTS（免费离线）'}
               </span>
             </div>
@@ -2607,7 +2817,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
               <input
                 type="checkbox"
                 checked={synthOverwrite}
-                disabled={Boolean(busy) || isComposing}
+                disabled={Boolean(busy)}
                 onChange={(e) => setSynthOverwrite(e.target.checked)}
               />
               重新合成已配音段落
@@ -2621,20 +2831,26 @@ function ExplainerWorkspace({ id }: { id: string }) {
                 <button
                   type="button"
                   className="btn small"
-                  disabled={Boolean(busy) || isComposing}
+                  disabled={Boolean(busy)}
                   onClick={() => void handleSynthesizeVoice(staleVoiceSegs.map((s) => s.id))}
                 >
-                  按 {activeVoiceProfile.speedRatio ?? 1}x 重合成旧语速段
+                  按 {baseVoiceSpeed}× 重合成旧语速段
                 </button>
               </>
+            )}
+            {outdatedAudio.length > 0 && (
+              <button type="button" className="btn small" disabled={actionDisabled}
+                onClick={() => void handleSynthesizeVoice(outdatedAudio.map(seg => seg.id))}>
+                重配旧稿或旧节奏段（{outdatedAudio.length}）
+              </button>
             )}
             <button
               type="button"
               className="btn primary"
-              disabled={Boolean(busy) || isComposing}
+              disabled={Boolean(busy)}
               onClick={() => void handleSynthesizeVoice()}
             >
-              {busy === 'synth' ? '正在合成配音…' : '为未录段合成声音'}
+              {busy === 'synth' ? '正在合成配音…' : synthOverwrite ? '重合成全部配音' : '为未录段合成声音'}
             </button>
           </div>
         </div>
@@ -2706,7 +2922,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
               <button
                 type="button"
                 className="btn small primary"
-                disabled={Boolean(busy) || isComposing}
+                disabled={Boolean(busy)}
                 onClick={() => void handleApplyDefaultAvatar()}
               >
                 {busy === 'avatar-def-apply' ? '套用中…' : '✨ 套用我的默认分身（免重录）'}
@@ -2716,7 +2932,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
               <button
                 type="button"
                 className="btn small"
-                disabled={Boolean(busy) || isComposing}
+                disabled={Boolean(busy)}
                 onClick={() => void handleSaveDefaultAvatar()}
               >
                 {busy === 'avatar-def-save' ? '保存中…' : '设为全局默认'}
@@ -2726,7 +2942,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
               <button
                 type="button"
                 className="btn small danger ghost"
-                disabled={Boolean(busy) || isComposing}
+                disabled={Boolean(busy)}
                 onClick={() => void handleDeleteAvatarBaseVideo()}
               >
                 移除底片视频
@@ -2736,7 +2952,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
               <button
                 type="button"
                 className="btn small danger ghost"
-                disabled={Boolean(busy) || isComposing}
+                disabled={Boolean(busy)}
                 onClick={() => void handleDeleteAvatarPortrait()}
               >
                 移除人像照
@@ -2805,7 +3021,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
                 disabledReason={actionDisabledReason}
                 onFile={(file) => void handleUploadAvatarBaseVideo(file, true)}
               >
-                {busy === 'avatar-vid' ? '处理中…' : activeProject.avatarBaseVideoAsset ? '更换底片视频' : '上传底片视频'}
+                  {busy === 'avatar-vid' ? '处理中…' : activeProject.avatarBaseVideoAsset ? '更换底片视频' : '上传底片视频'}
               </FilePickerButton>
               {!usesLatentSync && (
                 <FilePickerButton
@@ -2818,6 +3034,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
                 </FilePickerButton>
               )}
             </div>
+            <p className="muted small">可将 Google Flow 生成的人像照设为全局默认。选择可灵或 OmniHuman 后，照片配合配音就能生成动作，无需循环底片。Flow 视频可当底片，也可在段落中手动导入并保留原声。</p>
             {avatarUploadError && (
               <div className="error-box" role="alert">
                 底片上传失败。{avatarUploadError}
@@ -2828,7 +3045,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
               <div className="row wrap" style={{ alignItems: 'center' }}>
                 <select
                   value={avatarCharId}
-                  disabled={Boolean(busy) || isComposing}
+                  disabled={Boolean(busy)}
                   onChange={(e) => setAvatarCharId(e.target.value)}
                   style={{ flex: 1, minWidth: 130 }}
                 >
@@ -2842,7 +3059,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
                 <button
                   type="button"
                   className="btn small"
-                  disabled={!avatarCharId || Boolean(busy) || isComposing}
+                  disabled={!avatarCharId || Boolean(busy)}
                   onClick={() => void handleApplyCharacterAvatar()}
                 >
                   套用角色
@@ -2854,10 +3071,10 @@ function ExplainerWorkspace({ id }: { id: string }) {
 
           <div className="stack grow" style={{ justifyContent: 'space-between' }}>
             <div className="form-grid cols-2">
-              <Field size="full" label="口型同步引擎" hint={activeAvatarModelSpec?.description}>
+              <Field size="full" label="分身生成方式" hint={activeAvatarModelSpec?.description}>
                 <select
                   value={avatarModel}
-                  disabled={Boolean(busy) || isComposing}
+                  disabled={Boolean(busy)}
                   onChange={(e) => setAvatarModel(e.target.value as ExplainerAvatarModel)}
                 >
                   <optgroup label="本地免费（Apple Silicon MLX · $0）">
@@ -2874,7 +3091,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
                       </option>
                     ))}
                   </optgroup>
-                  <optgroup label="云端备选（fal.ai · 按秒计费）">
+                  <optgroup label="照片和配音驱动（fal.ai · 按秒计费）">
                     {cloudModelsList.map((m) => (
                       <option key={m.id} value={m.id}>
                         {m.label} · ${m.pricePerSecUsd}/s
@@ -2886,7 +3103,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
               <Field size="full" label="生成出镜段落范围" hint="图谱与录屏段可留画中画，只生成主出镜段最快出片">
                 <select
                   value={avatarScope}
-                  disabled={Boolean(busy) || isComposing}
+                  disabled={Boolean(busy)}
                   onChange={(e) => setAvatarScope(e.target.value as ExplainerAvatarScope)}
                 >
                   <option value="key_presenter">仅主出镜段（开场 / 分屏大纲 / 结尾）</option>
@@ -2907,6 +3124,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
             {isLocalAvatarSelected && (
               <LocalAvatarControls
                 latentSync={isLocalLatentSyncSelected}
+                guided={guided}
                 options={localAvatarOptions}
                 onChange={setLocalAvatarOptions}
                 disabled={actionDisabled}
@@ -2920,7 +3138,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
                   <button
                     type="button"
                     className="btn small"
-                    disabled={Boolean(busy) || isComposing || checkingAvatarStatus}
+                    disabled={Boolean(busy) || checkingAvatarStatus}
                     onClick={refreshAvatarStatus}
                   >
                     刷新连接状态
@@ -2940,7 +3158,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
                   maxLength={300}
                   placeholder="例如：Natural tech host speaking warmly, subtle hand gestures, steady eye contact"
                   value={avatarPrompt}
-                  disabled={Boolean(busy) || isComposing}
+                  disabled={Boolean(busy)}
                   onChange={(e) => setAvatarPrompt(e.target.value)}
                 />
               </Field>
@@ -2951,7 +3169,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
                 <input
                   type="checkbox"
                   checked={avatarOverwrite}
-                  disabled={Boolean(busy) || isComposing}
+                  disabled={Boolean(busy)}
                   onChange={(e) => setAvatarOverwrite(e.target.checked)}
                 />
                 重新生成已有出镜视频的段落
@@ -2965,7 +3183,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
                 <button
                   type="button"
                   className="btn primary"
-                  disabled={Boolean(busy) || isComposing || !avatarEngineReady || !avatarSourceReady}
+                  disabled={Boolean(busy) || !avatarEngineReady || !avatarSourceReady}
                   onClick={() => void handleGenerateAvatar()}
                 >
                   {busy === 'avatar-gen'
@@ -3018,6 +3236,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
         )}
       </section>
 
+      </>}
       {/* 静音录屏任务清单（当存在 screen_walkthrough 段落时展示） */}
       {screenWalkthroughSegs.length > 0 && (
         <section className="card stack explainer-walkthrough-card">
@@ -3025,7 +3244,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
             <div className="stack tight">
               <h2>静音录屏任务清单</h2>
               <span className="muted small">
-                声音已由克隆配音/口播覆盖，只需按下列章节动作录屏（无需说话，拖入或点击上传即可）。
+                {live ? '录屏可选。工坊会按实际口述匹配已上传的录屏或截图。' : '录屏可选。拖入或上传静音演示文件，未提供录屏的段落会使用图卡。'}
               </span>
             </div>
             <span className={`badge ${walkthroughDoneCount === screenWalkthroughSegs.length ? 'ok' : 'warn'} explainer-num`}>
@@ -3193,7 +3412,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
             : undefined;
 
           return (
-            <section className={`card explainer-seg ${seg.recordingAsset ? 'has-rec' : ''}`} key={seg.id}>
+            <section className={`card explainer-seg ${(live ? activeProject.live?.takes[seg.id]?.asset : seg.recordingAsset) ? 'has-rec' : ''}`} key={seg.id}>
               <div className="explainer-seg-head">
                 <div className="row wrap">
                   <span className="chip">#{idx + 1}</span>
@@ -3203,6 +3422,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
                     </span>
                   )}
                   <strong>{seg.label}</strong>
+                  {!live && <>
                   {!seg.recordingAsset ? (
                     <span className="badge warn">待配音</span>
                   ) : seg.avatarModel ? (
@@ -3219,7 +3439,9 @@ function ExplainerWorkspace({ id }: { id: string }) {
                       {` · ${seg.recordingDurationSec ?? 0}s`}
                     </span>
                   ) : seg.recordingHasVideo ? (
-                    <span className="badge ok explainer-num">实录视频 · {seg.recordingDurationSec ?? 0}s</span>
+                    <span className="badge ok explainer-num">
+                      {seg.fullScreenRecording ? '导入视频 · 原声' : '实录视频'} · {seg.recordingDurationSec ?? 0}s
+                    </span>
                   ) : (
                     <span className="badge ok explainer-num">实录音频 · {seg.recordingDurationSec ?? 0}s</span>
                   )}
@@ -3239,17 +3461,20 @@ function ExplainerWorkspace({ id }: { id: string }) {
                       : !sameLocalAvatarOptions(renderedLocalOptions, localAvatarOptions, renderedLocalLatentSync) &&
                         <span className="badge warn">口型或节奏设置已变更，重新生成后生效</span>
                   )}
-                  {isSegmentVoiceSpeedStale(seg, activeVoiceProfile) && (
+                  {isSegmentVoiceSpeedStale(seg, activeVoiceProfile, guided) && (
                     <span className="badge warn explainer-num">
-                      火山配音 {seg.voiceSpeedRatio ?? 1}× · 当前设置 {activeVoiceProfile?.speedRatio ?? 1}×
+                      火山配音 {seg.voiceSpeedRatio ?? 1}× · 当前基准 {baseVoiceSpeed}×
                     </span>
                   )}
+                  {seg.recordingOutdated ? <span className="badge warn">台词或节奏已变更，请{seg.voiceProvider ? '重新配音' : '核对并替换实录'}</span>
+                    : outdatedAudio.includes(seg) && <span className="badge warn">旧节奏，请重新配音</span>}
+                  </>}
                 </div>
-                <div className="row wrap">
+                {!live && <div className="row wrap">
                   <button
                     type="button"
                     className="btn small"
-                    disabled={Boolean(busy) || isComposing || !seg.narration.trim()}
+                    disabled={Boolean(busy) || !seg.narration.trim()}
                     title={`使用${activeVoiceProfile ? `「${activeVoiceProfile.name}」` : '本地 Qwen3-TTS '}合成或重合成这一段配音`}
                     onClick={() => void handleSynthesizeVoice([seg.id])}
                   >
@@ -3261,7 +3486,6 @@ function ExplainerWorkspace({ id }: { id: string }) {
                       className="btn small"
                       disabled={
                         Boolean(busy) ||
-                        isComposing ||
                         !seg.recordingAsset ||
                         !avatarSourceReady ||
                         !avatarEngineReady
@@ -3281,7 +3505,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
                   <button
                     type="button"
                     className={`btn small ${isRecordingHere ? '' : 'primary'}`}
-                    disabled={Boolean(busy) || isComposing}
+                    disabled={Boolean(busy)}
                     onClick={() => setRecordingSegId(isRecordingHere ? null : seg.id)}
                   >
                     {isRecordingHere ? '收起录制台' : seg.recordingAsset ? '重新提词录制' : '网页提词录制'}
@@ -3298,16 +3522,16 @@ function ExplainerWorkspace({ id }: { id: string }) {
                     <button
                       type="button"
                       className="btn small ghost"
-                      disabled={Boolean(busy) || isComposing}
+                      disabled={Boolean(busy)}
                       onClick={() => void handleDeleteMedia(seg.id, 'recording')}
                     >
                       清除录制
                     </button>
                   )}
-                </div>
+                </div>}
               </div>
 
-              {isRecordingHere && (
+              {!live && isRecordingHere && (
                 <TeleprompterRecorder
                   segment={seg}
                   aspectRatio={activeProject.aspectRatio}
@@ -3321,7 +3545,8 @@ function ExplainerWorkspace({ id }: { id: string }) {
 
               <div className="explainer-seg-body">
                 <div className="stack tight">
-                  <Field size="full" label="口播台词（短句更顺口，自动按字数切双行字幕）">
+                  <Field size="full" label={live ? '参考台词（可自由发挥）' : guided ? '口播台词' : '口播台词（短句更顺口，自动按字数切双行字幕）'}
+                    hint={live && !seg.narration.trim() ? '空台词的段落跳过分段录制，整条录制时保留提示卡。' : undefined}>
                     <textarea
                       rows={3}
                       maxLength={400}
@@ -3329,7 +3554,32 @@ function ExplainerWorkspace({ id }: { id: string }) {
                       onChange={(e) => updateSegment(seg.id, { narration: e.target.value })}
                     />
                   </Field>
-                  {recUrl && !isRecordingHere && (
+                  {live && !['split_agenda', 'chapter_bumper', 'info_card'].includes(seg.visualType) &&
+                    <Field size="full" label="讲解要点（每行一条，最多 6 条）">
+                      <textarea rows={3} value={(seg.cardItems ?? []).join('\n')}
+                        onChange={e => updateSegment(seg.id, { cardItems: e.target.value.split('\n').slice(0, 6) })} />
+                    </Field>}
+                  {live && !['screen_walkthrough', 'screen_demo', 'concept_visual'].includes(seg.visualType) &&
+                    <div className="row wrap">
+                      <FilePickerButton accept="image/png,image/jpeg,image/webp,video/mp4,video/quicktime,video/webm"
+                        disabled={actionDisabled} onFile={file => void handleUploadBroll(seg.id, file)}>
+                        {seg.brollAsset ? '替换画面' : '添加录屏或截图'}
+                      </FilePickerButton>
+                      {seg.brollAsset && <>
+                        <button className="btn small" type="button" onClick={() => setPreviewMedia({
+                          title: seg.label, url: brollUrl, kind: seg.brollKind === 'video' ? 'video' : 'image',
+                          segId: seg.id, slot: 'broll',
+                        })}>预览</button>
+                        <button className="btn small ghost" type="button" onClick={() => void handleDeleteMedia(seg.id, 'broll')}>移除素材</button>
+                      </>}
+                    </div>}
+                  {!live && guided && <BeatSheet seg={seg} />}
+                  {!live && seg.visualType !== 'chapter_bumper' && (
+                    <FlowSection seg={seg} aspectRatio={activeProject.aspectRatio}
+                      disabled={Boolean(busy || recordingSegId)} onCopy={text => void copyText(text, 'Flow 表演提示词')}
+                      onImport={file => void importFlow(seg, file)} />
+                  )}
+                  {!live && recUrl && !isRecordingHere && (
                     <div className="stack tight">
                       <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
                         <span className="muted small">已保存本段配音/实录回放：</span>
@@ -3542,14 +3792,14 @@ function ExplainerWorkspace({ id }: { id: string }) {
                           </button>
                         )}
                       </div>
-                      <label className="check-opt small">
+                      {!live && <label className="check-opt small">
                         <input
                           type="checkbox"
                           checked={Boolean(seg.pipCamera)}
                           onChange={(e) => updateSegment(seg.id, { pipCamera: e.target.checked })}
                         />
                         角落叠加真人画中画（需本段有录像）
-                      </label>
+                      </label>}
                       {brollUrl &&
                         (seg.brollKind === 'video' ? (
                           <video key={brollUrl} className="explainer-broll-thumb" controls playsInline preload="metadata" src={brollUrl} />
@@ -3609,7 +3859,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
                           </button>
                         )}
                       </div>
-                      {seg.visualType === 'screen_demo' && (
+                      {!live && seg.visualType === 'screen_demo' && (
                         <label className="check-opt small">
                           <input
                             type="checkbox"
@@ -3698,9 +3948,9 @@ function ExplainerWorkspace({ id }: { id: string }) {
                     </div>
                   )}
 
-                  {(seg.visualType === 'talking_head' || seg.visualType === 'talking_full') && !seg.recordingHasVideo && (
+                  {!live && (seg.visualType === 'talking_head' || seg.visualType === 'talking_full') && !seg.recordingHasVideo && (
                     <p className="muted small">
-                      提示：当前段未上传露脸录像，合片时将使用配音搭配主题视觉背景（或可点击左上「网页提词录制」）。
+                      提示：当前段未上传露脸录像，导出素材包时将使用配音搭配主题视觉背景（或可点击左上「网页提词录制」）。
                     </p>
                   )}
                 </div>
@@ -3711,6 +3961,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
       </div>
 
       {/* 路线 A：ChatCut Desktop 精剪交付（推荐） */}
+      {!live && (
       <section className="card stack explainer-chatcut-card">
         <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
           <div className="stack tight">
@@ -3739,7 +3990,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
               </span>
             </div>
             <p className="muted small">
-              自动输出干净无贴片 A-roll（已裁短气口并归一化 -16 LUFS）、静音录屏 / B-roll、SRT 字幕、{isWide ? '16:9 横屏封面' : '6:7 封面'}与精剪提示词；并通过本机 MCP 一键建立 {isWide ? '16:9' : '9:16'} ChatCut 工程完成 6 轨自动装配。
+              素材包包含原始口播素材、静音录屏 / B-roll、SRT 字幕和精剪提示词。发布中心已选的封面会随下次导出同步。发送到 ChatCut 后会通过本机 MCP 建立 {isWide ? '16:9' : '9:16'} ChatCut 工程完成 6 轨自动装配。
             </p>
           </div>
           <div className="row wrap">
@@ -3754,7 +4005,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
             <button
               type="button"
               className="btn small"
-              disabled={Boolean(busy) || isComposing}
+              disabled={Boolean(busy)}
               onClick={() => void handleExportPack()}
             >
               {busy === 'pack' ? '打包中…' : '导出 ChatCut / 剪映素材包（ZIP）'}
@@ -3772,7 +4023,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
             <button
               type="button"
               className="btn primary explainer-route-a-btn"
-              disabled={Boolean(busy) || isComposing}
+              disabled={Boolean(busy)}
               onClick={() => void handleSendToChatCut()}
             >
               {busy === 'chatcut' ? '正在创建工程并装配 6 轨…' : '一键发送到 ChatCut Desktop（自动装配 6 轨）'}
@@ -3804,11 +4055,12 @@ function ExplainerWorkspace({ id }: { id: string }) {
 
         {(packSummary || activeProject.lastPackExportedAt) && (
           <div className="stack tight">
+            <p className="muted small">这里下载的是上次导出的素材包。修改脚本或替换素材后，请重新导出或发送到 ChatCut。</p>
             <div className="row wrap">
               <a className="btn small primary" href={explainerApi.mediaUrl(activeProject.id, 'chatcut_pack.zip', true)}>
                 下载素材包 ZIP
               </a>
-              {(packSummary?.arollAsset || activeProject.lastPackExportedAt) && (
+              {(packSummary ? packSummary.arollAsset : activeProject.segments.some(s => s.recordingHasVideo)) && (
                 <a className="btn small" href={explainerApi.mediaUrl(activeProject.id, 'aroll_merged.mp4', true)}>
                   下载干净合并 A-roll MP4
                 </a>
@@ -3844,102 +4096,19 @@ function ExplainerWorkspace({ id }: { id: string }) {
             )}
           </div>
         )}
-      </section>
-
-      {/* 本地快速粗剪预览（FFmpeg 一键合片） */}
-      <section className="card stack">
-        <div className="row wrap" style={{ justifyContent: 'space-between' }}>
-          <div className="stack tight">
-            <h2>本地快速粗剪预览（FFmpeg 合片）</h2>
-            <p className="muted small">适合直接快速预览或无需精剪时直接发布，已支持真人口播、静音录屏与未录段声音克隆兜底。</p>
+        {activeProject.sourceUrls && activeProject.sourceUrls.length > 0 && (
+          <div className="stack tight small">
+            <span className="muted">参考信源（发视频时可核对置顶评论）：</span>
+            {activeProject.sourceUrls.map((src, i) => (
+              <a key={i} href={src.url} target="_blank" rel="noreferrer">
+                [{src.platform}] {src.title}
+              </a>
+            ))}
           </div>
-          <div className="row wrap">
-            {renderTask && (
-              <span className={`badge ${renderTask.status === 'succeeded' ? 'ok' : renderTask.status === 'failed' ? 'fail' : 'job-running'}`}>
-                {renderTask.stage || renderTask.status}
-                {renderTask.progress ? ` (${renderTask.progress[0]}/${renderTask.progress[1]})` : ''}
-              </span>
-            )}
-            <button
-              type="button"
-              className="btn"
-              disabled={Boolean(busy) || isComposing}
-              onClick={() => void handleCompose()}
-            >
-              {isComposing ? '合片中…' : activeProject.finalReady ? '重新本地快速合片' : '生成本地粗剪预览'}
-            </button>
-          </div>
-        </div>
-
-        {activeProject.finalReady ? (
-          <div className={`explainer-output-grid${isWide ? ' wide' : ''}`}>
-            <div className="stack tight">
-              <span className="small muted">{isWide ? '16:9 宽屏成片预览' : '9:16 竖屏成片预览'}</span>
-              <video
-                className={`explainer-preview-video${isWide ? ' wide' : ''}`}
-                controls
-                playsInline
-                src={`${explainerApi.mediaUrl(activeProject.id, 'final.mp4')}?v=${mediaVersion}`}
-              />
-            </div>
-            <div className="stack tight">
-              <span className="small muted">{isWide ? '16:9 宽屏封面预览' : '视频号 6:7 封面预览'}</span>
-              <img
-                className={`explainer-preview-cover${isWide ? ' wide' : ''}`}
-                alt={isWide ? '16:9 宽屏封面' : '视频号 6:7 封面'}
-                src={`${explainerApi.mediaUrl(activeProject.id, isWide ? 'cover_16_9.png' : 'cover_6_7.png')}?v=${mediaVersion}`}
-              />
-            </div>
-            <div className="stack">
-              <p className="small muted">
-                已完成气口裁切、人声响度统一（-16 LUFS）、安全区硬字幕、BGM 闪避与{isWide ? ' 16:9 宽屏封面' : '视频号 6:7 封面'}生成。
-              </p>
-              <div className="row wrap">
-                <a className="btn primary small" href={explainerApi.mediaUrl(activeProject.id, 'final.mp4', true)}>
-                  下载成片 MP4
-                </a>
-                {isWide ? (
-                  <>
-                    <a className="btn small" href={explainerApi.mediaUrl(activeProject.id, 'cover_16_9.png', true)}>
-                      下载 16:9 封面
-                    </a>
-                    <a className="btn small" href={explainerApi.mediaUrl(activeProject.id, 'cover.png', true)}>
-                      下载 9:16 封面
-                    </a>
-                  </>
-                ) : (
-                  <>
-                    <a className="btn small" href={explainerApi.mediaUrl(activeProject.id, 'cover_6_7.png', true)}>
-                      下载 6:7 封面
-                    </a>
-                    <a className="btn small" href={explainerApi.mediaUrl(activeProject.id, 'cover.png', true)}>
-                      下载 9:16 封面
-                    </a>
-                  </>
-                )}
-                <a className="btn small" href={explainerApi.mediaUrl(activeProject.id, 'subtitles.srt', true)}>
-                  下载 SRT 字幕
-                </a>
-              </div>
-              {activeProject.sourceUrls && activeProject.sourceUrls.length > 0 && (
-                <div className="stack tight small">
-                  <span className="muted">参考信源（发视频时可核对置顶评论）：</span>
-                  {activeProject.sourceUrls.map((src, i) => (
-                    <a key={i} href={src.url} target="_blank" rel="noreferrer">
-                      [{src.platform}] {src.title}
-                    </a>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        ) : (
-          <p className="muted small">
-            录制任意段落或点击上方「为未录段合成声音」，再点击「生成本地粗剪预览」或「一键发送到 ChatCut Desktop（自动装配 6 轨）」。
-          </p>
         )}
       </section>
-
+      )}
+      </div>
       {previewMedia && (
         <div
           className="explainer-media-modal-backdrop"

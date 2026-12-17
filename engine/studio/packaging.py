@@ -813,20 +813,24 @@ def probe_media(path: Path) -> dict:
 
     r = subprocess.run(
         [
-            "ffprobe", "-v", "error",
+            "ffprobe", "-v", "error", "-protocol_whitelist", "file",
             "-show_entries",
-            "format=duration,size,bit_rate,format_name:stream=codec_type,codec_name,width,height,r_frame_rate,bit_rate,sample_rate",
+            "format=duration,size,bit_rate,format_name:stream=codec_type,codec_name,width,height,r_frame_rate,bit_rate,sample_rate"
+            ":stream_disposition=attached_pic",
             "-of", "json", str(path),
         ],
         capture_output=True,
         text=True,
+        timeout=30,
     )
     if r.returncode != 0:
         raise ValueError("无法解析媒体文件技术规格")
     info = json.loads(r.stdout or "{}")
     streams = info.get("streams") or []
     fmt_info = info.get("format") or {}
-    v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    # 音频封面也会被 ffprobe 列为视频流，不能当作可发布的画面。
+    v_stream = next((s for s in streams if s.get("codec_type") == "video"
+                     and not s.get("disposition", {}).get("attached_pic")), None)
     a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
 
     duration = float(fmt_info.get("duration") or 0.0)
@@ -865,6 +869,24 @@ def probe_media(path: Path) -> dict:
         "sizeBytes": size_bytes,
         "format": str(fmt_info.get("format_name") or suffix.lstrip(".")),
     }
+
+
+def probe_publish_mp4(path: Path) -> dict:
+    """只接受包含视频轨的 MP4 成片，避免仅凭上传文件名和 MIME 判断。"""
+    with path.open("rb") as file:
+        header = file.read(12)
+    # ffprobe 的 mov,mp4,m4a,3gp,3g2,mj2 是同一个解封装器，先检查文件品牌。
+    if (header[4:8] != b"ftyp" or len(header) != 12
+            or not header[8:].startswith((b"iso", b"mp4", b"M4V", b"avc1", b"dash", b"MSNV"))):
+        raise ValueError("请上传有效的 MP4 成片")
+    try:
+        info = probe_media(path)
+    except (ValueError, OverflowError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("无法解析 MP4 成片，请检查文件是否完整") from exc
+    if (info["kind"] != "video" or "mp4" not in info["format"].split(",")
+            or not info["videoCodec"] or not (info["width"] > 0 and info["height"] > 0 and info["durationSec"] > 0)):
+        raise ValueError("MP4 成片缺少有效的视频轨或时长")
+    return info
 
 
 def check_video_spec(path: Path, spec: dict | None = None) -> dict:

@@ -1,8 +1,62 @@
 export type ExplainerMode = 'talking_head' | 'voice_clone';
+export type LiveLayout = 'whole' | 'segments';
+export type LiveOptions = { cleanup: boolean; beauty: boolean; denoise: boolean };
+export interface LiveCue { text: string; startSec: number; endSec: number }
+export interface LiveMatch {
+  label: string;
+  startSec: number;
+  endSec: number;
+  brollAsset?: string;
+}
+export interface LiveTake extends LiveOptions {
+  sourceAsset: string;
+  asset: string;
+  durationSec: number;
+  transcript: string;
+  removedSec: number;
+  removedCount: number;
+  cues: LiveCue[];
+  error?: string;
+  matches?: LiveMatch[];
+}
+export interface LiveProduction {
+  layout: LiveLayout;
+  takes: Record<string, LiveTake>;
+  filmAsset?: string;
+  filmDurationSec?: number;
+}
+export type PresentationStyle = 'classic' | 'guided';
+export interface SpeechBeat {
+  text: string;
+  tone: 'question' | 'explain' | 'action' | 'reaction' | 'emphasis' | 'closing';
+  pauseAfterMs: number;
+}
+export interface SpeechCue extends Pick<SpeechBeat, 'text' | 'tone'> {
+  startSec: number;
+  endSec: number;
+}
 export type ExplainerFormatPreset = 'tutorial_16_9' | 'short_9_16';
 export type ExplainerAspectRatio = '16:9' | '9:16';
 export type ExplainerDuration = 60 | 90 | 180 | 300;
 export type ExplainerThemeAccent = 'lime' | 'cyan' | 'amber';
+export type ExplainerCoverTemplate = 'portrait' | 'product' | 'metric';
+export interface ExplainerCoverDesign {
+  template: ExplainerCoverTemplate;
+  highlight: string;
+  source: string;
+  focalPoint?: { x: number; y: number };
+  locked: boolean;
+}
+
+export interface ExplainerCovers {
+  version: string;
+  candidates: Array<{
+    template: ExplainerCoverTemplate;
+    source: string;
+    assets: Record<'16:9' | '6:7' | '9:16' | '3:4', string>;
+  }>;
+}
+
 export type ExplainerGraphLayout = 'compare' | 'tree' | 'flow' | 'unlock_cards';
 export type ExplainerSegmentRole = 'hook' | 'value' | 'demo' | 'pitfall' | 'cta';
 export type ExplainerVisualType =
@@ -128,6 +182,10 @@ export interface SynthesizeVoiceResult {
 }
 
 export interface ExplainerSegment {
+  speechBeats?: SpeechBeat[];
+  /** 合成后的实际时间（段内秒），不含句后留白。 */
+  speechCues?: SpeechCue[];
+  recordingOutdated?: boolean;
   id: string;
   role: ExplainerSegmentRole;
   label: string;
@@ -146,6 +204,8 @@ export interface ExplainerSegment {
   cardItems?: string[];
   recordingAsset?: string;
   recordingHasVideo?: boolean;
+  /** 以自带原声的成片全屏出镜，保留原有演示素材供后续切换。 */
+  fullScreenRecording?: boolean;
   recordingDurationSec?: number;
   voiceProvider?: 'local' | 'volcengine';
   voiceSpeedRatio?: number;
@@ -167,13 +227,8 @@ export interface ExplainerSourceRef {
   platform: string;
 }
 
-export interface ExplainerPackaging {
-  hardSubtitles: boolean;
-  subtitleStyle: 'plain' | 'highlight';
-  bgmPreset: 'none' | 'tech' | 'warm' | 'tense';
-}
-
 export interface ExplainerPackClip {
+  speechCues?: SpeechCue[];
   index: number;
   segId: string;
   role: string;
@@ -205,6 +260,8 @@ export interface ExplainerPackClip {
 }
 
 export interface ExplainerPackSummary {
+  presentationStyle?: PresentationStyle;
+  previewAsset?: string;
   packDir: string;
   zipAsset: string;
   arollAsset: string | null;
@@ -214,6 +271,10 @@ export interface ExplainerPackSummary {
   prompt: string;
   cover6x7Path: string | null;
   cover16x9Path?: string | null;
+  cover9x16Path?: string | null;
+  cover3x4Path?: string | null;
+  coverVersion?: string;
+  coverTemplate?: ExplainerCoverTemplate;
   aspectRatio?: ExplainerAspectRatio;
   canvasWidth?: number;
   canvasHeight?: number;
@@ -248,6 +309,11 @@ export interface ChatCutSendResult {
 }
 
 export interface ExplainerProject {
+  /** 两套轨道独立保存，旧项目不迁移。 */
+  productionMode?: 'live' | 'avatar';
+  live?: LiveProduction;
+  presentationStyle?: PresentationStyle;
+  previewAsset?: string;
   id: string;
   owner: string;
   title: string;
@@ -273,11 +339,10 @@ export interface ExplainerProject {
   trimSilence: boolean;
   coverTitle: string;
   coverSubtitle: string;
-  packaging: ExplainerPackaging;
+  coverDesign?: ExplainerCoverDesign;
+  hasCoverSource?: boolean;
   segments: ExplainerSegment[];
   scriptSource?: 'ai' | 'fallback';
-  composeJobId?: string;
-  finalReady?: boolean;
   chatcutProjectId?: string;
   chatcutSyncedAt?: string;
   lastPackExportedAt?: string;

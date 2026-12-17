@@ -1,0 +1,110 @@
+.live-mode {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-items: center;
+}
+
+.live-room {
+  border-left: 3px solid var(--accent);
+}
+
+.live-room h2, .live-room p {
+  margin: 0;
+}
+
+.live-room button.tab:disabled {
+  opacity: .56;
+  cursor: not-allowed;
+}
+
+.live-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.live-cue, .live-input {
+  min-width: 0;
+  padding: 16px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+}
+
+.live-cue { background: var(--surface-2); }
+.live-input { background: var(--surface-1); }
+
+.live-prompt {
+  max-height: min(46vh, 460px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding-right: 6px;
+  overflow-wrap: anywhere;
+}
+
+.live-prompt h3 {
+  color: var(--accent-ink);
+}
+
+.live-prompt p, .live-prompt ul {
+  font-size: clamp(18px, 1.6vw, 24px);
+  line-height: 1.7;
+  margin: 0;
+}
+
+.live-prompt ul {
+  padding-left: 1.2em;
+}
+
+.live-prompt li::marker {
+  color: var(--accent-ink);
+}
+
+.live-room video, .live-room img {
+  width: 100%;
+  max-height: min(44vh, 400px);
+  aspect-ratio: 16 / 9;
+  object-fit: contain;
+  background: var(--bg-chrome);
+  border-radius: var(--radius-sm);
+}
+
+.live-room .live-viewfinder { transform: scaleX(-1); }
+.live-room .live-film { max-height: min(68vh, 640px); }
+.live-status { color: var(--accent-ink); }
+
+.live-review {
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+
+.live-transcript {
+  overflow: auto;
+  max-height: 220px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.live-transcript button {
+  cursor: pointer;
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 6px;
+  font: inherit;
+  color: var(--text-primary);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+}
+
+.live-transcript button:not(:disabled):hover { background: var(--surface-2); }
+.live-transcript button:disabled { cursor: default; }
+.live-transcript .explainer-num { color: var(--accent-ink); margin-right: 10px; }
+
+@media (max-width: 900px) {
+  .live-columns { grid-template-columns: minmax(0, 1fr); }
+  .live-cue, .live-input { padding: 12px; }
+  .live-prompt { max-height: 35vh; }
+}

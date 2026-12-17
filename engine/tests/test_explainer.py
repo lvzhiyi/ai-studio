@@ -87,128 +87,6 @@ class ExplainerPipelineTest(unittest.TestCase):
         self.assertAlmostEqual(keeps[1][0], 2.95, places=2)
         self.assertAlmostEqual(keeps[1][1], 4.5, places=2)
 
-    def test_render_four_info_card_templates(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for idx, kind in enumerate(["metric", "bullets", "compare", "pitfalls"]):
-                out_png = root / f"card_{idx}.png"
-                explainer.render_info_card(
-                    {
-                        "id": f"s{idx}",
-                        "cardKind": kind,
-                        "cardTitle": f"测试信息卡 {kind}",
-                        "cardMetric": "+5,200 ⭐",
-                        "cardItems": ["适合快速验证原型", "支持本地部署与 API 切换", "需要注意显存占用"],
-                        "callout": "GitHub 周榜",
-                    },
-                    out_png,
-                )
-                self.assertTrue(out_png.is_file())
-                with Image.open(out_png) as im:
-                    self.assertEqual(im.size, (1080, 1920))
-
-    def test_full_compose_with_recording_broll_pip_and_tts_fallback(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            ident = str(uuid.uuid4())
-            with mock.patch.object(config, "ROOT", root), mock.patch.object(explainer.C, "ROOT", root):
-                # 1. 保存录制视频片段到 seg 1 与 seg 2
-                av_bytes = self._make_av_clip(root / "src_rec.mp4", duration=1.4)
-                rec_res = explainer.save_segment_recording("local", ident, "s1", av_bytes, "video/mp4")
-                self.assertTrue(rec_res["hasVideo"])
-                self.assertEqual(rec_res["asset"], "seg_s1_rec.mp4")
-
-                explainer.save_segment_recording("local", ident, "s2", av_bytes, "video/mp4")
-
-                # 2. 保存横屏截图 B-Roll 到 seg 2
-                buf = io.BytesIO()
-                Image.new("RGB", (1280, 720), (40, 90, 160)).save(buf, format="PNG")
-                broll_res = explainer.save_segment_broll("local", ident, "s2", buf.getvalue(), "image/png")
-                self.assertEqual(broll_res, {"asset": "seg_s2_broll.png", "kind": "image"})
-
-                # 3. seg 3 使用 TTS 兜底 + metric 信息卡
-                payload = {
-                    "title": "GitHub 爆火的 AI 工具实测",
-                    "coverTitle": "真能平替吗",
-                    "coverSubtitle": "开源新项目实测",
-                    "trimSilence": True,
-                    "packaging": {"hardSubtitles": True, "subtitleStyle": "highlight", "bgmPreset": "none"},
-                    "segments": [
-                        {
-                            "id": "s1",
-                            "role": "hook",
-                            "label": "3秒钩子",
-                            "narration": "一夜涨了五千星的工具，真能用吗？",
-                            "visualType": "talking_head",
-                            "callout": "实测结论",
-                            "cardKind": "metric",
-                            "cardTitle": "热度信号",
-                            "cardItems": ["开源免费"],
-                        },
-                        {
-                            "id": "s2",
-                            "role": "demo",
-                            "label": "核心玩法",
-                            "narration": "安装只要一行命令，界面干净直观。",
-                            "visualType": "screen_demo",
-                            "pipCamera": True,
-                            "callout": "操作界面",
-                            "cardKind": "bullets",
-                            "cardTitle": "用法",
-                            "cardItems": ["一行启动"],
-                        },
-                        {
-                            "id": "s3",
-                            "role": "pitfall",
-                            "label": "局限避坑",
-                            "narration": "但它目前不支持复杂多模态长文档。",
-                            "visualType": "info_card",
-                            "cardKind": "pitfalls",
-                            "cardTitle": "实测避坑",
-                            "cardItems": ["适合单人脚本", "不适合超长文档"],
-                        },
-                    ],
-                }
-                explainer.prepare_compose_request("local", ident, payload)
-
-                class FakeVoice:
-                    def __init__(self, _cfg):
-                        pass
-
-                    def say(self, _text, out_path, **_kwargs):
-                        self._make(Path(out_path))
-
-                    def _make(self, out_path: Path):
-                        subprocess.run(
-                            [
-                                "ffmpeg", "-v", "error", "-y",
-                                "-f", "lavfi", "-i", "sine=frequency=440:duration=1.1",
-                                "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le",
-                                str(out_path),
-                            ],
-                            check=True,
-                            capture_output=True,
-                        )
-
-                with mock.patch("studio.tts.Voice", FakeVoice):
-                    result = explainer.compose({"tts": {}}, "local", ident)
-
-                self.assertEqual(result["segmentCount"], 3)
-                work = explainer.folder("local", ident)
-                self.assertTrue((work / "final.mp4").is_file())
-                self.assertTrue((work / "cover.png").is_file())
-                self.assertTrue((work / "cover_6_7.png").is_file())
-                self.assertTrue((work / "subtitles.srt").is_file())
-                # 回归断言：确认 talking_head + callout 不会因静态 PNG shortest=1 在首帧截断静止
-                frame_count = self._count_video_frames(work / "final.mp4")
-                self.assertGreaterEqual(frame_count, int(result["durationSec"] * 24))
-                with Image.open(work / "cover_6_7.png") as cov:
-                    self.assertEqual(cov.size, (1080, 1260))
-
-                # 删除 s2 演示素材
-                explainer.delete_segment_media("local", ident, "s2", "broll")
-                self.assertFalse((work / "seg_s2_broll.png").exists())
-
     def test_recording_without_container_duration_header(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -317,6 +195,9 @@ class ExplainerPipelineTest(unittest.TestCase):
                     self.assertIn("subtitles.srt", names)
                     self.assertIn("manifest.json", names)
 
+                explainer.delete_segment_media("local", ident, "s2", "broll")
+                self.assertFalse((work / "seg_s2_broll.png").exists())
+
     def test_synthesize_segment_local_tts_and_web_route(self):
         self.assertEqual(explainer.STATIC_MEDIA_ASSETS.get("cover_16_9.png"), "image/png")
         with tempfile.TemporaryDirectory() as tmp:
@@ -401,14 +282,7 @@ class ExplainerPipelineTest(unittest.TestCase):
                     self.assertEqual(body["asset"], "seg_s3_rec.wav")
                     self.assertEqual(body["provider"], "local")
 
-                    with mock.patch.object(web_app.manager(), "busy", return_value=True):
-                        busy_resp = client.post(
-                            f"/api/explainer/local/{ident}/segments/s3/tts",
-                            json={"narration": "忙时拒绝"},
-                        )
-                        self.assertEqual(busy_resp.status_code, 409)
-
-    def test_full_compose_and_export_pack_16_9_tutorial(self):
+    def test_export_pack_16_9_tutorial(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ident = str(uuid.uuid4())
@@ -450,7 +324,6 @@ class ExplainerPipelineTest(unittest.TestCase):
                     "themeAccent": "cyan",
                     "trimSilence": False,
                     "chapters": chapters,
-                    "packaging": {"hardSubtitles": True, "subtitleStyle": "pill", "bgmPreset": "none"},
                     "segments": [
                         {
                             "id": "s1",
@@ -512,53 +385,12 @@ class ExplainerPipelineTest(unittest.TestCase):
                     ],
                 }
 
-                class FakeVoice:
-                    def __init__(self, _cfg):
-                        pass
-
-                    def say(self, _text, out_path, **_kwargs):
-                        subprocess.run(
-                            [
-                                "ffmpeg", "-v", "error", "-y",
-                                "-f", "lavfi", "-i", "sine=frequency=440:duration=1.0",
-                                "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le",
-                                str(out_path),
-                            ],
-                            check=True,
-                            capture_output=True,
-                        )
-
-                explainer.prepare_compose_request("local", ident, payload)
-                with mock.patch("studio.tts.Voice", FakeVoice):
-                    comp_res = explainer.compose({"tts": {}}, "local", ident)
-
-                self.assertEqual(comp_res["aspectRatio"], "16:9")
-                self.assertEqual(comp_res["segmentCount"], 6)
                 work = explainer.folder("local", ident)
-                self.assertTrue((work / "final.mp4").is_file())
-                self.assertTrue((work / "cover_16_9.png").is_file())
-                self.assertTrue((work / "cover.png").is_file())
-                with Image.open(work / "cover_16_9.png") as c169:
-                    self.assertEqual(c169.size, (1920, 1080))
-
-                probe = subprocess.run(
-                    [
-                        "ffprobe", "-v", "error",
-                        "-select_streams", "v:0",
-                        "-show_entries", "stream=width,height",
-                        "-of", "csv=p=0",
-                        str(work / "final.mp4"),
-                    ],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(probe.stdout.strip(), "1920,1080")
-                frame_count = self._count_video_frames(work / "final.mp4")
-                self.assertGreaterEqual(frame_count, int(comp_res["durationSec"] * 24))
 
                 # 验证 16:9 export_chatcut_pack 输出所有 6 轨资源
                 pack_res = explainer.export_chatcut_pack("local", ident, payload)
+                with Image.open(work / "cover_16_9.png") as c169:
+                    self.assertEqual(c169.size, (1920, 1080))
                 self.assertEqual(pack_res["aspectRatio"], "16:9")
                 self.assertEqual(pack_res["canvasWidth"], 1920)
                 self.assertEqual(pack_res["canvasHeight"], 1080)
@@ -725,11 +557,7 @@ class ExplainerPipelineTest(unittest.TestCase):
                 )
                 self.assertEqual(pack["clips"][0]["kind"], "video")
 
-                # 6) 忙态 409 与删除头像
-                with mock.patch.object(web_app.manager(), "busy", return_value=True):
-                    r_busy = client.delete(f"/api/explainer/local/{ident}/avatar-portrait")
-                    self.assertEqual(r_busy.status_code, 409)
-
+                # 6) 删除头像
                 r_del = client.delete(f"/api/explainer/local/{ident}/avatar-portrait")
                 self.assertEqual(r_del.status_code, 200)
                 self.assertFalse((work / "avatar_portrait.png").is_file())

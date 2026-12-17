@@ -1,3 +1,12 @@
+import type { ExplainerCoverDesign, ExplainerCovers, ExplainerThemeAccent } from '../explainer/explainer.types';
+
+export interface CoverDraft {
+  coverTitle: string;
+  coverSubtitle: string;
+  themeAccent: ExplainerThemeAccent;
+  coverDesign: ExplainerCoverDesign;
+}
+
 export const PUBLISH_PLATFORMS = [
   'channels_video',
   'douyin',
@@ -12,7 +21,7 @@ export type PublishPlatform = (typeof PUBLISH_PLATFORMS)[number];
 
 export type PublishCoverRatio = '6:7' | '3:4' | '16:9' | '4:3' | '9:16';
 
-export type PublishSourceKind = 'vlog' | 'dance_clone' | 'drama' | 'manual';
+export type PublishSourceKind = 'explainer' | 'vlog' | 'dance_clone' | 'drama' | 'manual';
 export type PublishMediaKind = 'video' | 'image_post';
 export type PublishAccessMode = 'manual_pack' | 'oauth_api';
 
@@ -73,6 +82,7 @@ export interface PublishPlatformOptions {
 }
 
 export interface PublishPlatformVariant {
+  copyLocked?: boolean;
   id: string;
   platform: PublishPlatform;
   accountId?: string;
@@ -102,6 +112,12 @@ export interface PublishPlatformVariant {
 }
 
 export interface PublishPack {
+  explainer?: {
+    cover: CoverDraft;
+    covers?: ExplainerCovers;
+    hasCoverSource?: boolean;
+    uploadId?: string;
+  };
   id: string;
   owner: string;
   title: string;
@@ -147,7 +163,7 @@ export interface PlatformSpecRule {
 }
 
 export interface CreatePublishPackRequest {
-  sourceKind: 'vlog' | 'dance_clone' | 'drama';
+  sourceKind: 'explainer' | 'vlog' | 'dance_clone' | 'drama';
   projectId: string;
   episodeId?: string;
   variantLanguage?: 'zh' | 'en';
@@ -165,6 +181,7 @@ export interface AdaptCopyResponse {
   pack: PublishPack;
   source: 'model' | 'fallback';
   adaptedPlatforms: PublishPlatform[];
+  fallbackPlatforms?: PublishPlatform[];
 }
 
 export interface AdaptMediaRequest {
@@ -178,6 +195,8 @@ export interface AdaptMediaRequest {
 }
 
 export interface UpdateVariantRequest {
+  expectedUpdatedAt?: string;
+  copyLocked?: boolean;
   accountId?: string | null;
   title?: string;
   caption?: string;

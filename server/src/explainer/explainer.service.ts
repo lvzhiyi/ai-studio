@@ -1,6 +1,7 @@
 import {
   BadGatewayException,
   BadRequestException,
+  ConflictException,
   HttpException,
   Injectable,
   Logger,
@@ -9,10 +10,12 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
-import { StudioEngineAdapter, type EnginePreviewJob } from '../agent/studio-engine.adapter';
+import { isDeepStrictEqual } from 'node:util';
+import { StudioEngineAdapter } from '../agent/studio-engine.adapter';
 import { BudgetExceededException } from '../cost/cost.types';
 import { extractJsonObject } from '../intelligence/ai-research';
 import { LlmService, UpstreamError } from '../llm/llm.service';
+import { PublishPackStore } from '../publish/publish-pack.store';
 import { ModelSettings } from '../llm/model-settings';
 import type { ChatMessage } from '../storyboard/storyboard.prompt';
 import {
@@ -27,7 +30,11 @@ import {
 } from './avatar-video.service';
 import { ChatCutMcpClient } from './chatcut-mcp.client';
 import { ColabAvatarService } from './colab-avatar.service';
+import { parseCoverDesign, reconcileCoverSource } from './explainer-cover';
+import { guidedAvatarPrompt, guidedDraft, guidedPrompt, prepareSpeech } from './guided-script';
+import { synthesizeBeats } from './guided-audio';
 import { ExplainerStore } from './explainer.store';
+import { invalidateFilm, livePrompt, ownsLiveAsset, WHOLE } from './live-edit';
 import type {
   ChatCutSendResult,
   ChatCutStatus,
@@ -44,7 +51,6 @@ import type {
   ExplainerGraphNode,
   ExplainerMode,
   ExplainerPackSummary,
-  ExplainerPackaging,
   ExplainerProject,
   ExplainerSegment,
   ExplainerSegmentRole,
@@ -123,23 +129,34 @@ function projectAvatarOptions(project: ExplainerProject, model: ExplainerAvatarM
   const options = parseLocalAvatarOptions(value === undefined ? project.localAvatarOptions : value);
   // LatentSync 只使用节奏设置，保留单独的 MuseTalk 画面增强偏好。
   if (model === 'local_latentsync') options.enhance = project.localAvatarOptions?.enhance ?? true;
+  if (project.presentationStyle === 'guided') return { ...options, shortenPauses: false, tempo: 1 };
   return options;
+}
+
+function presentationSettings(guided: boolean, options: LocalAvatarOptions | undefined) {
+  return guided ? {
+    presentationStyle: 'guided' as const,
+    localAvatarOptions: { enhance: options?.enhance ?? true, shortenPauses: false, tempo: 1 },
+    trimSilence: false,
+  } : { presentationStyle: 'classic' as const, ...(options && { localAvatarOptions: options }) };
 }
 
 type VoiceEndpoint = ReturnType<ModelSettings['endpoint']>;
 
-function voiceTarget(project: Pick<ExplainerProject, 'voiceId' | 'builtinVoice'>, ep: VoiceEndpoint) {
+function voiceTarget(project: Pick<ExplainerProject, 'voiceId' | 'builtinVoice' | 'presentationStyle'>, ep: VoiceEndpoint) {
   // 只比较影响发声的模型和音色，配置改名或轮换密钥不触发付费重配。
   const identity = ep ? [ep.provider, ep.model, ep.speakerId]
     : project.voiceId ? ['asset', project.voiceId] : ['builtin', project.builtinVoice || 'Vivian'];
   const modelKey = createHash('sha256').update(JSON.stringify(identity)).digest('hex');
-  const speedRatio = ep?.speedRatio ?? 1;
+  const guided = project.presentationStyle === 'guided';
+  const speedRatio = Math.min(ep?.speedRatio ?? 1, guided ? 1.05 : 2);
   return {
     provider: ep ? 'volcengine' as const : 'local' as const,
     model: ep?.model ?? 'Qwen3-TTS',
     modelKey,
     speedRatio,
-    key: `${modelKey}:${speedRatio}`,
+    guided,
+    key: `${modelKey}:${speedRatio}${guided ? ':guided' : ''}`,
   };
 }
 
@@ -147,6 +164,8 @@ function voiceMismatch(seg: ExplainerSegment, target: ReturnType<typeof voiceTar
   // 实录和外部上传没有合成来源，绝不自动覆盖。老项目只比较确实有记录的字段。
   if (!seg.recordingAsset || !seg.voiceProvider) return '';
   const reasons: string[] = [];
+  if (seg.recordingOutdated) reasons.push('台词或节奏已变化');
+  else if (target.guided && !seg.speechCues?.length) reasons.push('缺少讲解节奏');
   if (seg.voiceProvider !== target.provider) {
     reasons.push(seg.voiceProvider === 'local' ? '本地配音' : '火山配音');
   } else if (seg.voiceModelKey && seg.voiceModelKey !== target.modelKey) {
@@ -159,6 +178,7 @@ function voiceMismatch(seg: ExplainerSegment, target: ReturnType<typeof voiceTar
 
 function voiceSnapshot(seg: ExplainerSegment) {
   return {
+    ...(seg.fullScreenRecording && { fullScreenRecording: true }),
     ...(seg.voiceProvider && { voiceProvider: seg.voiceProvider }),
     ...(seg.voiceSpeedRatio !== undefined && { voiceSpeedRatio: seg.voiceSpeedRatio }),
     ...(seg.voiceModelKey && { voiceModelKey: seg.voiceModelKey }),
@@ -166,6 +186,7 @@ function voiceSnapshot(seg: ExplainerSegment) {
 }
 
 function clearAvatarSnapshot(seg: ExplainerSegment) {
+  delete seg.fullScreenRecording;
   delete seg.avatarModel;
   delete seg.avatarGeneratedAt;
   delete seg.localAvatarOptions;
@@ -288,7 +309,12 @@ function defaultSegments(topic: string, context: string, mode: ExplainerMode): E
   ];
 }
 
-function defaultTutorialChapters(topic: string): ExplainerChapter[] {
+function defaultTutorialChapters(topic: string, guided = false): ExplainerChapter[] {
+  if (guided) return [
+    { id: 'ch1', badge: '步骤 1', title: '选一个问题', items: ['预期是什么', '怎样才算成功'] },
+    { id: 'ch2', badge: '步骤 2', title: '动手对照', items: ['保留输入', '只改一个条件'] },
+    { id: 'ch3', badge: '步骤 3', title: '比较结果', items: ['有没有漏项', '总耗时'] },
+  ];
   const shortTopic = topic.slice(0, 22) || '这套工作流';
   return [
     {
@@ -446,24 +472,6 @@ function defaultTutorialSegments(topic: string, context: string, mode: Explainer
   ];
 }
 
-function normalizePackaging(raw: unknown, current?: ExplainerPackaging): ExplainerPackaging {
-  const base: ExplainerPackaging = current ?? {
-    hardSubtitles: true,
-    subtitleStyle: 'highlight',
-    bgmPreset: 'tech',
-  };
-  if (!raw || typeof raw !== 'object') return base;
-  const r = raw as Record<string, unknown>;
-  return {
-    hardSubtitles: r.hardSubtitles !== undefined ? Boolean(r.hardSubtitles) : base.hardSubtitles,
-    subtitleStyle: r.subtitleStyle === 'plain' || r.subtitleStyle === 'highlight' ? r.subtitleStyle : base.subtitleStyle,
-    bgmPreset:
-      r.bgmPreset === 'none' || r.bgmPreset === 'tech' || r.bgmPreset === 'warm' || r.bgmPreset === 'tense'
-        ? r.bgmPreset
-        : base.bgmPreset,
-  };
-}
-
 function normalizeChapters(raw: unknown, fallback?: ExplainerChapter[]): ExplainerChapter[] | undefined {
   if (!Array.isArray(raw)) return fallback;
   const out: ExplainerChapter[] = [];
@@ -538,7 +546,7 @@ function normalizeCalloutBox(raw: unknown): ExplainerCalloutBox | undefined {
   };
 }
 
-function normalizeSegments(raw: unknown, fallback: ExplainerSegment[]): ExplainerSegment[] {
+function normalizeSegments(raw: unknown, fallback: ExplainerSegment[], live = false): ExplainerSegment[] {
   if (!Array.isArray(raw) || !raw.length) return fallback;
   const out: ExplainerSegment[] = [];
   const seen = new Set<string>();
@@ -547,7 +555,9 @@ function normalizeSegments(raw: unknown, fallback: ExplainerSegment[]): Explaine
     if (!item || typeof item !== 'object') continue;
     const r = item as Record<string, unknown>;
     const rawId = cleanStr(r.id, 32);
-    const id = /^[a-zA-Z0-9_-]{1,32}$/.test(rawId) && !seen.has(rawId) ? rawId : `seg_${i + 1}`;
+    let id = /^[a-zA-Z0-9_-]{1,32}$/.test(rawId) && rawId !== WHOLE && !(rawId in Object.prototype)
+      && !seen.has(rawId) ? rawId : `seg_${i + 1}`;
+    while (seen.has(id)) id += '_';
     seen.add(id);
     const role = SEGMENT_ROLES.includes(r.role as ExplainerSegmentRole)
       ? (r.role as ExplainerSegmentRole)
@@ -581,7 +591,7 @@ function normalizeSegments(raw: unknown, fallback: ExplainerSegment[]): Explaine
       id,
       role,
       label: cleanStr(r.label, 30) || ROLE_LABELS[role],
-      narration: cleanStr(r.narration, 400) || '请填写本段口播台词。',
+      narration: cleanStr(r.narration, 400) || (live ? '' : '请填写本段口播台词。'),
       visualType,
       ...(chapterId && { chapterId }),
       pipCamera: Boolean(r.pipCamera),
@@ -622,22 +632,15 @@ export class ExplainerService {
     @Optional() private readonly avatarVideo?: AvatarVideoService,
     @Optional() private readonly colabAvatar?: ColabAvatarService,
     @Optional() private readonly models?: ModelSettings,
+    @Optional() private readonly publishes?: PublishPackStore,
   ) {}
 
   list(owner: string): ExplainerProject[] {
     return this.store.list(owner);
   }
 
-  async detail(owner: string, id: string): Promise<{ project: ExplainerProject; renderTask: EnginePreviewJob | null }> {
-    let project = this.store.get(owner, id);
-    let renderTask: EnginePreviewJob | null = null;
-    if (project.composeJobId) {
-      renderTask = await this.engine.previewStatus(project.composeJobId, AbortSignal.timeout(5_000)).catch(() => null);
-      if (renderTask?.status === 'succeeded' && !project.finalReady) {
-        project = this.store.save(owner, { ...project, finalReady: true });
-      }
-    }
-    return { project, renderTask };
+  async detail(owner: string, id: string): Promise<{ project: ExplainerProject }> {
+    return { project: this.store.get(owner, id) };
   }
 
   getVolcengineVoiceStatus(owner: string): VolcengineVoiceStatus {
@@ -730,15 +733,19 @@ export class ExplainerService {
           .filter((x): x is ExplainerSourceRef => x !== null)
       : [];
 
+    const guided = formatPreset === 'tutorial_16_9' && f.presentationStyle !== 'classic';
     const initialChapters =
       formatPreset === 'tutorial_16_9'
-        ? normalizeChapters(f.chapters, defaultTutorialChapters(topic))
+        ? normalizeChapters(f.chapters, defaultTutorialChapters(topic, guided))
         : normalizeChapters(f.chapters);
     const initialSegments =
       formatPreset === 'tutorial_16_9'
         ? defaultTutorialSegments(topic, context, mode)
         : defaultSegments(topic, context, mode);
 
+    const segments = guided
+      ? guidedDraft(initialSegments, topic).map(seg => prepareSpeech(seg, true))
+      : initialSegments;
     const now = new Date().toISOString();
     const project: ExplainerProject = {
       id: randomUUID(),
@@ -748,6 +755,7 @@ export class ExplainerService {
       ...(context && { context }),
       ...(personalTake && { personalTake }),
       ...(sourceUrls.length && { sourceUrls }),
+      productionMode: f.productionMode === 'live' ? 'live' : 'avatar',
       mode,
       formatPreset,
       aspectRatio,
@@ -756,12 +764,12 @@ export class ExplainerService {
       ...(initialChapters && { chapters: initialChapters }),
       ...(cleanStr(f.voiceId, 64) && { voiceId: cleanStr(f.voiceId, 64) }),
       builtinVoice: cleanStr(f.builtinVoice, 40) || 'Vivian',
-      ...(f.localAvatarOptions !== undefined && { localAvatarOptions: parseLocalAvatarOptions(f.localAvatarOptions) }),
       trimSilence: f.trimSilence === undefined ? true : Boolean(f.trimSilence),
+      ...presentationSettings(guided, f.localAvatarOptions === undefined ? undefined : parseLocalAvatarOptions(f.localAvatarOptions)),
       coverTitle: cleanStr(f.coverTitle, 24) || title.slice(0, 14),
-      coverSubtitle: cleanStr(f.coverSubtitle, 32) || (formatPreset === 'tutorial_16_9' ? '深度实操教程' : 'AI 前沿实测拆解'),
-      packaging: normalizePackaging(f.packaging),
-      segments: initialSegments,
+      coverSubtitle: cleanStr(f.coverSubtitle, 32),
+      ...(f.coverDesign !== undefined && { coverDesign: parseCoverDesign(f.coverDesign, initialSegments) }),
+      segments,
       scriptSource: 'fallback',
       createdAt: now,
       updatedAt: now,
@@ -782,7 +790,7 @@ export class ExplainerService {
     const f = body as Record<string, unknown>;
 
     if (f.expectedUpdatedAt !== undefined && f.expectedUpdatedAt !== current.updatedAt) {
-      throw new BadRequestException('检查配音后项目已更新，请刷新后重试');
+      throw new BadRequestException('项目已更新，请刷新后重试');
     }
     const nextMode: ExplainerMode =
       f.mode === 'talking_head' || f.mode === 'voice_clone' ? f.mode : current.mode;
@@ -799,8 +807,19 @@ export class ExplainerService {
     const nextTheme = parseThemeAccent(f.themeAccent) ?? current.themeAccent;
     const avatarModel = normalizeAvatarModel(f.avatarModel) ?? current.avatarModel;
 
+    const guided = nextFormat === 'tutorial_16_9' && (f.presentationStyle ?? current.presentationStyle) === 'guided';
+    const live = (f.productionMode ?? current.productionMode) === 'live';
+    const normalized = f.segments === undefined ? current.segments : normalizeSegments(f.segments, current.segments, live);
+    const segments = normalized.map(seg => {
+      const prev = current.segments.find(s => s.id === seg.id);
+      return prepareSpeech(seg, guided, prev, prev?.narration === seg.narration ? prev.speechBeats : undefined);
+    });
+    const coverDesign = f.coverDesign === undefined
+      ? reconcileCoverSource(current.coverDesign, segments)
+      : parseCoverDesign(f.coverDesign, segments);
     const updated: ExplainerProject = {
       ...current,
+      ...(f.productionMode === 'live' || f.productionMode === 'avatar' ? { productionMode: f.productionMode } : {}),
       ...(f.title !== undefined && { title: cleanStr(f.title, 80) || current.title }),
       ...(f.topic !== undefined && { topic: cleanStr(f.topic, 240) || current.topic }),
       ...(f.context !== undefined && { context: cleanStr(f.context, 1200) }),
@@ -814,14 +833,19 @@ export class ExplainerService {
       ...(f.voiceId !== undefined && { voiceId: cleanStr(f.voiceId, 64) || undefined }),
       ...(f.builtinVoice !== undefined && { builtinVoice: cleanStr(f.builtinVoice, 40) || 'Vivian' }),
       ...(avatarModel && { avatarModel }),
-      ...(f.localAvatarOptions !== undefined && { localAvatarOptions: parseLocalAvatarOptions(f.localAvatarOptions) }),
       ...(f.avatarPrompt !== undefined && { avatarPrompt: cleanStr(f.avatarPrompt, 500) || undefined }),
       ...(f.trimSilence !== undefined && { trimSilence: Boolean(f.trimSilence) }),
+      ...presentationSettings(guided, f.localAvatarOptions === undefined
+        ? current.localAvatarOptions : parseLocalAvatarOptions(f.localAvatarOptions)),
       ...(f.coverTitle !== undefined && { coverTitle: cleanStr(f.coverTitle, 24) }),
       ...(f.coverSubtitle !== undefined && { coverSubtitle: cleanStr(f.coverSubtitle, 32) }),
-      ...(f.packaging !== undefined && { packaging: normalizePackaging(f.packaging, current.packaging) }),
-      ...(f.segments !== undefined && { segments: normalizeSegments(f.segments, current.segments) }),
+      ...(coverDesign && { coverDesign }),
+      segments,
     };
+    if (!isDeepStrictEqual(current.segments, updated.segments) || current.themeAccent !== updated.themeAccent ||
+        current.aspectRatio !== updated.aspectRatio || !isDeepStrictEqual(current.chapters, updated.chapters)) {
+      delete updated.previewAsset;
+    }
     return this.store.save(owner, updated);
   }
 
@@ -888,6 +912,27 @@ export class ExplainerService {
     return res.data;
   }
 
+  private assertUnchanged(owner: string, snapshot: ExplainerProject) {
+    if (!isDeepStrictEqual(this.store.get(owner, snapshot.id), snapshot)) {
+      throw new ConflictException('处理期间项目已更新，请刷新后重试');
+    }
+  }
+
+  private saveGeneratedScript(owner: string, current: ExplainerProject, next: ExplainerProject) {
+    this.assertUnchanged(owner, current);
+    const design = reconcileCoverSource(current.coverDesign, next.segments);
+    return this.store.save(owner, {
+      ...next,
+      previewAsset: undefined,
+      ...presentationSettings(next.formatPreset === 'tutorial_16_9' && next.presentationStyle === 'guided', next.localAvatarOptions),
+      segments: next.segments.map(seg => prepareSpeech(seg,
+        next.formatPreset === 'tutorial_16_9' && next.presentationStyle === 'guided',
+        current.segments.find(prev => prev.id === seg.id), seg.speechBeats)),
+      ...(design && { coverDesign: design }),
+      ...(design?.locked && { coverTitle: current.coverTitle, coverSubtitle: current.coverSubtitle }),
+    });
+  }
+
   async generateScript(
     owner: string,
     id: string,
@@ -900,6 +945,7 @@ export class ExplainerService {
   ): Promise<ExplainerProject> {
     const current = this.store.get(owner, id);
     const mode = options?.mode ?? current.mode;
+    const live = current.productionMode === 'live';
     const formatPreset: ExplainerFormatPreset =
       options?.formatPreset ?? current.formatPreset ?? (current.aspectRatio === '16:9' ? 'tutorial_16_9' : 'short_9_16');
     const aspectRatio: ExplainerAspectRatio = formatPreset === 'tutorial_16_9' ? '16:9' : '9:16';
@@ -907,11 +953,13 @@ export class ExplainerService {
     const themeAccent = options?.themeAccent ?? current.themeAccent ?? 'lime';
 
     if (formatPreset === 'tutorial_16_9') {
-      const totalWordHint = targetDuration >= 300 ? '800~1050 字' : '500~680 字';
+      const guided = current.presentationStyle === 'guided';
+      const totalWordHint = guided ? `${Math.round(targetDuration * 2.8)}~${Math.round(targetDuration * 3.5)} 字，含画面停留时间`
+        : targetDuration >= 300 ? '800~1050 字' : '500~680 字';
       const messages: ChatMessage[] = [
         {
           role: 'system',
-          content:
+          content: guided ? guidedPrompt(targetDuration) :
             '你是 B 站/YouTube 头部 AI 科普教程主理人（秋芝风深度教程）。请把用户输入改写为结构清晰的 3 章节 9 段 16:9 横屏深度教程脚本。' +
             '风格要求：1) 说人话，节奏紧凑有呼吸感，拒绝空洞套话；' +
             '2) 固定 3 个章节 chapters（id 分别为 ch1 / ch2 / ch3，badge 为 "步骤 1" / "步骤 2" / "步骤 3"）；' +
@@ -921,13 +969,14 @@ export class ExplainerService {
             'bumper_2(chapter_bumper, ch2, cardMetric:"步骤 2") -> walkthrough_2(screen_walkthrough, ch2, 含 screenTask 与 calloutBox) -> ' +
             'graph_pitfall(knowledge_graph, ch3, graphLayout:"tree", 含 graphNodes) -> cta(talking_full, ch3)；' +
             '4) screen_walkthrough 必须给出可拍的静音录屏指引 screenTask，以及归一化坐标 calloutBox:{x,y,w,h,label}（0~1 之间）；' +
-            '5) 只输出合法 JSON：{"coverTitle":"封面主标题(<=12字)","coverSubtitle":"副标题(<=16字)","chapters":[{"id":"ch1","badge":"步骤 1","title":"章节名","items":["要点"]}],"segments":[{"id":"hook","role":"hook","chapterId":"ch1","label":"开篇钩子","visualType":"talking_full","narration":"...","callout":"...","cardKind":"metric","cardTitle":"...","cardMetric":"...","cardItems":["..."]}]}',
+          '5) 封面突出一个实操结果，副标题只补充有依据的细节，不重复主标题，没有就留空。' +
+          '只输出合法 JSON：{"coverTitle":"封面主标题(<=12字)","coverSubtitle":"副标题(<=16字)","chapters":[{"id":"ch1","badge":"步骤 1","title":"章节名","items":["要点"]}],"segments":[{"id":"hook","role":"hook","chapterId":"ch1","label":"开篇钩子","visualType":"talking_full","narration":"...","callout":"...","cardKind":"metric","cardTitle":"...","cardMetric":"...","cardItems":["..."]}]}',
         },
         {
           role: 'user',
           content:
             `目标时长：${targetDuration} 秒（总口播约 ${totalWordHint}）\n` +
-            `出镜模式：${mode === 'talking_head' ? '真人出镜+左下角圆形人像画中画+动态图谱/录屏' : '声音克隆配音+动态图谱/录屏'}\n` +
+            (live ? livePrompt : `出镜模式：${mode === 'talking_head' ? '真人出镜+左下角圆形人像画中画+动态图谱/录屏' : '声音克隆配音+动态图谱/录屏'}\n`) +
             `主题：${current.topic}\n` +
             (current.context ? `参考事实：\n${current.context}\n` : '') +
             (current.personalTake ? `作者实测观点（请融入实操或避坑段）：${current.personalTake}\n` : ''),
@@ -935,8 +984,9 @@ export class ExplainerService {
       ];
 
       const { data: parsed, reason } = await this.callJsonDetailed(owner, id, messages);
-      const fallbackChapters = defaultTutorialChapters(current.topic);
-      const fallbackSegs = defaultTutorialSegments(current.topic, current.context || '', mode);
+      const fallbackChapters = defaultTutorialChapters(current.topic, guided);
+      const template = defaultTutorialSegments(current.topic, current.context || '', mode);
+      const fallbackSegs = guided ? guidedDraft(template, current.topic) : template;
 
       if (!parsed || !Array.isArray(parsed.segments) || !parsed.segments.length) {
         if (current.scriptSource === 'ai') {
@@ -945,7 +995,7 @@ export class ExplainerService {
           );
         }
         const merged = this.preserveMediaSlots(current.segments, fallbackSegs);
-        return this.store.save(owner, {
+        return this.saveGeneratedScript(owner, current, {
           ...current,
           mode,
           formatPreset,
@@ -959,9 +1009,24 @@ export class ExplainerService {
       }
 
       const chapters = normalizeChapters(parsed.chapters, fallbackChapters);
-      const generated = normalizeSegments(parsed.segments, fallbackSegs);
+      // 模型只负责脚本，不允许创建已上传录音、出镜或录屏引用。
+      const rows = parsed.segments.filter((r): r is Record<string, unknown> => !!r && typeof r === 'object')
+        .map(r => {
+          const { recordingAsset, recordingDurationSec, recordingHasVideo, avatarModel, avatarGeneratedAt,
+            brollAsset, brollKind, ...script } = r;
+          if (guided && Array.isArray(script.speechBeats) && !cleanStr(script.narration, 400)) {
+            script.narration = script.speechBeats.slice(0, 8).map(b => cleanStr(b?.text, 400)).join('');
+          }
+          return script;
+        }).filter(r => !guided || cleanStr(r.narration, 400));
+      if (guided && !rows.length) throw new BadGatewayException('文字模型未返回可朗读的讲解，请重试');
+      const generated = normalizeSegments(rows, fallbackSegs).map((seg, index) => {
+        if (!guided) return seg;
+        if (seg.visualType === 'info_card') seg.visualType = 'concept_visual';
+        return prepareSpeech(seg, true, undefined, rows[index].speechBeats);
+      });
       const merged = this.preserveMediaSlots(current.segments, generated);
-      return this.store.save(owner, {
+      return this.saveGeneratedScript(owner, current, {
         ...current,
         mode,
         formatPreset,
@@ -970,7 +1035,7 @@ export class ExplainerService {
         themeAccent,
         chapters,
         coverTitle: cleanStr(parsed.coverTitle, 24) || current.coverTitle,
-        coverSubtitle: cleanStr(parsed.coverSubtitle, 32) || current.coverSubtitle,
+        coverSubtitle: typeof parsed.coverSubtitle === 'string' ? cleanStr(parsed.coverSubtitle, 32) : current.coverSubtitle,
         segments: merged,
         scriptSource: 'ai',
       });
@@ -986,13 +1051,14 @@ export class ExplainerService {
           '2) 固定 5 段 id 分别为 hook / value / demo / pitfall / cta；' +
           '3) 必须给出具体的局限与避坑（pitfall），建立工程师实测信任感；' +
           '4) 每段同时给出视觉编排 visualType（talking_head / screen_demo / info_card）与信息卡数据（cardKind: metric/bullets/compare/pitfalls，cardTitle <=18字，cardMetric <=12字，cardItems 2~3条短句）；' +
-          '5) 只输出合法 JSON：{"coverTitle":"封面大字(<=10字)","coverSubtitle":"副标题(<=14字)","segments":[{"id":"hook","role":"hook","label":"3 秒钩子","narration":"口播短句","visualType":"talking_head|info_card","callout":"角标","cardKind":"metric","cardTitle":"标题","cardMetric":"核心指标","cardItems":["要点1","要点2"]}]}',
+          '5) 封面突出一个具体问题或结论，副标题只补充有依据的细节，不重复主标题，没有就留空。' +
+          '只输出合法 JSON：{"coverTitle":"封面大字(<=10字)","coverSubtitle":"副标题(<=14字)","segments":[{"id":"hook","role":"hook","label":"3 秒钩子","narration":"口播短句","visualType":"talking_head|info_card","callout":"角标","cardKind":"metric","cardTitle":"标题","cardMetric":"核心指标","cardItems":["要点1","要点2"]}]}',
       },
       {
         role: 'user',
         content:
           `目标时长：${targetDuration} 秒（总口播约 ${totalWordHint}）\n` +
-          `出镜模式：${mode === 'talking_head' ? '真人露脸口播+切信息卡/演示' : '声音克隆+信息卡/演示'}\n` +
+          (live ? livePrompt : `出镜模式：${mode === 'talking_head' ? '真人露脸口播+切信息卡/演示' : '声音克隆+信息卡/演示'}\n`) +
           `主题：${current.topic}\n` +
           (current.context ? `参考事实：\n${current.context}\n` : '') +
           (current.personalTake ? `作者实测观点（请自然融入 demo 或 pitfall 段）：${current.personalTake}\n` : ''),
@@ -1008,7 +1074,7 @@ export class ExplainerService {
       }
       const fallback = defaultSegments(current.topic, current.context || '', mode);
       const merged = this.preserveMediaSlots(current.segments, fallback);
-      return this.store.save(owner, {
+      return this.saveGeneratedScript(owner, current, {
         ...current,
         mode,
         formatPreset,
@@ -1022,7 +1088,7 @@ export class ExplainerService {
 
     const generated = normalizeSegments(parsed.segments, current.segments);
     const merged = this.preserveMediaSlots(current.segments, generated);
-    return this.store.save(owner, {
+    return this.saveGeneratedScript(owner, current, {
       ...current,
       mode,
       formatPreset,
@@ -1030,7 +1096,7 @@ export class ExplainerService {
       targetDuration,
       themeAccent,
       coverTitle: cleanStr(parsed.coverTitle, 24) || current.coverTitle,
-      coverSubtitle: cleanStr(parsed.coverSubtitle, 32) || current.coverSubtitle,
+      coverSubtitle: typeof parsed.coverSubtitle === 'string' ? cleanStr(parsed.coverSubtitle, 32) : current.coverSubtitle,
       segments: merged,
       scriptSource: 'ai',
     });
@@ -1088,7 +1154,7 @@ export class ExplainerService {
       }
     }
 
-    return this.store.save(owner, {
+    return this.saveGeneratedScript(owner, current, {
       ...current,
       personalTake: take,
       segments: nextSegments,
@@ -1104,6 +1170,9 @@ export class ExplainerService {
         ...seg,
         ...(prev.recordingAsset && { recordingAsset: prev.recordingAsset }),
         ...(prev.recordingHasVideo !== undefined && { recordingHasVideo: prev.recordingHasVideo }),
+        ...(prev.recordingHasVideo && !prev.voiceProvider &&
+          (prev.visualType === 'talking_full' || prev.visualType === 'talking_head') &&
+          { visualType: prev.visualType, pipCamera: false }),
         ...(prev.recordingDurationSec !== undefined && { recordingDurationSec: prev.recordingDurationSec }),
         ...voiceSnapshot(prev),
         ...(prev.avatarModel && { avatarModel: prev.avatarModel }),
@@ -1125,6 +1194,7 @@ export class ExplainerService {
       throw new BadRequestException('请选择要检查的口播段落');
     }
     const target = voiceTarget({
+      presentationStyle: project.presentationStyle,
       voiceId: f.voiceId === undefined ? project.voiceId : cleanStr(f.voiceId, 64),
       builtinVoice: f.builtinVoice === undefined ? project.builtinVoice : cleanStr(f.builtinVoice, 40),
     }, this.models?.endpoint(owner, 'voice'));
@@ -1143,7 +1213,7 @@ export class ExplainerService {
     const f = body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
     const voiceEp = this.models?.endpoint(owner, 'voice');
     const checked = f.expectedVoiceKey !== undefined;
-    if (checked && f.expectedUpdatedAt !== undefined && f.expectedUpdatedAt !== project.updatedAt) {
+    if (f.expectedUpdatedAt !== undefined && f.expectedUpdatedAt !== project.updatedAt) {
       throw new BadRequestException('项目已更新，本段未重配，请刷新后重试');
     }
     if (checked && (f.expectedVoiceKey !== voiceTarget(project, voiceEp).key ||
@@ -1160,6 +1230,7 @@ export class ExplainerService {
       typeof f.speedRatio === 'number' && Number.isFinite(f.speedRatio) && f.speedRatio >= 0.5 && f.speedRatio <= 2.0
         ? f.speedRatio
         : undefined;
+    const guided = project.presentationStyle === 'guided';
     const overwrite = Boolean(f.overwrite);
     const segIdsFilter = Array.isArray(f.segIds)
       ? f.segIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim())
@@ -1223,7 +1294,8 @@ export class ExplainerService {
       if (checked) {
         const current = this.store.get(owner, id);
         const target = voiceTarget(current, this.models?.endpoint(owner, 'voice'));
-        if (project.updatedAt !== current.updatedAt || target.key !== f.expectedVoiceKey || !voiceMismatch(seg, target)) {
+        if (project.updatedAt !== current.updatedAt || target.key !== f.expectedVoiceKey ||
+            (overwrite ? !voiceMismatch(seg, target) : !!seg.recordingAsset)) {
           const item: SynthesizeVoiceItemResult = { segId, status: 'failed', message: '配音设置或段落已变化，请重新检查后再合成' };
           results.push(item);
           await reportStep(seg.label, item);
@@ -1250,6 +1322,7 @@ export class ExplainerService {
         try {
           const localRes = await this.engine.synthesizeExplainerSegmentLocalTts(owner, id, seg.id, {
             narration,
+            ...(guided && { speechBeats: seg.speechBeats }),
             ...(project.voiceId && { voiceId: project.voiceId }),
             ...(project.builtinVoice && { builtinVoice: project.builtinVoice }),
           });
@@ -1261,6 +1334,8 @@ export class ExplainerService {
             voiceProvider: 'local',
             voiceModelKey: voiceTarget(project, undefined).modelKey,
           };
+          delete nextSeg.recordingOutdated;
+          nextSeg.speechCues = guided ? localRes.speechCues : undefined;
           delete nextSeg.voiceSpeedRatio;
           clearAvatarSnapshot(nextSeg);
           updatedSegments[idx] = nextSeg;
@@ -1301,11 +1376,6 @@ export class ExplainerService {
           continue;
         }
         try {
-          const wavBuf =
-            speedRatio !== undefined
-              ? await this.volcengineTts.synthesize(owner, narration, { speedRatio })
-              : await this.volcengineTts.synthesize(owner, narration);
-          const uploaded = await this.engine.uploadExplainerRecording(owner, id, seg.id, wavBuf, 'audio/wav');
           const rawEffectiveSpeed =
             speedRatio ??
             (typeof voiceEp?.speedRatio === 'number' &&
@@ -1314,7 +1384,14 @@ export class ExplainerService {
             voiceEp.speedRatio <= 2.0
               ? voiceEp.speedRatio
               : 1);
-          const effectiveSpeed = Math.round(rawEffectiveSpeed * 100) / 100;
+          const effectiveSpeed = Math.min(guided ? 1.05 : 2, Math.round(rawEffectiveSpeed * 100) / 100);
+          const paced = guided && seg.speechBeats?.length
+            ? await synthesizeBeats(this.volcengineTts, owner, seg.speechBeats, effectiveSpeed) : undefined;
+          const wavBuf = paced?.wav ?? (speedRatio !== undefined
+            ? await this.volcengineTts.synthesize(owner, narration, { speedRatio })
+            : await this.volcengineTts.synthesize(owner, narration));
+          this.assertUnchanged(owner, project);
+          const uploaded = await this.engine.uploadExplainerRecording(owner, id, seg.id, wavBuf, 'audio/wav');
           const nextSeg: ExplainerSegment = {
             ...seg,
             recordingAsset: uploaded.asset,
@@ -1323,6 +1400,8 @@ export class ExplainerService {
             voiceProvider: 'volcengine',
             voiceModelKey: voiceEp ? voiceTarget(project, voiceEp).modelKey : undefined,
             voiceSpeedRatio: effectiveSpeed,
+            speechCues: paced?.speechCues,
+            recordingOutdated: undefined,
           };
           clearAvatarSnapshot(nextSeg);
           updatedSegments[idx] = nextSeg;
@@ -1351,8 +1430,9 @@ export class ExplainerService {
       }
     }
 
+    if (anySuccess) this.assertUnchanged(owner, project);
     const saved = anySuccess
-      ? this.store.save(owner, { ...project, segments: updatedSegments, finalReady: false })
+      ? this.store.save(owner, { ...project, previewAsset: undefined, segments: updatedSegments })
       : project;
 
     if (jobId && batch.finalizeJob) {
@@ -1368,8 +1448,9 @@ export class ExplainerService {
     return { project: saved, results, ...(jobId && { jobId }) };
   }
 
-  async uploadRecording(owner: string, id: string, segId: string, body: Buffer, mime: string) {
+  async uploadRecording(owner: string, id: string, segId: string, body: Buffer, mime: string, fullScreen = false) {
     const project = this.store.get(owner, id);
+    if (fullScreen && !mime.startsWith('video/')) throw new BadRequestException('请上传带原声的视频');
     const seg = project.segments.find((s) => s.id === segId);
     if (!seg) throw new NotFoundException('找不到该口播段落');
     const uploaded = await this.engine.uploadExplainerRecording(owner, id, segId, body, mime);
@@ -1382,13 +1463,20 @@ export class ExplainerService {
         recordingDurationSec: uploaded.durationSec,
         ...(uploaded.hasVideo && s.visualType === 'info_card' ? { visualType: 'talking_head' as const } : {}),
       };
+      delete next.speechCues;
+      delete next.recordingOutdated;
       delete next.voiceProvider;
       delete next.voiceSpeedRatio;
       delete next.voiceModelKey;
       clearAvatarSnapshot(next);
+      if (fullScreen && uploaded.hasVideo) {
+        next.fullScreenRecording = true;
+        next.visualType = project.aspectRatio === '16:9' ? 'talking_full' : 'talking_head';
+        next.pipCamera = false;
+      }
       return next;
     });
-    const saved = this.store.save(owner, { ...project, segments: updatedSegments, finalReady: false });
+    const saved = this.store.save(owner, { ...project, previewAsset: undefined, segments: updatedSegments });
     return { project: saved, uploaded };
   }
 
@@ -1403,13 +1491,16 @@ export class ExplainerService {
             ...s,
             brollAsset: uploaded.asset,
             brollKind: uploaded.kind,
-            ...(s.visualType !== 'screen_walkthrough' && s.visualType !== 'concept_visual'
+            ...(project.productionMode !== 'live' && s.visualType !== 'screen_walkthrough' && s.visualType !== 'concept_visual'
               ? { visualType: 'screen_demo' as const }
               : {}),
           }
         : s,
     );
-    const saved = this.store.save(owner, { ...project, segments: updatedSegments, finalReady: false });
+    const saved = this.store.save(owner, {
+      ...project, previewAsset: undefined, segments: updatedSegments,
+      ...(project.live && { live: invalidateFilm(project.live) }),
+    });
     return { project: saved, uploaded };
   }
 
@@ -1425,6 +1516,8 @@ export class ExplainerService {
         delete rest.recordingAsset;
         delete rest.recordingHasVideo;
         delete rest.recordingDurationSec;
+        delete rest.speechCues;
+        delete rest.recordingOutdated;
         delete rest.voiceProvider;
         delete rest.voiceSpeedRatio;
         delete rest.voiceModelKey;
@@ -1436,7 +1529,7 @@ export class ExplainerService {
       delete rest.brollKind;
       return rest;
     });
-    const saved = this.store.save(owner, { ...project, segments: updatedSegments, finalReady: false });
+    const saved = this.store.save(owner, { ...project, previewAsset: undefined, segments: updatedSegments });
     return { project: saved };
   }
 
@@ -1570,6 +1663,9 @@ export class ExplainerService {
   async generateAvatar(owner: string, id: string, body: unknown): Promise<GenerateAvatarResult> {
     let project = this.store.get(owner, id);
     const f = body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+    if (f.expectedUpdatedAt !== undefined && f.expectedUpdatedAt !== project.updatedAt) {
+      throw new ConflictException('项目已更新，分身未生成，请刷新后重试');
+    }
     const model = normalizeAvatarModel(f.model === undefined ? project.avatarModel ?? 'local_musetalk' : f.model);
     if (!model) throw new BadRequestException('不支持的数字分身模型，请重新选择');
     const useLocal = isLocalAvatarModel(model);
@@ -1738,14 +1834,17 @@ export class ExplainerService {
               audioWav,
               durationSec: sourceDuration ?? 5,
               model,
-              prompt,
+              prompt: project.presentationStyle === 'guided'
+                ? [prompt, guidedAvatarPrompt(seg)].filter(Boolean).join('。') : prompt,
               projectId: id,
               segId: seg.id,
             });
             video = generated.video;
           }
           checkProjectVersion();
-          savedVid = await this.engine.uploadExplainerSegmentAvatarVideo(owner, id, seg.id, video, 'video/mp4');
+          savedVid = await this.engine.uploadExplainerSegmentAvatarVideo(
+            owner, id, seg.id, video, 'video/mp4', useFal && project.presentationStyle === 'guided',
+          );
         }
         checkProjectVersion();
       } catch (err) {
@@ -1791,8 +1890,8 @@ export class ExplainerService {
         avatarModel: model,
         ...(localAvatarOptions && { localAvatarOptions }),
         ...(useFal && prompt && { avatarPrompt: prompt }),
+        previewAsset: undefined,
         segments: updatedSegments,
-        finalReady: false,
       });
       const item: GenerateAvatarItemResult = {
         segId: seg.id,
@@ -1854,26 +1953,6 @@ export class ExplainerService {
     };
   }
 
-  async compose(owner: string, id: string) {
-    const project = this.store.get(owner, id);
-    const job = await this.engine.submitExplainerCompose(owner, id, {
-      title: project.title,
-      coverTitle: project.coverTitle,
-      coverSubtitle: project.coverSubtitle,
-      trimSilence: project.trimSilence,
-      ...(project.formatPreset && { formatPreset: project.formatPreset }),
-      ...(project.aspectRatio && { aspectRatio: project.aspectRatio }),
-      ...(project.themeAccent && { themeAccent: project.themeAccent }),
-      ...(project.chapters && { chapters: project.chapters }),
-      ...(project.voiceId && { voiceId: project.voiceId }),
-      ...(project.builtinVoice && { builtinVoice: project.builtinVoice }),
-      packaging: project.packaging,
-      segments: project.segments.map((s) => this.mapSegmentForEngine(s)),
-    });
-    const saved = this.store.save(owner, { ...project, composeJobId: job.id, finalReady: false });
-    return { project: saved, job };
-  }
-
   getChatCutStatus(): Promise<ChatCutStatus> {
     if (!this.chatcut) {
       return Promise.resolve({
@@ -1886,23 +1965,71 @@ export class ExplainerService {
     return this.chatcut.getStatus();
   }
 
-  async exportPack(owner: string, id: string): Promise<{ project: ExplainerProject; pack: ExplainerPackSummary }> {
-    const project = this.store.get(owner, id);
-    const pack = await this.engine.exportExplainerPack(owner, id, {
+  async uploadCoverSource(owner: string, id: string, body: Buffer, mime: string) {
+    this.store.get(owner, id);
+    await this.engine.uploadExplainerCoverSource(owner, id, body, mime);
+    const project = this.store.save(owner, { ...this.store.get(owner, id), hasCoverSource: true });
+    return { project };
+  }
+
+  /** 预览和成包使用同一份已保存的脚本、样式及素材引用。 */
+  private packPayload(project: ExplainerProject) {
+    return {
       title: project.title,
       topic: project.topic,
       coverTitle: project.coverTitle,
       coverSubtitle: project.coverSubtitle,
+      ...(project.coverDesign && { coverDesign: project.coverDesign }),
       ...(project.personalTake && { personalTake: project.personalTake }),
       ...(project.sourceUrls && { sourceUrls: project.sourceUrls }),
-      trimSilence: project.trimSilence,
+      trimSilence: project.presentationStyle === 'guided' ? false : project.trimSilence,
+      ...(project.presentationStyle && { presentationStyle: project.presentationStyle }),
       ...(project.formatPreset && { formatPreset: project.formatPreset }),
       ...(project.aspectRatio && { aspectRatio: project.aspectRatio }),
       ...(project.themeAccent && { themeAccent: project.themeAccent }),
       ...(project.chapters && { chapters: project.chapters }),
-      segments: project.segments.map((s) => this.mapSegmentForEngine(s)),
+      segments: project.segments.map(s => ({
+        ...this.mapSegmentForEngine(s),
+        ...(project.presentationStyle === 'guided' && {
+          recordingAsset: s.recordingAsset ?? null,
+          brollAsset: s.brollAsset ?? null,
+          ...(s.speechCues?.length && { speechCues: s.speechCues }),
+        }),
+      })),
+    };
+  }
+
+  async generateCovers(owner: string, id: string) {
+    const project = this.store.get(owner, id);
+    const result = await this.engine.generateExplainerCovers(owner, id, this.packPayload(project));
+    this.assertUnchanged(owner, project);
+    return result;
+  }
+
+  async exportPack(owner: string, id: string): Promise<{ project: ExplainerProject; pack: ExplainerPackSummary }> {
+    const project = this.store.get(owner, id);
+    if (project.presentationStyle === 'guided' && project.segments.some(s => s.recordingOutdated)) {
+      throw new BadRequestException('台词或节奏已变化，请先重配对应段落，实录请核对后重新上传');
+    }
+    const source = this.publishes?.list(owner).find(p => p.source.kind === 'explainer' &&
+      p.source.projectId === id && p.explainer?.covers);
+    const selected = source?.explainer;
+    const payload = {
+      ...this.packPayload(project),
+      ...(source && selected?.covers && {
+        coverTitle: selected.cover.coverTitle, coverSubtitle: selected.cover.coverSubtitle,
+        publishCover: {
+          packId: source.id, version: selected.covers.version, template: selected.cover.coverDesign.template,
+        },
+      }),
+    };
+    const pack = await this.engine.exportExplainerPack(owner, id, payload);
+    this.assertUnchanged(owner, project);
+    const saved = this.store.save(owner, {
+      ...project,
+      previewAsset: pack.previewAsset === 'guided_preview.mp4' ? pack.previewAsset : undefined,
+      lastPackExportedAt: new Date().toISOString(),
     });
-    const saved = this.store.save(owner, { ...project, lastPackExportedAt: new Date().toISOString() });
     return { project: saved, pack };
   }
 
@@ -1922,13 +2049,21 @@ export class ExplainerService {
     if (status.state !== 'ready') {
       throw new ServiceUnavailableException(status.message);
     }
+    // 竖屏时间线会自动在 V2 铺演示素材。导入的全屏表演片保留原始 B-roll 文件但不遮住人物。
+    const fullScreen = new Set(project.segments.filter(s => s.fullScreenRecording && s.recordingHasVideo &&
+      s.visualType === 'talking_head').map(s => s.id));
     const result = await this.chatcut.createAndPopulateProject({
       title: project.title,
       topic: project.topic,
-      pack,
+      pack: fullScreen.size ? {
+        ...pack, clips: pack.clips.map(c => fullScreen.has(c.segId) ? { ...c, broll: null } : c),
+      } : pack,
     });
+    if (!result.placedClips) {
+      throw new BadGatewayException('ChatCut 已创建工程，但未能确认素材写入时间线。请检查工程，口播工坊已保留本地素材包。');
+    }
     const saved = this.store.save(owner, {
-      ...project,
+      ...this.store.get(owner, id),
       chatcutProjectId: result.chatcutProjectId,
       chatcutSyncedAt: new Date().toISOString(),
     });
@@ -1947,7 +2082,13 @@ export class ExplainerService {
   }
 
   async openMedia(owner: string, id: string, asset: string, signal: AbortSignal, range?: string) {
-    this.store.get(owner, id);
+    const project = this.store.get(owner, id);
+    if (asset.startsWith('live_') && !ownsLiveAsset(project, asset)) {
+      throw new NotFoundException('真人录制文件不存在或已更新');
+    }
+    if (asset === 'guided_preview.mp4' && project.previewAsset !== asset) {
+      throw new NotFoundException('讲解预览尚未生成或已失效，请重新导出');
+    }
     return this.engine.explainerMedia(owner, id, asset, signal, range);
   }
 }

@@ -1,12 +1,61 @@
 import { AGENT_BASE } from './agent-api';
-import type { RenderTask } from './vlog-api';
+import { LIVE_PROCESS_TIMEOUT_MS } from './explainer-live';
 import { sessionResponse } from './session';
 
 export type ExplainerMode = 'talking_head' | 'voice_clone';
+export type ProductionMode = 'avatar' | 'live';
+export type LiveLayout = 'segments' | 'whole';
+export type LiveOptions = { beauty: boolean; cleanup: boolean; denoise: boolean };
+export interface LiveTake extends LiveOptions {
+  sourceAsset: string;
+  error?: string;
+  asset: string;
+  durationSec: number;
+  transcript: string;
+  removedCount: number;
+  removedSec: number;
+  cues: { text: string; startSec: number; endSec: number }[];
+  matches?: { label: string; startSec: number; endSec: number }[];
+}
+export interface LiveSession {
+  url: string;
+  expiresAt: number;
+  sessionId: string;
+}
+export interface LiveStatus {
+  status: 'waiting' | 'processing' | 'done' | 'error';
+  message?: string;
+  project?: ExplainerProject;
+}
+export type LiveResult = { project: ExplainerProject; warning?: string };
 export type ExplainerDuration = 60 | 90 | 180 | 300;
 export type ExplainerFormatPreset = 'tutorial_16_9' | 'short_9_16';
+export type PresentationStyle = 'guided' | 'classic';
+export type SpeechTone = 'question' | 'explain' | 'action' | 'reaction' | 'emphasis' | 'closing';
+export interface SpeechBeat {
+  text: string;
+  tone: SpeechTone;
+  pauseAfterMs: number;
+}
 export type ExplainerAspectRatio = '16:9' | '9:16';
 export type ExplainerThemeAccent = 'lime' | 'cyan' | 'amber';
+export type CoverTemplate = 'portrait' | 'product' | 'metric';
+export type CoverRatio = '16:9' | '6:7' | '9:16' | '3:4';
+export interface ExplainerCoverDesign {
+  template: CoverTemplate;
+  highlight: string;
+  source: string;
+  focalPoint?: { x: number; y: number };
+  locked: boolean;
+}
+export interface ExplainerCovers {
+  version: string;
+  candidates: {
+    template: CoverTemplate;
+    source: string;
+    assets: Record<CoverRatio, string>;
+  }[];
+}
 export type ExplainerSegmentRole = 'hook' | 'value' | 'demo' | 'pitfall' | 'cta';
 export type ExplainerVisualType =
   | 'talking_full'
@@ -140,6 +189,9 @@ export interface ExplainerSegment {
   role: ExplainerSegmentRole;
   label: string;
   narration: string;
+  speechBeats?: SpeechBeat[];
+  speechCues?: { text: string; startSec: number; endSec: number; tone: string }[];
+  recordingOutdated?: boolean;
   visualType: ExplainerVisualType;
   chapterId?: string;
   pipCamera?: boolean;
@@ -154,6 +206,7 @@ export interface ExplainerSegment {
   calloutBox?: ExplainerCalloutBox;
   recordingAsset?: string;
   recordingHasVideo?: boolean;
+  fullScreenRecording?: boolean;
   recordingDurationSec?: number;
   sourceAudioDurationSec?: number;
   voiceProvider?: ExplainerVoiceProvider;
@@ -169,12 +222,6 @@ export interface ExplainerSourceRef {
   title: string;
   url: string;
   platform: string;
-}
-
-export interface ExplainerPackaging {
-  hardSubtitles: boolean;
-  subtitleStyle: 'plain' | 'highlight';
-  bgmPreset: 'none' | 'tech' | 'warm' | 'tense';
 }
 
 export interface ExplainerPackClip {
@@ -209,6 +256,7 @@ export interface ExplainerPackClip {
 }
 
 export interface ExplainerPackSummary {
+  previewAsset?: string;
   packDir: string;
   zipAsset: string;
   arollAsset: string | null;
@@ -218,6 +266,10 @@ export interface ExplainerPackSummary {
   prompt: string;
   cover6x7Path: string | null;
   cover16x9Path?: string | null;
+  cover9x16Path?: string | null;
+  cover3x4Path?: string | null;
+  coverVersion?: string;
+  coverTemplate?: CoverTemplate;
   aspectRatio?: ExplainerAspectRatio;
   canvasWidth?: number;
   canvasHeight?: number;
@@ -252,6 +304,15 @@ export interface ChatCutSendResult {
 }
 
 export interface ExplainerProject {
+  productionMode?: ProductionMode;
+  live?: {
+    takes: Record<string, LiveTake>;
+    layout: LiveLayout;
+    filmAsset?: string;
+    filmDurationSec?: number;
+  };
+  previewAsset?: string;
+  presentationStyle?: PresentationStyle;
   id: string;
   owner: string;
   title: string;
@@ -276,12 +337,11 @@ export interface ExplainerProject {
   trimSilence: boolean;
   coverTitle: string;
   coverSubtitle: string;
-  packaging: ExplainerPackaging;
+  coverDesign?: ExplainerCoverDesign;
+  hasCoverSource?: boolean;
   chapters?: ExplainerChapter[];
   segments: ExplainerSegment[];
   scriptSource?: 'ai' | 'fallback';
-  composeJobId?: string;
-  finalReady?: boolean;
   chatcutProjectId?: string;
   chatcutSyncedAt?: string;
   lastPackExportedAt?: string;
@@ -331,9 +391,19 @@ function inferBrollMime(file: File): string {
   return BROLL_EXT_MIMES[ext] || 'application/octet-stream';
 }
 
+const livePath = (id: string) => `/${encodeURIComponent(id)}/live`;
+function livePost<T>(path: string, body: object, timeoutMs = LIVE_PROCESS_TIMEOUT_MS) {
+  return request<T>(path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+}
+
 export const explainerApi = {
   list: () => request<ExplainerProject[]>(),
   create: (body: {
+    productionMode?: ProductionMode;
+    presentationStyle?: PresentationStyle;
     title?: string;
     topic: string;
     context?: string;
@@ -351,9 +421,30 @@ export const explainerApi = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(170_000),
     }),
   detail: (id: string) =>
-    request<{ project: ExplainerProject; renderTask: RenderTask | null }>(`/${encodeURIComponent(id)}`),
+    request<{ project: ExplainerProject }>(`/${encodeURIComponent(id)}`),
+  startLivePhone: (id: string, slot: string, options: LiveOptions) =>
+    livePost<LiveSession>(`${livePath(id)}/phone`, { slot, ...options }, 25_000),
+  livePhoneStatus: (id: string, sessionId: string, signal: AbortSignal) =>
+    request<LiveStatus>(`${livePath(id)}/phone/${encodeURIComponent(sessionId)}`, {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(18_000)]),
+    }),
+  closeLivePhone: (id: string, sessionId: string) =>
+    request<void>(`${livePath(id)}/phone/${encodeURIComponent(sessionId)}`, { method: 'DELETE', signal: AbortSignal.timeout(12_000) }),
+  uploadLiveTake: (id: string, slot: string, blob: Blob, options: LiveOptions) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(options)) query.set(key, value ? '1' : '0');
+    return request<LiveResult>(`${livePath(id)}/takes/${encodeURIComponent(slot)}?${query}`, {
+      method: 'PUT', headers: { 'Content-Type': blob instanceof File ? inferBrollMime(blob) : blob.type.split(';')[0] },
+      body: blob, signal: AbortSignal.timeout(LIVE_PROCESS_TIMEOUT_MS),
+    });
+  },
+  reprocessLiveTake: (id: string, slot: string, options: LiveOptions) =>
+    livePost<LiveResult>(`${livePath(id)}/takes/${encodeURIComponent(slot)}/reprocess`, options),
+  renderLiveFilm: (id: string, layout: LiveLayout) =>
+    livePost<LiveResult>(`${livePath(id)}/render`, { layout }),
   update: (id: string, body: Partial<ExplainerProject> & { expectedUpdatedAt?: string }) =>
     request<ExplainerProject>(`/${encodeURIComponent(id)}`, {
       method: 'PUT',
@@ -438,7 +529,7 @@ export const explainerApi = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body ?? {}),
-      signal: AbortSignal.timeout(180_000),
+      signal: AbortSignal.timeout(600_000),
     }),
   avatarStatus: (checkColab = false, signal?: AbortSignal) =>
     request<ExplainerAvatarStatus>(checkColab ? '/avatar/status?checkColab=1' : '/avatar/status',
@@ -511,6 +602,7 @@ export const explainerApi = {
     body?: {
       segIds?: string[];
       model?: ExplainerAvatarModel;
+      expectedUpdatedAt?: string;
       localAvatarOptions?: LocalAvatarOptions;
       colabConfirmed?: boolean;
       scope?: ExplainerAvatarScope;
@@ -531,10 +623,11 @@ export const explainerApi = {
         body?.model === 'local_latentsync' ? 95 * 60_000 : body?.model === 'colab_latentsync' ? 40 * 60_000 : 600_000,
       ),
     }),
-  uploadRecording: (id: string, segId: string, blob: Blob) => {
+  uploadRecording: (id: string, segId: string, blob: Blob, options?: { fullScreen?: boolean }) => {
     const contentType = (blob.type || 'application/octet-stream').split(';', 1)[0].trim();
+    const query = options?.fullScreen ? '?fullScreen=1' : '';
     return request<{ project: ExplainerProject; uploaded: { asset: string; hasVideo: boolean; durationSec: number } }>(
-      `/${encodeURIComponent(id)}/segments/${encodeURIComponent(segId)}/recording`,
+      `/${encodeURIComponent(id)}/segments/${encodeURIComponent(segId)}/recording${query}`,
       {
         method: 'PUT',
         headers: { 'Content-Type': contentType },
@@ -558,22 +651,30 @@ export const explainerApi = {
       `/${encodeURIComponent(id)}/segments/${encodeURIComponent(segId)}/${slot}`,
       { method: 'DELETE' },
     ),
-  compose: (id: string) =>
-    request<{ project: ExplainerProject; job: RenderTask }>(`/${encodeURIComponent(id)}/compose`, {
-      method: 'POST',
-    }),
   chatcutStatus: () => request<ChatCutStatus>('/chatcut/status'),
+  covers: (id: string, signal: AbortSignal) =>
+    request<ExplainerCovers>(`/${encodeURIComponent(id)}/covers`, {
+      method: 'POST',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(95_000)]),
+    }),
+  uploadCoverSource: (id: string, file: File) =>
+    request<{ project: ExplainerProject }>(`/${encodeURIComponent(id)}/cover-source`, {
+      method: 'PUT',
+      headers: { 'Content-Type': inferBrollMime(file) },
+      body: file,
+      signal: AbortSignal.timeout(35_000),
+    }),
   exportPack: (id: string) =>
     request<{ project: ExplainerProject; pack: ExplainerPackSummary }>(`/${encodeURIComponent(id)}/export-pack`, {
       method: 'POST',
-      signal: AbortSignal.timeout(180_000),
+      signal: AbortSignal.timeout(900_000),
     }),
   sendToChatCut: (id: string) =>
     request<{ project: ExplainerProject; pack: ExplainerPackSummary; chatcut: ChatCutSendResult }>(
       `/${encodeURIComponent(id)}/chatcut/send`,
       {
         method: 'POST',
-        signal: AbortSignal.timeout(240_000),
+        signal: AbortSignal.timeout(1_020_000),
       },
     ),
   openInChatCut: (id: string) =>

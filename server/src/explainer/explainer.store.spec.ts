@@ -27,7 +27,6 @@ describe('ExplainerStore 单元测试', () => {
       coverTitle: '封面',
       coverSubtitle: '',
       trimSilence: true,
-      packaging: { hardSubtitles: true, subtitleStyle: 'plain', bgmPreset: 'none' },
       createdAt: now,
       updatedAt: now,
     };

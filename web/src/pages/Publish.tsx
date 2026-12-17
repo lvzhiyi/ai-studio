@@ -1,7 +1,10 @@
 import { Alert } from 'antd';
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState, type DragEvent, type FormEvent } from 'react';
 import { useConfirmAction } from '../components/WorkspaceTheme';
 import { Empty, ErrorBox, Field, Loading, Tabs } from '../components/ui';
+import { explainerApi } from '../explainer-api';
+import { FilePickerButton } from '../components/FilePickerButton';
+import { PublishCover } from './PublishCover';
 import { danceApi } from '../dance-api';
 import { go, href, useAsync, useToast } from '../hooks';
 import {
@@ -110,7 +113,7 @@ export function PublishCenter({ route = [] }: { route?: string[] }) {
         <div>
           <h1>发布中心</h1>
           <div className="muted">
-            统一管理 Vlog 与动作复刻成片、账号矩阵与排期防撞车，按 7 大平台规格导出 ZIP 发布包（仅人工导出与提醒，不存储平台密钥）
+            集中准备口播、Vlog 和动作复刻的封面与发布文案，按平台校验成片、导出发布包并设置排期提醒。
           </div>
         </div>
       </div>
@@ -154,7 +157,7 @@ function PublishQueueView({
   const packs = useAsync(loadPacks, [loadPacks]);
 
   async function handleDelete(pack: PublishPack) {
-    if (!await confirmAction(`删除发布包「${pack.title}」？\n仅删除发布包与衍生适配缓存，源 Vlog/动作复刻作品保留。`)) {
+    if (!await confirmAction(`删除发布包「${pack.title}」？\n${pack.explainer ? '本包上传的成片和编辑内容会被移除，' : ''}原始作品会保留。`)) {
       return;
     }
     setDeletingId(pack.id);
@@ -204,6 +207,7 @@ function PublishQueueView({
           <Field size="sm" label="来源">
             <select value={sourceKind} onChange={(e) => setSourceKind(e.target.value)}>
               <option value="">全部来源</option>
+              <option value="explainer">口播工坊</option>
               <option value="vlog">Vlog</option>
               <option value="dance_clone">动作复刻</option>
             </select>
@@ -285,15 +289,15 @@ function PublishQueueView({
 
                   <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
                     <span className="muted small">
-                      母版资产：{pack.masterAssets.length} 个 · 平台适配：{pack.variants.length} 端
+                      {pack.explainer ? `${pack.explainer.covers ? '已有封面' : '待设计封面'} · ${pack.masterAssets.some(a => a.role === 'master_video') ? '成片已上传' : '待上传成片'}` : `母版资产 ${pack.masterAssets.length} 个`} · {pack.variants.length} 个平台
                     </span>
                     <div className="row wrap">
                       <a className="btn small primary" href={href('publish', 'pack', pack.id)}>
-                        进入适配与排期
+                        进入发布工作台
                       </a>
-                      <a className="btn small" href={publishApi.exportUrl(pack.id)} download>
-                        导出总包 ZIP
-                      </a>
+                      {canExport(pack) && (
+                        <a className="btn small" href={publishApi.exportUrl(pack.id)} download>导出总包 ZIP</a>
+                      )}
                       <button
                         type="button"
                         className="btn small danger"
@@ -318,7 +322,10 @@ function ImportSourceCard({ onCreated }: { onCreated: (pack: PublishPack) => voi
   const toast = useToast();
   const vlogs = useAsync(vlogApi.list, []);
   const danceProjects = useAsync(danceApi.list, []);
-  const [sourceKind, setSourceKind] = useState<'vlog' | 'dance_clone'>('vlog');
+  const [sourceKind, setSourceKind] = useState<'vlog' | 'dance_clone' | 'explainer'>('vlog');
+  const explainers = useAsync(() => sourceKind === 'explainer' ? explainerApi.list() : Promise.resolve([]), [sourceKind]);
+  const [explainerId, setExplainerId] = useState('');
+  const chosenExplainer = explainerId || explainers.data?.[0]?.id;
   const [vlogProjectId, setVlogProjectId] = useState('');
   const [episodeId, setEpisodeId] = useState('');
   const [variantLanguage, setVariantLanguage] = useState<'zh' | 'en'>('zh');
@@ -360,6 +367,10 @@ function ImportSourceCard({ onCreated }: { onCreated: (pack: PublishPack) => voi
       toast('请选择 Vlog 频道和具体故事', 'fail');
       return;
     }
+    if (sourceKind === 'explainer' && !chosenExplainer) {
+      toast('请选择口播项目', 'fail');
+      return;
+    }
     if (sourceKind === 'dance_clone' && !danceProjectId) {
       toast('请选择动作复刻项目', 'fail');
       return;
@@ -368,12 +379,12 @@ function ImportSourceCard({ onCreated }: { onCreated: (pack: PublishPack) => voi
     try {
       const pack = await publishApi.createPack({
         sourceKind,
-        projectId: sourceKind === 'vlog' ? vlogProjectId : danceProjectId,
+        projectId: sourceKind === 'explainer' ? chosenExplainer! : sourceKind === 'vlog' ? vlogProjectId : danceProjectId,
         ...(sourceKind === 'vlog' && { episodeId, variantLanguage }),
         platforms,
-        ...(title.trim() && { title: title.trim() }),
+        ...(sourceKind !== 'explainer' && title.trim() && { title: title.trim() }),
       });
-      toast(`发布包「${pack.title}」已生成`, 'ok');
+      toast(`已打开发布包「${pack.title}」`, 'ok');
       onCreated(pack);
     } catch (err) {
       toast((err as Error).message, 'fail');
@@ -389,6 +400,9 @@ function ImportSourceCard({ onCreated }: { onCreated: (pack: PublishPack) => voi
       <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
         <h2 style={{ margin: 0 }}>从已有作品导入生成发布包</h2>
         <div className="seg" role="tablist" aria-label="来源作品类型">
+          <button type="button" className={sourceKind === 'explainer' ? 'on' : ''} onClick={() => setSourceKind('explainer')}>
+            口播工坊
+          </button>
           <button type="button" className={sourceKind === 'vlog' ? 'on' : ''} onClick={() => setSourceKind('vlog')}>
             Vlog 故事成片
           </button>
@@ -398,7 +412,19 @@ function ImportSourceCard({ onCreated }: { onCreated: (pack: PublishPack) => voi
         </div>
       </div>
 
-      {sourceKind === 'vlog' ? (
+      {sourceKind === 'explainer' ? (
+        <div className="stack tight">
+          <Field size="lg" label="口播项目">
+            <select value={chosenExplainer ?? ''} onChange={e => setExplainerId(e.target.value)}>
+              {explainers.data?.length ? explainers.data.map(p => (
+                <option key={p.id} value={p.id}>{p.title}</option>
+              )) : <option value="">{explainers.loading ? '正在加载…' : '暂无口播项目'}</option>}
+            </select>
+          </Field>
+          {explainers.error && <ErrorBox error={explainers.error} onRetry={explainers.reload} />}
+          <span className="small muted">可先准备封面和文案，稍后上传成片。再次导入会打开原草稿，并补充新勾选的平台。</span>
+        </div>
+      ) : sourceKind === 'vlog' ? (
         <div className="form-row">
           <Field size="md" label="Vlog 频道">
             <select value={vlogProjectId} onChange={(e) => { setVlogProjectId(e.target.value); setEpisodeId(''); }}>
@@ -1017,6 +1043,61 @@ function PublishAccountsView() {
   );
 }
 
+type Stage = 'cover' | 'copy' | 'media' | 'schedule';
+
+function canExport(pack: PublishPack, variants = pack.variants) {
+  return !pack.explainer || variants.every(v => v.validation.passed && !v.transcodeJobId);
+}
+
+function MasterVideoUpload({ replacing, disabledReason, onFile }: {
+  replacing: boolean;
+  disabledReason?: string;
+  onFile: (file: File) => void;
+}) {
+  const toast = useToast();
+  const [dragging, setDragging] = useState(false);
+  const active = dragging && !disabledReason;
+
+  function dragOver(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    const allowed = !disabledReason && e.dataTransfer.types.includes('Files');
+    e.dataTransfer.dropEffect = allowed ? 'copy' : 'none';
+    setDragging(allowed);
+  }
+
+  return (
+    <div
+      className={`publish-video-drop${active ? ' drag-over' : ''}`}
+      onDragEnter={dragOver}
+      onDragOver={dragOver}
+      onDragLeave={e => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false);
+      }}
+      onDrop={e => {
+        e.preventDefault();
+        setDragging(false);
+        if (disabledReason) return;
+        const files = e.dataTransfer.files;
+        if (files.length !== 1) {
+          toast('请一次拖入一个 MP4 文件', 'fail');
+          return;
+        }
+        onFile(files[0]);
+      }}
+    >
+      <FilePickerButton accept="video/mp4,.mp4" className="btn" onFile={onFile}
+        disabled={Boolean(disabledReason)} disabledReason={disabledReason}>
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+          strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M12 16V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4" />
+        </svg>
+        <span>{active ? (replacing ? '松开后确认替换' : '松开上传成片') : (replacing ? '替换最终成片' : '上传最终成片')}</span>
+        <span className="small muted">{disabledReason || '拖入 MP4 或点击选择，最大 1 GB'}</span>
+      </FilePickerButton>
+    </div>
+  );
+}
+
 function PublishPackWorkbench({
   packId,
   specMap,
@@ -1032,6 +1113,68 @@ function PublishPackWorkbench({
   const [addingPlatform, setAddingPlatform] = useState<PublishPlatform | ''>('');
   const [adaptHint, setAdaptHint] = useState('');
   const [adaptingAll, setAdaptingAll] = useState(false);
+  const [stage, setStage] = useState<Stage>('cover');
+  const [working, setWorking] = useState(false);
+  const [editorBusy, setEditorBusy] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const [refreshCover, setRefreshCover] = useState(false);
+  const confirmAction = useConfirmAction();
+  const projectId = pack?.explainer ? pack.source.projectId : undefined;
+  const source = useAsync(() => projectId ? explainerApi.detail(projectId) : Promise.resolve(null), [projectId]);
+  const project = source.data?.project;
+  const busy = working || adaptingAll || editorBusy;
+  const frozen = pack?.status === 'partially_done' || pack?.status === 'completed';
+  const hasTranscoding = Boolean(pack?.variants.some(v => v.transcodeJobId));
+  const uploadDisabledReason = dirty ? '请先保存或撤销修改'
+    : hasTranscoding ? '请等待转码完成' : busy ? '正在处理，请稍候…' : undefined;
+
+  function applyPack(next: PublishPack) {
+    setPack(next);
+    notifyPublishUpdated();
+  }
+
+  async function syncSource() {
+    if (!pack || busy || dirty) return;
+    const replace = refreshCover && !pack.explainer?.cover.coverDesign.locked;
+    if (replace && !await confirmAction('使用口播项目的默认设计重新生成封面？这会替换当前发布包选定的封面。')) return;
+    setWorking(true);
+    try {
+      applyPack(await publishApi.syncSource(pack.id, pack.updatedAt, replace));
+      source.reload();
+      setRefreshCover(false);
+      toast('口播稿已同步，各平台文案已保留', 'ok');
+    } catch (err) {
+      toast((err as Error).message, 'fail');
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  async function uploadVideo(file: File) {
+    if (!pack?.explainer || frozen || uploadDisabledReason) return;
+    if (!file.size || file.size > 1024 ** 3 || !/\.mp4$/i.test(file.name)) {
+      toast('请选择不超过 1 GB 的 MP4 成片', 'fail');
+      return;
+    }
+    setWorking(true);
+    try {
+      if (pack.masterAssets.some(a => a.role === 'master_video') &&
+          !await confirmAction('替换成片会重置各平台的转码结果，保留封面和文案。继续替换？')) return;
+      applyPack(await publishApi.uploadVideo(pack.id, file));
+      toast('已关联成片并重新检查平台规格', 'ok');
+    } catch (err) {
+      toast((err as Error).message, 'fail');
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!dirty && !busy) return;
+    function guard(e: BeforeUnloadEvent) { e.preventDefault(); }
+    window.addEventListener('beforeunload', guard);
+    return () => window.removeEventListener('beforeunload', guard);
+  }, [dirty, busy]);
 
   const loadPack = useCallback(async (silent = false) => {
     if (!silent) {
@@ -1051,15 +1194,24 @@ function PublishPackWorkbench({
 
   useEffect(() => { void loadPack(); }, [loadPack]);
 
-  const hasTranscoding = Boolean(pack?.variants.some((v) => Boolean(v.transcodeJobId)));
   useEffect(() => {
-    if (!hasTranscoding) return;
-    const timer = window.setTimeout(() => { void loadPack(true); }, 3000);
-    return () => window.clearTimeout(timer);
-  }, [hasTranscoding, pack?.updatedAt, loadPack]);
+    if (!hasTranscoding || busy || dirty) return;
+    let ignore = false;
+    async function poll() {
+      try {
+        const next = await publishApi.getPack(packId);
+        if (!ignore) setPack(next);
+      } catch {
+        if (!ignore) timer = window.setTimeout(poll, 5000);
+      }
+    }
+    let timer = window.setTimeout(poll, 3000);
+    return () => { ignore = true; window.clearTimeout(timer); };
+  }, [hasTranscoding, pack, packId, busy, dirty]);
 
   async function handleAdaptAll() {
-    if (!pack || adaptingAll) return;
+    if (!pack || busy || dirty) return;
+    if (!await confirmAction('重新生成所有未锁定平台的文案？已锁定和已发布的文案会保留。')) return;
     setAdaptingAll(true);
     try {
       const res = await publishApi.adaptCopy(pack.id, {
@@ -1069,8 +1221,8 @@ function PublishPackWorkbench({
       setPack(res.pack);
       toast(
         res.source === 'model'
-          ? `AI 已重写 ${res.adaptedPlatforms.length} 个平台文案`
-          : `已按规则兜底生成 ${res.adaptedPlatforms.length} 个平台文案（未配置文字模型）`,
+          ? `已更新 ${res.adaptedPlatforms.length} 个平台文案${res.fallbackPlatforms?.length ? `，其中 ${res.fallbackPlatforms.map(p => PUBLISH_PLATFORM_LABELS[p]).join("、")} 使用规则草稿` : ""}`
+          : `模型不可用，已按规则生成 ${res.adaptedPlatforms.length} 份草稿，请核对`,
         'ok',
       );
     } catch (err) {
@@ -1080,8 +1232,24 @@ function PublishPackWorkbench({
     }
   }
 
+  async function removePlatform(v: PublishPlatformVariant) {
+    if (!pack || busy || dirty) return;
+    if (!await confirmAction(`删除${PUBLISH_PLATFORM_LABELS[v.platform]}版本？这会移除该平台的文案和配置，其他平台与源项目会保留。`)) return;
+    setWorking(true);
+    try {
+      const next = await publishApi.removeVariant(pack.id, v.id, pack.updatedAt);
+      applyPack(next);
+      setActivePlatform(next.variants[0].platform);
+    } catch (err) {
+      toast((err as Error).message, 'fail');
+    } finally {
+      setWorking(false);
+    }
+  }
+
   async function handleAddPlatform(p: PublishPlatform) {
-    if (!pack) return;
+    if (!pack || busy || dirty) return;
+    setWorking(true);
     try {
       const updated = await publishApi.addVariants(pack.id, [p]);
       setPack(updated);
@@ -1090,6 +1258,8 @@ function PublishPackWorkbench({
       toast(`已添加 ${PUBLISH_PLATFORM_LABELS[p]} 适配页签`, 'ok');
     } catch (err) {
       toast((err as Error).message, 'fail');
+    } finally {
+      setWorking(false);
     }
   }
 
@@ -1098,10 +1268,17 @@ function PublishPackWorkbench({
   if (!pack) return <Empty title="找不到发布包"><a className="btn" href={href('publish')}>返回发布队列</a></Empty>;
 
   const masterVideo = pack.masterAssets.find((a) => a.role === 'master_video');
-  const masterCover = pack.masterAssets.find((a) => a.role === 'cover');
+  const explainer = pack.explainer;
+  const panel = explainer ? stage : undefined;
+  const sourceChanged = Boolean(project && project.updatedAt !== pack.source.sourceUpdatedAt);
+  const ready = canExport(pack);
+  const tabs: [Stage, string][] = [
+    ['cover', '封面设计'], ['copy', '发布文案'], ['media', '成片与适配'], ['schedule', '排期与发布'],
+  ];
   const masterAudio = pack.masterAssets.find((a) => a.role === 'audio');
   const packSt = PUBLISH_PACK_STATUS_LABELS[pack.status];
   const currentVariant = pack.variants.find((v) => v.platform === activePlatform) ?? pack.variants[0];
+  const masterCover = pack.masterAssets.find(a => explainer ? a.id === currentVariant?.coverAssetId : a.role === 'cover');
   const missingPlatforms = PUBLISH_PLATFORMS.filter((p) => !pack.variants.some((v) => v.platform === p));
 
   return (
@@ -1115,40 +1292,83 @@ function PublishPackWorkbench({
             <span className={`badge ${packSt.cls}`}>{packSt.text}</span>
           </div>
           <div className="muted small">
-            发布包 ID <code>{pack.id}</code> · 更新于 {fmtIso(pack.updatedAt)}
+            {explainer ? <a href={href('explainer', pack.source.projectId)}>返回口播项目</a> : <code>{pack.id}</code>} · 更新于 {fmtIso(pack.updatedAt)}
           </div>
         </div>
         <div className="form-row">
-          <Field size="md" label="AI 文案适配要求（选填）">
+          {(!panel || panel === 'copy') && <>
+          <Field size="md" label="AI 文案要求（选填）">
             <input
-              maxLength={300}
+              maxLength={200}
               value={adaptHint}
-              placeholder="例如：口吻更口语化、突出萌点"
+              placeholder="例如突出实测结果，语气自然"
               onChange={(e) => setAdaptHint(e.target.value)}
             />
           </Field>
-          <button type="button" className="btn" disabled={adaptingAll} onClick={() => void handleAdaptAll()}>
+          <button type="button" className="btn" disabled={busy || dirty || pack.variants.every(v => v.copyLocked || v.status.startsWith('published_'))} onClick={() => void handleAdaptAll()}>
             {adaptingAll ? '生成全平台文案中…' : 'AI 一键生成全平台文案'}
           </button>
-          <a className="btn primary" href={publishApi.exportUrl(pack.id)} download>
-            导出总包 ZIP
-          </a>
+          </>}
+          {ready && !dirty && !busy
+            ? <a className="btn primary" href={publishApi.exportUrl(pack.id)} download>导出总包 ZIP</a>
+            : <button className="btn primary" type="button" disabled>导出总包 ZIP</button>}
         </div>
       </div>
 
-      <div className="publish-workbench">
+      {explainer && <>
+        <div className="row wrap publish-stages">
+          <div className="tabs" role="group" aria-label="发布准备">
+            {tabs.map(([key, text]) => (
+              <button key={key} type="button" aria-pressed={panel === key} className={`tab${panel === key ? ' on' : ''}`}
+                disabled={busy || dirty} onClick={() => setStage(key)}>{text}</button>
+            ))}
+          </div>
+          <span className="small muted" role="status">
+            {dirty ? '有未保存的修改，请先保存或撤销' : working ? '正在处理，请勿关闭页面…'
+              : `${explainer.covers ? '封面已生成' : '待设计封面'} · ${masterVideo ? '已上传成片' : '待上传成片'} · ${pack.variants.filter(v => canExport(pack, [v])).length}/${pack.variants.length} 个平台可导出`}
+          </span>
+        </div>
+        {sourceChanged && !frozen && (
+          <div className="card row wrap publish-stages">
+            <span>口播项目有更新。同步后保留各平台文案和成片。</span>
+            <div className="row wrap">
+              {!explainer.cover.coverDesign.locked && <label className="check-opt">
+                <input type="checkbox" checked={refreshCover} disabled={dirty || busy}
+                  onChange={e => setRefreshCover(e.target.checked)} />用来源设计重做封面
+              </label>}
+              <button type="button" className="btn small" disabled={dirty || busy} onClick={() => void syncSource()}>同步口播稿</button>
+            </div>
+          </div>
+        )}
+        {panel === 'cover' && (frozen || source.error
+          ? <div className="card stack">
+              <p>{frozen ? '已有平台发布，共用封面与成片已保留。' : '暂时无法读取口播项目，已保存的封面和文案仍可使用。'}</p>
+              {masterCover && <img className="publish-selected" alt="已选发布封面" src={publishApi.assetUrl(pack.id, masterCover.id)} />}
+              {source.error && <button type="button" className="btn" onClick={source.reload}>重新读取口播项目</button>}
+            </div>
+          : project
+            ? <PublishCover pack={pack} project={project} onPack={applyPack} busy={busy}
+                onDirtyChange={setDirty} onBusyChange={setEditorBusy} />
+            : <Loading text="读取口播素材…" />)}
+      </>}
+
+      {panel !== 'cover' && <div className="publish-workbench">
         <aside className="card stack publish-master">
-          <h2 style={{ margin: 0 }}>母版资产</h2>
+          <h2 style={{ margin: 0 }}>{explainer ? '发布素材' : '母版资产'}</h2>
+          {explainer && !frozen && (
+            <MasterVideoUpload replacing={Boolean(masterVideo)} disabledReason={uploadDisabledReason}
+              onFile={file => void uploadVideo(file)} />
+          )}
           {masterVideo ? (
             <video
               controls
               playsInline
               preload="metadata"
               src={publishApi.assetUrl(pack.id, masterVideo.id)}
-              style={{ width: '100%', borderRadius: 8, background: '#000', maxHeight: 420 }}
+              style={{ width: '100%', borderRadius: 8, background: 'var(--surface-2)', maxHeight: 420 }}
             />
           ) : (
-            <div className="media-empty">无母版视频</div>
+            !explainer && <div className="media-empty">无母版视频</div>
           )}
 
           {masterVideo && (
@@ -1182,7 +1402,7 @@ function PublishPackWorkbench({
 
           {masterCover && (
             <div className="stack tight">
-              <strong className="small">母版封面</strong>
+              <strong className="small">{explainer ? `${PUBLISH_PLATFORM_LABELS[currentVariant.platform]}封面 · ${masterCover.ratio}` : '母版封面'}</strong>
               <img
                 src={publishApi.assetUrl(pack.id, masterCover.id)}
                 alt="母版封面"
@@ -1191,15 +1411,15 @@ function PublishPackWorkbench({
             </div>
           )}
 
-          <div className="stack tight">
-            <strong className="small">母版原始文案（只读快照）</strong>
+          <details className="stack tight publish-script" open={!explainer}>
+            <summary className="small">{explainer ? '查看口播稿快照' : '母版原始文案（只读快照）'}</summary>
             <div className="small" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
               {pack.rawMeta.caption || <span className="muted">暂无原始正文</span>}
             </div>
             {pack.rawMeta.hashtags.length > 0 && (
               <div className="muted small">{pack.rawMeta.hashtags.map((t) => `#${t}`).join(' ')}</div>
             )}
-          </div>
+          </details>
         </aside>
 
         <section className="card stack grow" style={{ minWidth: 0 }}>
@@ -1215,18 +1435,21 @@ function PublishPackWorkbench({
                     role="tab"
                     aria-selected={active}
                     className={`tab ${active ? 'on' : ''}`}
+                    disabled={dirty || busy}
                     onClick={() => setActivePlatform(v.platform)}
                   >
                     {PUBLISH_PLATFORM_LABELS[v.platform]}{' '}
-                    <span className={ok ? 'batch-num-ok' : 'batch-num-fail'}>{ok ? '✓' : '!'}</span>
+                    {ok ? <span className="batch-num-ok">✓</span> : masterVideo && <span className="batch-num-fail">!</span>}
                   </button>
                 );
               })}
             </div>
+            <div className="row wrap">
             {missingPlatforms.length > 0 && (
               <div className="row" style={{ gap: 6 }}>
                 <select
                   className="ctrl-sm ctrl-compact"
+                  disabled={dirty || busy}
                   aria-label="添加平台"
                   value={addingPlatform}
                   onChange={(e) => {
@@ -1242,10 +1465,21 @@ function PublishPackWorkbench({
                 </select>
               </div>
             )}
+            {explainer && !frozen && pack.variants.length > 1 && (
+              <button type="button" className="btn small ghost" onClick={() => void removePlatform(currentVariant)}
+                disabled={busy || dirty || Boolean(currentVariant.scheduledAt || currentVariant.transcodeJobId)}>
+                移除当前平台
+              </button>
+            )}
+            </div>
           </div>
 
           {currentVariant ? (
             <VariantEditor
+              stage={panel}
+              onBusyChange={setEditorBusy}
+              onDirtyChange={setDirty}
+              disabled={working || adaptingAll}
               key={currentVariant.id}
               pack={pack}
               variant={currentVariant}
@@ -1259,24 +1493,33 @@ function PublishPackWorkbench({
             <Empty title="暂无平台适配项" />
           )}
         </section>
-      </div>
+      </div>}
     </div>
   );
 }
 
 function VariantEditor({
+  stage,
+  onDirtyChange,
+  onBusyChange,
+  disabled,
   pack,
   variant,
   rule,
   onPackUpdated,
 }: {
   pack: PublishPack;
+  stage?: Stage;
+  onDirtyChange: (dirty: boolean) => void;
+  onBusyChange: (busy: boolean) => void;
+  disabled: boolean;
   variant: PublishPlatformVariant;
   rule?: PlatformSpecRule;
   onPackUpdated: (next: PublishPack) => void;
 }) {
   const toast = useToast();
   const accounts = useAsync(() => publishApi.listAccounts(variant.platform), [variant.platform]);
+  const [copyLocked, setCopyLocked] = useState(Boolean(variant.copyLocked));
   const [title, setTitle] = useState(variant.title);
   const [caption, setCaption] = useState(variant.caption);
   const [tagsText, setTagsText] = useState(variant.hashtags.map((t) => `#${t}`).join(' '));
@@ -1296,7 +1539,8 @@ function VariantEditor({
   );
   const [busy, setBusy] = useState<string | null>(null);
 
-  useEffect(() => {
+  function resetForm() {
+    setCopyLocked(Boolean(variant.copyLocked));
     setTitle(variant.title);
     setCaption(variant.caption);
     setTagsText(variant.hashtags.map((t) => `#${t}`).join(' '));
@@ -1311,7 +1555,23 @@ function VariantEditor({
     setBilibiliTid(String(variant.platformOptions?.bilibiliTid ?? 138));
     setBilibiliCopyright(variant.platformOptions?.bilibiliCopyright ?? 1);
     setPrivacyLevel(variant.platformOptions?.privacyLevel ?? 'public');
-  }, [variant]);
+  }
+  useEffect(resetForm, [variant]);
+
+  const dirty = title !== variant.title || caption !== variant.caption ||
+    tagsText !== variant.hashtags.map(t => `#${t}`).join(' ') || copyLocked !== Boolean(variant.copyLocked) ||
+    accountId !== (variant.accountId ?? '') || scheduledLocal !== toDatetimeLocal(variant.scheduledAt) ||
+    coverTitle !== (variant.coverTitle ?? '') || coverSubtitle !== (variant.coverSubtitle ?? '') ||
+    externalUrl !== (variant.externalUrl ?? '') || aiDeclare !== (variant.platformOptions?.aiGeneratedDeclare ?? true) ||
+    bilibiliTid !== String(variant.platformOptions?.bilibiliTid ?? 138) ||
+    bilibiliCopyright !== (variant.platformOptions?.bilibiliCopyright ?? 1) ||
+    privacyLevel !== (variant.platformOptions?.privacyLevel ?? 'public');
+  useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
+  useEffect(() => onBusyChange(busy !== null), [busy, onBusyChange]);
+  const showCopy = !stage || stage === 'copy';
+  const showMedia = !stage || stage === 'media';
+  const showSchedule = !stage || stage === 'schedule';
+  const published = variant.status.startsWith('published_');
 
   const parsedTags = useMemo(() => parseTags(tagsText), [tagsText]);
   const titleLen = rule ? measureText(title, rule.titleUnit) : Array.from(title).length;
@@ -1330,14 +1590,15 @@ function VariantEditor({
     try {
       const nextScheduledAt = options?.clearSchedule ? null : fromDatetimeLocal(scheduledLocal);
       const updated = await publishApi.updateVariant(pack.id, variant.id, {
+        expectedUpdatedAt: pack.updatedAt,
         accountId: accountId || null,
         scheduledAt: nextScheduledAt,
         ...(options?.ignoreConflicts && { ignoreConflicts: true }),
         title,
         caption,
         hashtags: parsedTags,
-        coverTitle,
-        coverSubtitle,
+        copyLocked,
+        ...(!pack.explainer && { coverTitle, coverSubtitle }),
         externalUrl: externalUrl.trim() || null,
         platformOptions: {
           aiGeneratedDeclare: aiDeclare,
@@ -1430,7 +1691,7 @@ function VariantEditor({
       const res = await publishApi.adaptMedia(pack.id, {
         platform: variant.platform,
         kind,
-        ...(kind === 'cover' && {
+        ...(kind === 'cover' && !pack.explainer && {
           ratio,
           fit,
           ...(coverTitle.trim() && { coverTitle: coverTitle.trim() }),
@@ -1473,11 +1734,11 @@ function VariantEditor({
   const fullCopyText = [caption.trim(), formattedTags].filter(Boolean).join('\n');
 
   return (
-    <div className="stack">
+    <fieldset className="stack publish-fields" disabled={disabled || busy !== null}>
       <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
         <div className="row wrap" style={{ gap: 8 }}>
           <span className={`badge ${vst.cls}`}>{vst.text}</span>
-          <span className="muted small">L1/L2 导出与排期提醒</span>
+          <span className="muted small">手动发布 · 支持排期提醒</span>
           {rule?.creatorStudioUrl && (
             <a className="small" href={rule.creatorStudioUrl} target="_blank" rel="noreferrer">
               打开{PUBLISH_PLATFORM_LABELS[variant.platform]}创作者后台 ↗
@@ -1485,12 +1746,12 @@ function VariantEditor({
           )}
         </div>
         <div className="row wrap">
-          <button type="button" className="btn small" disabled={busy !== null} onClick={() => void adaptCopyCurrent()}>
+          {showCopy && <button type="button" className="btn small" disabled={dirty || copyLocked || published || busy !== null} onClick={() => void adaptCopyCurrent()}>
             {busy === 'copy' ? '重写中…' : 'AI 按当前平台重写'}
-          </button>
-          <a className="btn small" href={publishApi.exportUrl(pack.id, variant.platform)} download>
-            导出本平台 ZIP
-          </a>
+          </button>}
+          {!dirty && !busy && !disabled && canExport(pack, [variant]) && (
+            <a className="btn small" href={publishApi.exportUrl(pack.id, variant.platform)} download>导出本平台 ZIP</a>
+          )}
         </div>
       </div>
 
@@ -1498,9 +1759,9 @@ function VariantEditor({
 
       {variant.validation.errors.length > 0 && (
         <Alert
-          type="error"
+          type={stage === 'copy' ? 'info' : 'error'}
           showIcon
-          title="存在阻断规则项（保存后将实时重算）"
+          title={stage === 'copy' ? '可先编辑文案，导出前请完成以下事项' : '导出前请完成以下事项'}
           description={variant.validation.errors.join('；')}
         />
       )}
@@ -1516,9 +1777,10 @@ function VariantEditor({
         <Alert type="success" showIcon title={`已符合 ${PUBLISH_PLATFORM_LABELS[variant.platform]} 文案与基础规格要求`} />
       )}
 
+      {showSchedule && (
       <div className="card stack tight" style={{ background: 'var(--surface-2)' }}>
         <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
-          <strong className="small">账号绑定与定时排期（防撞车提醒）</strong>
+          <strong className="small">账号绑定与排期提醒</strong>
           <a className="small" href={href('publish', 'accounts')}>管理矩阵账号 →</a>
         </div>
         <div className="form-row">
@@ -1566,10 +1828,12 @@ function VariantEditor({
           />
         )}
       </div>
+      )}
 
+      {showMedia && (
       <div className="card stack tight" style={{ background: 'var(--surface-2)' }}>
         <strong className="small">媒体与封面适配（推荐封面 {rule?.recommendedCoverRatio ?? variant.expectedCoverRatio}）</strong>
-        <div className="form-row">
+        {!pack.explainer && <div className="form-row">
           <Field size="md" label="封面比例">
             <select value={ratio} onChange={(e) => setRatio(e.target.value as PublishCoverRatio)}>
               {(Object.keys(COVER_RATIO_LABELS) as PublishCoverRatio[]).map((r) => (
@@ -1589,15 +1853,15 @@ function VariantEditor({
           <Field size="sm" label="封面角标（选填）">
             <input maxLength={40} value={coverSubtitle} onChange={(e) => setCoverSubtitle(e.target.value)} />
           </Field>
-        </div>
+        </div>}
         <div className="row wrap">
-          <button type="button" className="btn small" disabled={busy !== null} onClick={() => void adaptMedia('cover')}>
+          {!pack.explainer && <button type="button" className="btn small" disabled={busy !== null} onClick={() => void adaptMedia('cover')}>
             {busy === 'cover' ? '生成封面中…' : '生成 / 重裁平台封面'}
-          </button>
+          </button>}
           <button
             type="button"
             className="btn small"
-            disabled={busy !== null || Boolean(variant.transcodeJobId)}
+            disabled={busy !== null || !videoAsset || Boolean(variant.transcodeJobId) || published}
             onClick={() => void adaptMedia('video')}
           >
             {variant.transcodeJobId ? '转码进行中…' : busy === 'video' ? '提交转码中…' : '生成规格转码视频'}
@@ -1626,8 +1890,14 @@ function VariantEditor({
           </div>
         )}
       </div>
+      )}
 
+      {showCopy && (
       <div className="stack tight">
+        <label className="check-opt">
+          <input type="checkbox" checked={copyLocked} onChange={e => setCopyLocked(e.target.checked)} />
+          锁定本平台文案，AI 重写时保留
+        </label>
         <Field
           size="lg"
           label="作品标题"
@@ -1653,7 +1923,7 @@ function VariantEditor({
             ? `已填 ${parsedTags.length} / 最多 ${rule.maxHashtags} 个（建议 ${rule.recommendedHashtags[0]}–${rule.recommendedHashtags[1]} 个）`
             : `${parsedTags.length} 个`}
         >
-          <input value={tagsText} placeholder="#日常 #萌宠" onChange={(e) => setTagsText(e.target.value)} />
+          <input value={tagsText} placeholder="#主题 #关键词" onChange={(e) => setTagsText(e.target.value)} />
         </Field>
 
         <div className="form-row">
@@ -1685,19 +1955,28 @@ function VariantEditor({
           )}
         </div>
       </div>
+      )}
 
+      {(showCopy || showSchedule || dirty) && (
       <div className="row wrap">
         <button type="button" className="btn primary" disabled={busy !== null} onClick={() => void saveVariant()}>
           {busy === 'save' ? '保存中…' : '保存当前平台改动'}
         </button>
+        {dirty && <button className="btn" type="button" onClick={resetForm}>撤销修改</button>}
+        {showCopy && <>
         <button type="button" className="btn" onClick={() => void copyText(title, '标题')}>
           复制标题
         </button>
         <button type="button" className="btn" onClick={() => void copyText(fullCopyText, '正文与标签')}>
           复制正文 + 标签
         </button>
+        <button type="button" className="btn" onClick={() => void copyText(caption, '正文')}>复制正文</button>
+        <button type="button" className="btn" onClick={() => void copyText(formattedTags, '标签')}>复制标签</button>
+        </>}
       </div>
+      )}
 
+      {showSchedule && (
       <div className="card stack tight" style={{ background: 'var(--surface-2)' }}>
         <strong className="small">手动发布回填确认</strong>
         <div className="form-row">
@@ -1714,12 +1993,13 @@ function VariantEditor({
               取消已发布标记
             </button>
           ) : (
-            <button type="button" className="btn primary" disabled={busy !== null} onClick={() => void handleConfirmManual()}>
+            <button type="button" className="btn primary" disabled={busy !== null || !canExport(pack, [variant])} onClick={() => void handleConfirmManual()}>
               {busy === 'confirm' ? '确认中…' : '确认已手动发布'}
             </button>
           )}
         </div>
       </div>
-    </div>
+      )}
+    </fieldset>
   );
 }

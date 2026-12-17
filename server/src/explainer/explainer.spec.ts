@@ -1,4 +1,6 @@
-import { BadRequestException } from '@nestjs/common';
+import { pcm16MonoToWav } from './guided-audio';
+import type { PublishPackStore } from '../publish/publish-pack.store';
+import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -56,6 +58,7 @@ describe('ExplainerModule 口播工坊', () => {
     avatarVideo?: Partial<Pick<AvatarVideoService, 'status' | 'generate'>>;
     colab?: Pick<ColabAvatarService, 'status' | 'generate'>;
     models?: ModelSettings;
+    publishes?: PublishPackStore;
   }) {
     const store = new ExplainerStore();
     const mockPack: ExplainerPackSummary = {
@@ -109,9 +112,9 @@ describe('ExplainerModule 口播工坊', () => {
         durationSec: 3.5,
         provider: 'local' as const,
       })),
-      submitExplainerCompose: jest.fn(async () => ({ id: 'job-123', status: 'queued', stage: null, progress: null })),
       exportExplainerPack: jest.fn(async () => mockPack),
-      previewStatus: jest.fn(async () => ({ id: 'job-123', status: 'succeeded', stage: '口播合片', progress: [3, 3] })),
+      generateExplainerCovers: jest.fn(async () => ({ version: 'a'.repeat(32), candidates: [] })),
+      uploadExplainerCoverSource: jest.fn(async () => ({ asset: 'cover_source.png' })),
       deleteExplainerWorkspace: jest.fn(async () => undefined),
       uploadExplainerAvatarPortrait: jest.fn(async () => ({ asset: 'avatar_portrait.png', width: 1280, height: 720 })),
       setExplainerAvatarFromCharacter: jest.fn(async (_scope: string, _id: string, charId: string) => ({
@@ -201,6 +204,7 @@ describe('ExplainerModule 口播工坊', () => {
       avatarVideo,
       options?.colab as ColabAvatarService | undefined,
       options?.models,
+      options?.publishes,
     );
     const controller = new ExplainerController(service);
     return { store, engine, chatcut, volcengineTts, avatarVideo, service, controller, mockPack };
@@ -309,14 +313,9 @@ describe('ExplainerModule 口播工坊', () => {
     const afterDel = await controller.deleteMedia(reqA, created.id, 'demo', 'broll');
     expect(afterDel.project.segments[1].brollAsset).toBeUndefined();
 
-    // 提交合成并在 detail 同步完成态
-    const composed = await controller.compose(reqA, created.id);
-    expect(composed.job.id).toBe('job-123');
-    expect(engine.submitExplainerCompose).toHaveBeenCalledTimes(1);
-
+    // 详情查询
     const detail = await controller.detail(reqA, created.id);
-    expect(detail.renderTask?.status).toBe('succeeded');
-    expect(detail.project.finalReady).toBe(true);
+    expect(detail.project.id).toBe(created.id);
 
     // 更新和删除
     const updated = controller.update(reqA, created.id, { trimSilence: false, mode: 'voice_clone' });
@@ -403,7 +402,7 @@ describe('ExplainerModule 口播工坊', () => {
     );
     expect(brollRes.project.segments[4].visualType).toBe('screen_walkthrough');
 
-    // 更新段落并透传 compose / exportPack
+    // 更新段落并透传 exportPack
     const updated = controller.update(req, created.id, {
       themeAccent: 'amber',
       segments: created.segments.map((s) =>
@@ -412,18 +411,6 @@ describe('ExplainerModule 口播工坊', () => {
     });
     expect(updated.themeAccent).toBe('amber');
     expect(updated.segments).toHaveLength(9);
-
-    await controller.compose(req, created.id);
-    expect(engine.submitExplainerCompose).toHaveBeenCalledWith(
-      'local',
-      created.id,
-      expect.objectContaining({
-        formatPreset: 'tutorial_16_9',
-        aspectRatio: '16:9',
-        themeAccent: 'amber',
-        chapters: expect.any(Array),
-      }),
-    );
 
     await controller.exportPack(req, created.id);
     expect(engine.exportExplainerPack).toHaveBeenCalledWith(
@@ -586,6 +573,138 @@ describe('ExplainerModule 口播工坊', () => {
     expect(allLogs).not.toContain('tok-v3');
   });
 
+  test('封面设计限定来源为本项目合法段落，焦点和模板不可越界，上传状态不能伪造', async () => {
+    const req = {} as StudioRequest;
+    const { controller } = createHarness();
+    const design = { template: 'metric', source: 'recording:hook', highlight: '3 步', locked: false };
+    const input = { topic: '口播测试', autoGenerate: false };
+    await expect(controller.create(req, { ...input, coverDesign: { ...design, template: 'custom' } }))
+      .rejects.toThrow(BadRequestException);
+    const project = await controller.create(req, { ...input, hasCoverSource: true });
+    expect(project.coverSubtitle).toEqual('');
+    expect(project.hasCoverSource).toBeUndefined();
+    const id = project.id;
+    for (const coverDesign of [
+      null, [], {}, { ...design, path: '../any' }, { ...design, locked: 'true' }, { ...design, highlight: 'a'.repeat(25) },
+      ...['../portrait', 'broll:unknown', 'recording:../demo', 'upload:hook', 'portrait.png', 1].map(source => ({ ...design, source })),
+      ...[null, {}, { x: 1.1, y: 0 }, { x: 1, y: -1 }, { x: NaN, y: 1 }, { x: 1, y: '1' },
+        { x: 0, y: 1, z: 2 }].map(focalPoint => ({ ...design, focalPoint })),
+    ]) {
+      expect(() => controller.update(req, id, { coverDesign })).toThrow(BadRequestException);
+    }
+    for (const source of ['auto', 'portrait', 'upload', 'broll:demo', 'recording:hook']) {
+      const coverDesign = { ...design, source, focalPoint: { x: 0, y: 1 } };
+      const saved = controller.update(req, id, { coverDesign, hasCoverSource: true });
+      expect(saved.coverDesign).toEqual(coverDesign);
+      expect(saved.hasCoverSource).toBeUndefined();
+    }
+    const trimmed = controller.update(req, id, { segments: project.segments.slice(1) });
+    expect(trimmed.coverDesign).toEqual({ ...design, source: 'auto' });
+  });
+
+  test.each(['short_9_16', 'tutorial_16_9'])('%s 重写脚本尊重封面锁定，解锁后允许模型留空副标题', async formatPreset => {
+    const req = {} as StudioRequest;
+    const streamText = jest.fn(async function* () {
+      yield JSON.stringify({ coverTitle: '生成标题', coverSubtitle: '', segments: [{ id: 'hook', narration: '新稿' }] });
+    });
+    const { controller } = createHarness({ llm: { streamText } });
+    const coverDesign = { template: 'portrait', source: 'recording:hook', highlight: '定稿', locked: true };
+    const copy = { coverTitle: '定稿', coverSubtitle: '手填', coverDesign };
+    const project = await controller.create(req, { topic: '脚本重写', formatPreset, ...copy });
+    expect(project).toMatchObject(copy);
+    expect(project.segments[0].narration).toBe('新稿');
+    controller.update(req, project.id, { coverDesign: { ...coverDesign, locked: false } });
+    const updated = await controller.generateScript(req, project.id, {});
+    expect(updated).toMatchObject({ coverTitle: '生成标题', coverSubtitle: '' });
+    expect(streamText).toHaveBeenCalledTimes(2);
+  });
+
+  test('脚本重写不能静默替换已锁定的来源段，解锁后可恢复自动选图', async () => {
+    const req = {} as StudioRequest;
+    const streamText = jest.fn(async function* () {
+      yield JSON.stringify({ segments: [{ id: 'hook', narration: '新稿' }] });
+    });
+    const { controller } = createHarness({ llm: { streamText } });
+    const coverDesign = { template: 'product', source: 'broll:demo', highlight: '', locked: true };
+    const project = await controller.create(req, { topic: '来源段落', coverDesign, autoGenerate: false });
+    await expect(controller.generateScript(req, project.id, {})).rejects.toThrow(ConflictException);
+    expect((await controller.detail(req, project.id)).project).toEqual(project);
+    controller.update(req, project.id, { coverDesign: { ...coverDesign, locked: false } });
+    const updated = await controller.generateScript(req, project.id, {});
+    expect(updated.coverDesign?.source).toBe('auto');
+  });
+
+  test('精剪导出复用当前账号同项目发布包的已选封面版本', async () => {
+    const list = jest.fn();
+    const { controller, engine } = createHarness({ publishes: { list } as unknown as PublishPackStore });
+    const req = {} as StudioRequest;
+    const { id } = await controller.create(req, { topic: '测试同步', autoGenerate: false });
+    const selected = {
+      cover: { coverTitle: '定稿标题', coverSubtitle: '定稿副标题', coverDesign: { template: 'metric' } },
+      covers: { version: 'b'.repeat(32) },
+    };
+    list.mockReturnValue([
+      { id: 'other', source: { kind: 'explainer', projectId: 'other' }, explainer: selected },
+      { id: 'chosen', source: { kind: 'explainer', projectId: id }, explainer: selected },
+    ]);
+    await controller.exportPack(req, id);
+    expect(list).toHaveBeenCalledWith('local');
+    expect(engine.exportExplainerPack).toHaveBeenCalledWith('local', id, expect.objectContaining({
+      coverTitle: '定稿标题', coverSubtitle: '定稿副标题',
+      publishCover: { packId: 'chosen', version: 'b'.repeat(32), template: 'metric' },
+    }));
+  });
+
+  test('封面预览与导出共享已保存数据，上传仅更新本账号底图状态，异步导出保护新编辑', async () => {
+    const req = {} as StudioRequest;
+    const { controller, engine, mockPack } = createHarness({ chatcut: {} });
+    const { id } = await controller.create(req, { topic: '上传底图', autoGenerate: false });
+    const upload = { body: Buffer.from('image'), headers: { 'content-type': 'image/png' } } as StudioRequest;
+    const outsider = { ...upload, studioUser: 'other' } as StudioRequest;
+    expect(() => controller.uploadCoverSource({ headers: {} } as StudioRequest, id)).toThrow(BadRequestException);
+    await expect(controller.uploadCoverSource(outsider, id)).rejects.toThrow(NotFoundException);
+    await expect(controller.generateCovers(outsider, id)).rejects.toThrow(NotFoundException);
+    expect(engine.uploadExplainerCoverSource).not.toHaveBeenCalled();
+    expect(engine.generateExplainerCovers).not.toHaveBeenCalled();
+    const coverDesign = { template: 'product', source: 'upload', highlight: '主图', locked: true };
+    jest.mocked(engine.uploadExplainerCoverSource).mockImplementationOnce(async () => {
+      controller.update(req, id, { coverTitle: '新主图', coverDesign });
+      return { asset: 'cover_source.png' };
+    });
+    const { project } = await controller.uploadCoverSource(upload, id);
+    expect(project).toMatchObject({ coverTitle: '新主图', coverDesign, hasCoverSource: true });
+    expect(engine.uploadExplainerCoverSource).toHaveBeenCalledWith('local', id, upload.body, 'image/png');
+    const result = await controller.generateCovers(req, id);
+    expect(result.version).toEqual('a'.repeat(32));
+    expect((await controller.detail(req, id)).project).toEqual(project);
+    const payload = jest.mocked(engine.generateExplainerCovers).mock.calls[0][2];
+    expect(payload).toMatchObject({ coverDesign, coverTitle: project.coverTitle, themeAccent: project.themeAccent });
+    await controller.sendToChatCut(req, id);
+    expect(engine.exportExplainerPack).toHaveBeenCalledWith('local', id, payload);
+    jest.mocked(engine.exportExplainerPack).mockImplementationOnce(async () => {
+      controller.update(req, id, { coverTitle: '导出时的新标题' });
+      return mockPack;
+    });
+    await expect(controller.exportPack(req, id)).rejects.toThrow(ConflictException);
+    expect((await controller.detail(req, id)).project.coverTitle).toBe('导出时的新标题');
+  });
+
+  test('未铺入任何片段时保留讲解预览，不将空工程标记为已同步', async () => {
+    const { controller, mockPack } = createHarness({ chatcut: {
+      createAndPopulateProject: async () => ({
+        chatcutProjectId: 'empty-project', importedCount: 2, placedClips: 0,
+        markersAdded: 1, captionsImported: true, warnings: ['铺轨失败'],
+      }),
+    } });
+    const req = {} as StudioRequest;
+    const { id } = await controller.create(req, { topic: '空工程', formatPreset: 'tutorial_16_9', autoGenerate: false });
+    mockPack.previewAsset = 'guided_preview.mp4';
+    await expect(controller.sendToChatCut(req, id)).rejects.toThrow('时间线');
+    const { project } = await controller.detail(req, id);
+    expect(project.chatcutSyncedAt).toBeUndefined();
+    expect(project.previewAsset).toBe('guided_preview.mp4');
+  });
+
   test('路线 A 素材包导出、ChatCut Desktop 状态与一键同步、以及新媒体资产下载路由', async () => {
     const emptyPackHarness = createHarness({
       engine: {
@@ -652,8 +771,11 @@ describe('ExplainerModule 口播工坊', () => {
     const opened = await harness.controller.openInChatCut(req, proj.id);
     expect(opened).toEqual({ opened: true, projectId: 'cc-proj-1' });
 
-    // 验证新下载媒体路由：chatcut_pack.zip、aroll_merged.mp4 与 cover_16_9.png
-    for (const asset of ['chatcut_pack.zip', 'aroll_merged.mp4', 'cover_16_9.png'] as const) {
+    const version = 'b'.repeat(32);
+    for (const asset of [
+      'chatcut_pack.zip', 'aroll_merged.mp4', 'cover.png', 'cover_6_7.png', 'cover_16_9.png', 'cover_3_4.png',
+      'cover_source.png', `cover_${version}_product_3_4.png`, `cover_${version}_portrait_9_16.png`, `cover_${version}_metric_16_9.png`,
+    ]) {
       const headers = new Map<string, string>();
       let statusCode = 200;
       const chunks: Buffer[] = [];
@@ -678,6 +800,13 @@ describe('ExplainerModule 口播工坊', () => {
       expect(statusCode).toBe(200);
       expect(headers.get('content-disposition')).toBeTruthy();
       expect(Buffer.concat(chunks).toString('utf8')).toBe(`asset:${asset}`);
+    }
+    for (const asset of [
+      '../cover_source.png', 'cover_b_product_3_4.png', `cover_${version}_custom_3_4.png`,
+      `cover_${version}_product_4_3.png`, `cover_${version}_portrait_6_7.png.bak`,
+    ]) {
+      await expect(harness.controller.media(req, {} as import('express').Response, proj.id, asset))
+        .rejects.toThrow(NotFoundException);
     }
   });
 
@@ -822,6 +951,12 @@ describe('ExplainerModule 口播工坊', () => {
       scope: 'key_presenter',
     });
     expect(generateMock).toHaveBeenCalledTimes(3);
+    expect(generateMock).toHaveBeenCalledWith('local', expect.objectContaining({
+      segId: 'hook', prompt: expect.stringContaining('挑眉'),
+    }));
+    expect(engine.uploadExplainerSegmentAvatarVideo).toHaveBeenCalledWith(
+      'local', proj.id, 'hook', Buffer.from('mp4:hook'), 'video/mp4', true,
+    );
     expect(keyRes.results.filter((r) => r.status === 'ok').map((r) => r.segId)).toEqual(['hook', 'agenda', 'cta']);
     expect(keyRes.project.segments.find((s) => s.id === 'hook')).toMatchObject({
       recordingAsset: 'seg_hook_rec.mp4',
@@ -905,7 +1040,8 @@ describe('ExplainerModule 口播工坊', () => {
     expect(localGen.results.filter((r) => r.status === 'ok').map((r) => r.segId)).toEqual(['hook', 'agenda', 'cta']);
     expect(localGen.project.avatarModel).toBe('local_musetalk');
     expect(localGen.project.segments.find((s) => s.id === 'hook')?.avatarModel).toBe('local_musetalk');
-    const defaults = { enhance: true, shortenPauses: true, tempo: 1 };
+    // 新建横屏教程默认保护讲解停顿，旧版参数另外验证。
+    const defaults = { enhance: true, shortenPauses: false, tempo: 1 };
     expect(engine.generateExplainerSegmentLocalAvatar).toHaveBeenCalledWith('local', proj2.id, 'hook', defaults);
     expect(localGen.project.localAvatarOptions).toEqual(defaults);
     expect(localGen.project.segments[0].localAvatarOptions).toEqual(defaults);
@@ -939,16 +1075,11 @@ describe('ExplainerModule 口播工坊', () => {
     expect(edited.segments[0].sourceAudioDurationSec).toBeUndefined();
     expect(edited.segments[3].localAvatarOptions).toBeUndefined();
     expect((await controller.generateScript(req, id, {})).segments[0].localAvatarOptions).toEqual(original);
-    await controller.compose(req, id);
     await controller.exportPack(req, id);
-    for (const segments of [
-      jest.mocked(engine.submitExplainerCompose).mock.calls[0][2].segments,
-      jest.mocked(engine.exportExplainerPack).mock.calls[0][2].segments,
-    ]) {
-      expect(segments.filter(s => s.localPausesShortened).map(s => s.id)).toEqual(['hook']);
-      expect(segments[1]).not.toHaveProperty('localPausesShortened');
-      expect(segments[0]).not.toHaveProperty('localAvatarOptions');
-    }
+    const segments = jest.mocked(engine.exportExplainerPack).mock.calls[0][2].segments;
+    expect(segments.filter(s => s.localPausesShortened).map(s => s.id)).toEqual(['hook']);
+    expect(segments[1]).not.toHaveProperty('localPausesShortened');
+    expect(segments[0]).not.toHaveProperty('localAvatarOptions');
     await controller.generateAvatar(req, id, { segIds: ['value'], overwrite: true });
     expect(engine.generateExplainerSegmentLocalAvatar).toHaveBeenLastCalledWith('local', id, 'value', original);
     expect(engine.explainerMedia).toHaveBeenLastCalledWith('local', id, 'seg_value_rec.wav', expect.anything());
@@ -1157,7 +1288,7 @@ describe('ExplainerModule 口播工坊', () => {
     expect(results).toEqual([expect.objectContaining({ status: 'ok', model })]);
     expect(project.segments[0]).toMatchObject({ recordingAsset: 'seg_hook_rec.mp4', avatarModel: model });
     expect(colab.generate).toHaveBeenCalledWith('local', Buffer.from('asset:avatar_base.mp4'), Buffer.from('asset:seg_hook_rec.wav'));
-    expect(engine.uploadExplainerSegmentAvatarVideo).toHaveBeenCalledWith('local', id, 'hook', Buffer.from('silent-mp4'), 'video/mp4');
+    expect(engine.uploadExplainerSegmentAvatarVideo).toHaveBeenCalledWith('local', id, 'hook', Buffer.from('silent-mp4'), 'video/mp4', false);
     expect((await controller.generateAvatar(req, id, input)).results[0].status).toBe('skipped');
     const local = await controller.generateAvatar(req, id, { model: 'local_musetalk', segIds: ['hook'], overwrite: true });
     expect(local.project.segments[0].avatarModel).toBe('local_musetalk');
@@ -1235,6 +1366,103 @@ describe('ExplainerModule 口播工坊', () => {
     const { id } = await harness.controller.create(req, { topic: '生成前配音检查', autoGenerate: false });
     return { ...harness, req, id, models, profile, synthesize };
   }
+
+  test('自动讲解从脚本到云端分句、时间轴配音、导出预览，改词后阻止旧声音复用', async () => {
+    const { models, req } = await voiceCheckHarness();
+    const source = [
+      { text: '你猜是哪一个？', tone: 'question', pauseAfterMs: 1300 },
+      { text: '就是右边这个。', tone: 'reaction', pauseAfterMs: 580 },
+    ];
+    const streamText = jest.fn(async function* () {
+      yield JSON.stringify({ segments: [{ id: 'hook', role: 'hook', visualType: 'talking_full',
+        speechBeats: source, recordingAsset: 'seg_hook_rec.mp4', recordingHasVideo: true }] });
+    });
+    const synthesize = jest.fn(async () => pcm16MonoToWav(Buffer.alloc(48000, 1)));
+    const { controller, mockPack, engine, service } = createHarness({ models, llm: { streamText }, volcengineTts: { synthesize } });
+    const project = await controller.create(req, { topic: '猜图', formatPreset: 'tutorial_16_9' });
+    expect(JSON.stringify(streamText.mock.calls)).toContain('禁止虚构');
+    expect(project).toMatchObject({ presentationStyle: 'guided', trimSilence: false, localAvatarOptions: { shortenPauses: false, tempo: 1 } });
+    expect(project.segments[0].recordingAsset).toBeUndefined();
+    expect(project.segments[0].speechBeats).toEqual(source);
+    const { id } = project;
+    const segIds = ['hook'];
+    const check = controller.checkVoice(req, id, { segIds });
+    expect(check.speedRatio).toBe(1.05);
+    const voice = await controller.synthesizeVoice(req, id, {
+      segIds, expectedVoiceKey: check.key, expectedUpdatedAt: project.updatedAt, overwrite: false,
+    });
+    expect(voice.results[0].status).toBe('ok');
+    expect(synthesize).toHaveBeenCalledTimes(2);
+    const seg = voice.project.segments[0];
+    expect(seg.speechCues?.[1]).toMatchObject({ startSec: 2.3, endSec: 3.3, tone: 'reaction' });
+    expect(seg.voiceSpeedRatio).toBe(1.05);
+    expect(controller.checkVoice(req, id, { segIds }).mismatches).toEqual([]);
+    const saved = controller.update(req, id, { segments: [{ ...seg, speechCues: [] }], trimSilence: true });
+    expect(saved.segments[0].speechCues).toEqual(seg.speechCues);
+    expect(saved.trimSilence).toBe(false);
+    mockPack.previewAsset = 'guided_preview.mp4';
+    expect((await controller.exportPack(req, id)).project.previewAsset).toBe('guided_preview.mp4');
+    expect(engine.exportExplainerPack).toHaveBeenCalledWith('local', id, expect.objectContaining({
+      presentationStyle: 'guided', segments: [expect.objectContaining({ speechCues: seg.speechCues, brollAsset: null })],
+    }));
+    const edit = controller.update(req, id, { segments: [{ ...seg, narration: '换一个问题？' }] });
+    expect(edit.previewAsset).toBeUndefined();
+    await expect(service.openMedia('local', id, 'guided_preview.mp4', new AbortController().signal)).rejects.toThrow('已失效');
+    expect(edit.segments[0].recordingOutdated).toBe(true);
+    expect(edit.segments[0].speechCues).toBeUndefined();
+    expect(controller.checkVoice(req, id, { segIds }).mismatches[0].reason).toContain('台词');
+    await expect(controller.exportPack(req, id)).rejects.toThrow('重配');
+    await expect(controller.generateAvatar(req, id, { expectedUpdatedAt: 'old' })).rejects.toThrow('已更新');
+    const fixed = await controller.synthesizeVoice(req, id, {
+      segIds, overwrite: true, expectedVoiceKey: check.key, expectedUpdatedAt: edit.updatedAt,
+    });
+    expect(fixed.project.segments[0].recordingOutdated).toBeUndefined();
+    controller.update(req, id, { segments: [{ ...fixed.project.segments[0], visualType: 'concept_visual', pipCamera: true }] });
+    const upload = await controller.uploadRecording(
+      { ...req, headers: { 'content-type': 'video/mp4' }, body: Buffer.from('mock') } as unknown as StudioRequest, id, 'hook', '1');
+    expect(upload.project.segments[0]).toMatchObject({ visualType: 'talking_full', pipCamera: false, fullScreenRecording: true });
+    expect(upload.project.segments[0].speechCues).toBeUndefined();
+    expect(upload.project.segments[0].voiceProvider).toBeUndefined();
+    expect(controller.checkVoice(req, id, { segIds }).mismatches).toEqual([]);
+  });
+
+  test('原声出镜视频在竖屏时间线不被原演示素材遮挡', async () => {
+    const { controller, chatcut, mockPack } = createHarness({ chatcut: {} });
+    const req = {} as StudioRequest;
+    const { id } = await controller.create(req, { topic: '原声短片', formatPreset: 'short_9_16', autoGenerate: false });
+    const video = { headers: { 'content-type': 'video/mp4' }, body: Buffer.from('mock') } as unknown as StudioRequest;
+    const audio = { ...video, headers: { 'content-type': 'audio/wav' } } as unknown as StudioRequest;
+    await expect(controller.uploadRecording(audio, id, 'hook', '1')).rejects.toThrow('带原声');
+    const imported = await controller.uploadRecording(video, id, 'hook', '1');
+    expect(imported.project.segments[0].visualType).toBe('talking_head');
+    controller.update(req, id, { segments: imported.project.segments });
+    mockPack.clips[0].broll = { kind: 'image', fileName: 'hook.png', relPath: 'broll/hook.png', absPath: '/tmp/hook.png' };
+    const result = await controller.sendToChatCut(req, id);
+    expect(chatcut?.createAndPopulateProject).toHaveBeenCalledWith(expect.objectContaining({
+      pack: expect.objectContaining({ clips: [expect.objectContaining({ broll: null })] }),
+    }));
+    expect(result.pack.clips[0].broll?.fileName).toBe('hook.png');
+  });
+
+  test('经典横屏不动原节奏，切换后本地合成使用分句，竖屏不启用横屏预览', async () => {
+    const req = {} as StudioRequest;
+    const { controller, engine } = createHarness();
+    const classic = await controller.create(req, {
+      topic: '保留旧稿', presentationStyle: 'classic', formatPreset: 'tutorial_16_9', autoGenerate: false,
+    });
+    expect(classic.trimSilence).toBe(true);
+    expect(classic.segments[0].speechBeats).toBeUndefined();
+    const guided = controller.update(req, classic.id, { presentationStyle: 'guided' });
+    const segIds = ['hook'];
+    const result = await controller.synthesizeVoice(req, classic.id, { segIds });
+    expect(engine.synthesizeExplainerSegmentLocalTts).toHaveBeenCalledWith('local', classic.id, 'hook',
+      expect.objectContaining({ speechBeats: guided.segments[0].speechBeats }));
+    expect(result.project.segments[0].recordingAsset).toBeDefined();
+    expect(controller.checkVoice(req, classic.id, { segIds }).mismatches[0].reason).toContain('缺少讲解节奏');
+    const vertical = controller.update(req, classic.id, { formatPreset: 'short_9_16' });
+    expect(vertical.presentationStyle).toBe('classic');
+    expect(vertical.segments[0].speechBeats).toBeUndefined();
+  });
 
   test('分身生成前只重配目标中来源或语速不符的段落，保留匹配的视频和手录音频', async () => {
     const { req, id, controller, store, engine, synthesize } = await voiceCheckHarness();

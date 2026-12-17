@@ -1,6 +1,7 @@
-import { BadGatewayException, BadRequestException, ConflictException, Logger, NotFoundException } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, ConflictException, Logger, NotFoundException, PayloadTooLargeException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createServer } from 'node:http';
+import { Readable } from 'node:stream';
 import { EngineError, EngineStoryboard } from './engine-port';
 import { StudioEngineAdapter } from './studio-engine.adapter';
 
@@ -33,6 +34,70 @@ describe('StudioEngineAdapter', () => {
 
   afterEach(() => {
     warn.mockRestore();
+  });
+
+  describe('发布中心最终成片上传', () => {
+    const pack = '4915dbc9-3228-4f83-9d69-d10615d92296';
+    const id = 'bfe5e2d8-691b-4204-a853-4fd62cdbe577';
+    const input = () => Readable.from([Buffer.from('abc'), Buffer.from('def')]);
+    const probe = {
+      relPath: `_publish/${pack}/${id}.mp4`, kind: 'video', sizeBytes: 6,
+      width: 160, height: 90, durationSec: 1, hasAudio: false,
+    };
+
+    it('按原顺序转发视频分块，并限制成片返回路径', async () => {
+      const parts: string[] = [];
+      fetchMock.mockImplementationOnce(async (url, init) => {
+        expect(url).toBe(`http://engine.test/api/media/master-video/${pack}/${id}`);
+        expect(init).toMatchObject({
+          method: 'PUT', duplex: 'half', redirect: 'error',
+          headers: { 'content-type': 'video/mp4', 'content-length': '6' },
+        });
+        for await (const part of init!.body as AsyncIterable<Uint8Array>) parts.push(Buffer.from(part).toString());
+        return json(probe, 201);
+      });
+      const engine = adapter();
+      await expect(engine.uploadPublishVideo(pack, id, input(), 6)).resolves.toEqual(probe);
+      expect(parts).toEqual(['abc', 'def']);
+      fetchMock.mockResolvedValueOnce(json({ ...probe, relPath: '../secret' }));
+      await expect(engine.uploadPublishVideo(pack, id, input())).rejects.toBeInstanceOf(BadGatewayException);
+    });
+
+    it('不向引擎发送非法路径、空文件或超过 1 GiB 的成片', async () => {
+      const engine = adapter();
+      await expect(engine.uploadPublishVideo('../', id, input())).rejects.toBeInstanceOf(BadRequestException);
+      await expect(engine.uploadPublishVideo(pack, '../', input())).rejects.toBeInstanceOf(BadRequestException);
+      await expect(engine.uploadPublishVideo(pack, id, input(), 0)).rejects.toBeInstanceOf(BadRequestException);
+      await expect(engine.uploadPublishVideo(pack, id, input(), 1024 ** 3 + 1)).rejects.toBeInstanceOf(PayloadTooLargeException);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('删除成片只允许传入合法的发布包 ID 和视频 ID，失败不透露引擎细节', async () => {
+      const engine = adapter();
+      await expect(engine.deletePublishVideo('../', id)).rejects.toBeInstanceOf(BadRequestException);
+      await expect(engine.deletePublishVideo(pack, 'master.mp4')).rejects.toBeInstanceOf(BadRequestException);
+      expect(fetchMock).not.toHaveBeenCalled();
+      fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+      await expect(engine.deletePublishVideo(pack, id)).resolves.toBeUndefined();
+      expect(fetchMock).toHaveBeenCalledWith(`http://engine.test/api/media/master-video/${pack}/${id}`,
+        expect.objectContaining({ method: 'DELETE', redirect: 'error' }));
+      fetchMock.mockResolvedValueOnce(json({ error: marker }, 500));
+      await expect(engine.deletePublishVideo(pack, id)).rejects.toThrow('成片清理失败');
+      fetchMock.mockRejectedValueOnce(new Error(marker));
+      await expect(engine.deletePublishVideo(pack, id)).rejects.toThrow('成片清理服务暂不可用');
+    });
+
+    it('保留可恢复的上传错误信息，隐藏内部错误', async () => {
+      const engine = adapter();
+      for (const [status, error] of [
+        [400, '请上传有效的 MP4'], [404, '重启引擎'], [409, '标识已存在'], [413, '1 GiB'], [500, '保存失败'],
+      ] as const) {
+        fetchMock.mockResolvedValueOnce(json({ error: status === 400 ? error : marker }, status));
+        await expect(engine.uploadPublishVideo(pack, id, input())).rejects.toThrow(error);
+      }
+      fetchMock.mockRejectedValueOnce(new Error(marker));
+      await expect(engine.uploadPublishVideo(pack, id, input())).rejects.toThrow('上传中断');
+    });
   });
 
   it('本机分身只发送选定参数并返回原始配音时长', async () => {
@@ -301,8 +366,6 @@ describe('StudioEngineAdapter', () => {
       fetchMock.mockResolvedValueOnce(json({ asset: 'rec.wav', hasVideo: false, durationSec: 1.5 }));
       await expect(eng.uploadExplainerRecording('local', 'p1', 's1', buf, 'audio/wav')).resolves.toMatchObject({ asset: 'rec.wav' });
 
-      fetchMock.mockResolvedValueOnce(json({}, 409));
-      await expect(eng.uploadExplainerRecording('local', 'p1', 's1', buf, 'audio/wav')).rejects.toBeInstanceOf(ConflictException);
       fetchMock.mockResolvedValueOnce(new Response('not-json', { status: 404 }));
       await expect(eng.uploadExplainerRecording('local', 'p1', 's1', buf, 'audio/wav')).rejects.toBeInstanceOf(BadGatewayException);
       fetchMock.mockResolvedValueOnce(json({ error: '格式坏了' }, 400));
@@ -315,8 +378,6 @@ describe('StudioEngineAdapter', () => {
       // broll
       fetchMock.mockResolvedValueOnce(json({ asset: 'b.png', kind: 'image' }));
       await expect(eng.uploadExplainerBroll('local', 'p1', 's1', buf, 'image/png')).resolves.toEqual({ asset: 'b.png', kind: 'image' });
-      fetchMock.mockResolvedValueOnce(json({}, 409));
-      await expect(eng.uploadExplainerBroll('local', 'p1', 's1', buf, 'image/png')).rejects.toBeInstanceOf(ConflictException);
       fetchMock.mockResolvedValueOnce(new Response('', { status: 404 }));
       await expect(eng.uploadExplainerBroll('local', 'p1', 's1', buf, 'image/png')).rejects.toBeInstanceOf(BadGatewayException);
       fetchMock.mockResolvedValueOnce(json({ error: '素材超限' }, 400));
@@ -327,8 +388,6 @@ describe('StudioEngineAdapter', () => {
       // avatar portrait
       fetchMock.mockResolvedValueOnce(json({ asset: 'p.png', width: 512, height: 512 }));
       await expect(eng.uploadExplainerAvatarPortrait('local', 'p1', buf, 'image/png')).resolves.toMatchObject({ width: 512 });
-      fetchMock.mockResolvedValueOnce(json({}, 409));
-      await expect(eng.uploadExplainerAvatarPortrait('local', 'p1', buf, 'image/png')).rejects.toBeInstanceOf(ConflictException);
       fetchMock.mockResolvedValueOnce(new Response('', { status: 404 }));
       await expect(eng.uploadExplainerAvatarPortrait('local', 'p1', buf, 'image/png')).rejects.toBeInstanceOf(BadGatewayException);
       fetchMock.mockResolvedValueOnce(json({}, 400));
@@ -339,8 +398,10 @@ describe('StudioEngineAdapter', () => {
       // segment avatar video
       fetchMock.mockResolvedValueOnce(json({ asset: 'v.mp4', hasVideo: true, durationSec: 3 }));
       await expect(eng.uploadExplainerSegmentAvatarVideo('local', 'p1', 's1', buf)).resolves.toMatchObject({ hasVideo: true });
-      fetchMock.mockResolvedValueOnce(json({}, 409));
-      await expect(eng.uploadExplainerSegmentAvatarVideo('local', 'p1', 's1', buf)).rejects.toBeInstanceOf(ConflictException);
+      expect(fetchMock.mock.calls.at(-1)?.[0]).toMatch(/avatar-video$/);
+      fetchMock.mockResolvedValueOnce(json({ asset: 'v.mp4', hasVideo: true, durationSec: 3 }));
+      await eng.uploadExplainerSegmentAvatarVideo('local', 'p1', 's1', buf, 'video/mp4', true);
+      expect(fetchMock.mock.calls.at(-1)?.[0]).toMatch(/avatar-video\?preserveVoice=1$/);
       fetchMock.mockResolvedValueOnce(new Response('', { status: 404 }));
       await expect(eng.uploadExplainerSegmentAvatarVideo('local', 'p1', 's1', buf)).rejects.toBeInstanceOf(BadGatewayException);
       fetchMock.mockResolvedValueOnce(json({ error: '视频损坏' }, 400));
@@ -352,8 +413,6 @@ describe('StudioEngineAdapter', () => {
       fetchMock.mockResolvedValueOnce(json({ asset: 'base.mp4', durationSec: 5, width: 720, height: 1280, portraitAsset: null }));
       await expect(eng.uploadExplainerAvatarBaseVideo('local', 'p1', buf, 'video/mp4', true)).resolves.toMatchObject({ asset: 'base.mp4' });
       expect(String(fetchMock.mock.calls.at(-1)?.[0])).toContain('?saveDefault=1');
-      fetchMock.mockResolvedValueOnce(json({}, 409));
-      await expect(eng.uploadExplainerAvatarBaseVideo('local', 'p1', buf, 'video/mp4', false)).rejects.toBeInstanceOf(ConflictException);
       fetchMock.mockResolvedValueOnce(new Response('', { status: 404 }));
       await expect(eng.uploadExplainerAvatarBaseVideo('local', 'p1', buf, 'video/mp4')).rejects.toBeInstanceOf(BadGatewayException);
       fetchMock.mockResolvedValueOnce(json({ error: '底片无脸' }, 400));
@@ -366,22 +425,16 @@ describe('StudioEngineAdapter', () => {
       await expect(eng.deleteExplainerSegmentMedia('local', 'p1', 's1', 'broll')).resolves.toEqual({ deleted: true });
       fetchMock.mockResolvedValueOnce(json({}, 404));
       await expect(eng.deleteExplainerSegmentMedia('local', 'p1', 's1', 'recording')).resolves.toEqual({ deleted: true });
-      fetchMock.mockResolvedValueOnce(json({}, 409));
-      await expect(eng.deleteExplainerSegmentMedia('local', 'p1', 's1', 'recording')).rejects.toBeInstanceOf(ConflictException);
       fetchMock.mockResolvedValueOnce(json({}, 500));
       await expect(eng.deleteExplainerSegmentMedia('local', 'p1', 's1', 'recording')).rejects.toBeInstanceOf(EngineError);
 
       fetchMock.mockResolvedValueOnce(json({}, 404));
       await expect(eng.deleteExplainerAvatarPortrait('local', 'p1')).resolves.toEqual({ deleted: true });
-      fetchMock.mockResolvedValueOnce(json({}, 409));
-      await expect(eng.deleteExplainerAvatarPortrait('local', 'p1')).rejects.toBeInstanceOf(ConflictException);
       fetchMock.mockResolvedValueOnce(json({}, 500));
       await expect(eng.deleteExplainerAvatarPortrait('local', 'p1')).rejects.toBeInstanceOf(EngineError);
 
       fetchMock.mockResolvedValueOnce(json({}, 404));
       await expect(eng.deleteExplainerAvatarBaseVideo('local', 'p1')).resolves.toEqual({ deleted: true });
-      fetchMock.mockResolvedValueOnce(json({}, 409));
-      await expect(eng.deleteExplainerAvatarBaseVideo('local', 'p1')).rejects.toBeInstanceOf(ConflictException);
       fetchMock.mockResolvedValueOnce(json({}, 500));
       await expect(eng.deleteExplainerAvatarBaseVideo('local', 'p1')).rejects.toBeInstanceOf(EngineError);
 
@@ -397,8 +450,6 @@ describe('StudioEngineAdapter', () => {
       const eng = adapter();
       fetchMock.mockResolvedValueOnce(json({ asset: 'a.wav', hasVideo: false, durationSec: 2.1, provider: 'local' }));
       await expect(eng.synthesizeExplainerSegmentLocalTts('local', 'p1', 's1', { narration: '你好' })).resolves.toMatchObject({ provider: 'local' });
-      fetchMock.mockResolvedValueOnce(json({}, 409));
-      await expect(eng.synthesizeExplainerSegmentLocalTts('local', 'p1', 's1', { narration: '你好' })).rejects.toBeInstanceOf(ConflictException);
       fetchMock.mockResolvedValueOnce(new Response('', { status: 404 }));
       await expect(eng.synthesizeExplainerSegmentLocalTts('local', 'p1', 's1', { narration: '你好' })).rejects.toBeInstanceOf(BadGatewayException);
       fetchMock.mockResolvedValueOnce(json({ error: '音色不存在' }, 404));
@@ -410,8 +461,6 @@ describe('StudioEngineAdapter', () => {
 
       fetchMock.mockResolvedValueOnce(json({ asset: 'c.png', characterId: 'c1', width: 512, height: 512 }));
       await expect(eng.setExplainerAvatarFromCharacter('local', 'p1', 'c1')).resolves.toMatchObject({ characterId: 'c1' });
-      fetchMock.mockResolvedValueOnce(json({}, 409));
-      await expect(eng.setExplainerAvatarFromCharacter('local', 'p1', 'c1')).rejects.toBeInstanceOf(ConflictException);
       fetchMock.mockResolvedValueOnce(json({}, 404));
       await expect(eng.setExplainerAvatarFromCharacter('local', 'p1', 'c1')).rejects.toBeInstanceOf(NotFoundException);
       fetchMock.mockResolvedValueOnce(json({}, 400));
@@ -428,8 +477,6 @@ describe('StudioEngineAdapter', () => {
 
       fetchMock.mockResolvedValueOnce(json({ portraitAsset: 'p.png', baseVideoAsset: null, baseVideoDurationSec: null }));
       await expect(eng.applyExplainerDefaultAvatar('local', 'p1')).resolves.toMatchObject({ portraitAsset: 'p.png' });
-      fetchMock.mockResolvedValueOnce(json({}, 409));
-      await expect(eng.applyExplainerDefaultAvatar('local', 'p1')).rejects.toBeInstanceOf(ConflictException);
       fetchMock.mockResolvedValueOnce(json({}, 400));
       await expect(eng.applyExplainerDefaultAvatar('local', 'p1')).rejects.toBeInstanceOf(BadRequestException);
       fetchMock.mockResolvedValueOnce(json({}, 500));
@@ -447,8 +494,6 @@ describe('StudioEngineAdapter', () => {
 
       // localAvatarResult branches
       const avatarOpts = { enhance: true, shortenPauses: true, tempo: 1 };
-      fetchMock.mockResolvedValueOnce(json({}, 409));
-      await expect(eng.generateExplainerSegmentLocalAvatar('local', 'p1', 's1', avatarOpts)).rejects.toBeInstanceOf(ConflictException);
       fetchMock.mockResolvedValueOnce(new Response('', { status: 404 }));
       await expect(eng.generateExplainerSegmentLocalAvatar('local', 'p1', 's1', avatarOpts)).rejects.toBeInstanceOf(BadGatewayException);
       fetchMock.mockResolvedValueOnce(json({ error: '缺少底片' }, 404));
@@ -461,32 +506,55 @@ describe('StudioEngineAdapter', () => {
       await expect(eng.generateExplainerSegmentLocalAvatar('local', 'p1', 's1', avatarOpts)).rejects.toBeInstanceOf(BadGatewayException);
     });
 
-    it('口播合片、素材包、流式读取、媒体适配与发布文件接口', async () => {
+    it('封面上传只接受引擎约定的底图文件，候选生成使用已保存的封面设计', async () => {
       const eng = adapter();
-      const composePayload = {
-        title: 't', coverTitle: 'ct', coverSubtitle: 'cs', trimSilence: true,
-        packaging: { hardSubtitles: true, subtitleStyle: 'clean', bgmPreset: 'none' },
-        segments: [{ id: 's1', role: 'hook', label: '开场', narration: 'hi', visualType: 'avatar' }],
-      };
-      fetchMock.mockResolvedValueOnce(json({ id: 'j1', status: 'queued' }));
-      await expect(eng.submitExplainerCompose('local', 'p1', composePayload)).resolves.toMatchObject({ id: 'j1' });
+      const buf = Buffer.from('image');
+      const upload = () => eng.uploadExplainerCoverSource('local', 'p1', buf, 'image/webp');
+      fetchMock.mockResolvedValueOnce(json({ asset: 'cover_source.png' }));
+      await expect(upload()).resolves.toEqual({ asset: 'cover_source.png' });
+      expect(fetchMock).toHaveBeenCalledWith('http://engine.test/api/explainer/local/p1/cover-source', expect.objectContaining({
+        method: 'PUT', headers: { 'content-type': 'image/webp' }, body: new Uint8Array(buf),
+      }));
+      fetchMock.mockResolvedValueOnce(json({ asset: 'somewhere.png' }));
+      await expect(upload()).rejects.toThrow('返回格式不正确');
+      fetchMock.mockResolvedValueOnce(new Response('not-json'));
+      await expect(upload()).rejects.toThrow('返回格式不正确');
+      fetchMock.mockResolvedValueOnce(json({ error: '底图无效' }, 400));
+      await expect(upload()).rejects.toThrow('底图无效');
       fetchMock.mockResolvedValueOnce(json({}, 409));
-      await expect(eng.submitExplainerCompose('local', 'p1', composePayload)).rejects.toBeInstanceOf(ConflictException);
-      fetchMock.mockResolvedValueOnce(json({}, 404));
-      await expect(eng.submitExplainerCompose('local', 'p1', composePayload)).rejects.toBeInstanceOf(BadGatewayException);
-      fetchMock.mockResolvedValueOnce(json({ error: '缺音频' }, 400));
-      await expect(eng.submitExplainerCompose('local', 'p1', composePayload)).rejects.toThrow('缺音频');
+      await expect(upload()).rejects.toBeInstanceOf(ConflictException);
       fetchMock.mockResolvedValueOnce(json({}, 500));
-      await expect(eng.submitExplainerCompose('local', 'p1', composePayload)).rejects.toBeInstanceOf(EngineError);
+      await expect(upload()).rejects.toBeInstanceOf(BadGatewayException);
 
+      const payload = {
+        title: '主标题', topic: '话题', coverTitle: '标题', coverSubtitle: '', trimSilence: true, segments: [],
+        coverDesign: { template: 'product' as const, highlight: '', source: 'upload', locked: true },
+      };
+      const generate = () => eng.generateExplainerCovers('local', 'p1', payload);
+      const expected = { version: 'f'.repeat(32), candidates: [] };
+      fetchMock.mockResolvedValueOnce(json(expected));
+      await expect(generate()).resolves.toEqual(expected);
+      expect(fetchMock).toHaveBeenLastCalledWith('http://engine.test/api/explainer/local/p1/covers', expect.objectContaining({
+        method: 'POST', body: JSON.stringify(payload),
+      }));
+      fetchMock.mockResolvedValueOnce(json({ error: '请选择底图' }, 400));
+      await expect(generate()).rejects.toThrow('请选择底图');
+      fetchMock.mockResolvedValueOnce(json({}, 409));
+      await expect(generate()).rejects.toBeInstanceOf(ConflictException);
+      fetchMock.mockResolvedValueOnce(json({}, 404));
+      await expect(generate()).rejects.toThrow('HTTP 404');
+      fetchMock.mockResolvedValueOnce(new Response('not-json'));
+      await expect(generate()).rejects.toThrow('返回格式不正确');
+    });
+
+    it('口播素材包、流式读取、媒体适配与发布文件接口', async () => {
+      const eng = adapter();
       const packPayload = {
         title: 't', topic: 'tp', coverTitle: 'ct', coverSubtitle: 'cs', trimSilence: false,
-        segments: composePayload.segments,
+        segments: [{ id: 's1', role: 'hook', label: '开场', narration: 'hi', visualType: 'avatar' }],
       };
       fetchMock.mockResolvedValueOnce(json({ packDir: '/tmp/p', assetCount: 2 }));
       await expect(eng.exportExplainerPack('local', 'p1', packPayload)).resolves.toMatchObject({ assetCount: 2 });
-      fetchMock.mockResolvedValueOnce(json({}, 409));
-      await expect(eng.exportExplainerPack('local', 'p1', packPayload)).rejects.toBeInstanceOf(ConflictException);
       fetchMock.mockResolvedValueOnce(json({}, 404));
       await expect(eng.exportExplainerPack('local', 'p1', packPayload)).rejects.toBeInstanceOf(BadGatewayException);
       fetchMock.mockResolvedValueOnce(json({}, 400));
@@ -495,13 +563,13 @@ describe('StudioEngineAdapter', () => {
       await expect(eng.exportExplainerPack('local', 'p1', packPayload)).rejects.toBeInstanceOf(EngineError);
 
       fetchMock.mockResolvedValueOnce(json({}, 206));
-      await expect(eng.explainerMedia('local', 'p1', 'final.mp4', signal, 'bytes=0-1')).resolves.toHaveProperty('status', 206);
+      await expect(eng.explainerMedia('local', 'p1', 'aroll_merged.mp4', signal, 'bytes=0-1')).resolves.toHaveProperty('status', 206);
       fetchMock.mockResolvedValueOnce(json({}, 404));
-      await expect(eng.explainerMedia('local', 'p1', 'final.mp4', signal)).rejects.toBeInstanceOf(NotFoundException);
+      await expect(eng.explainerMedia('local', 'p1', 'aroll_merged.mp4', signal)).rejects.toBeInstanceOf(NotFoundException);
       fetchMock.mockResolvedValueOnce(json({}, 500));
-      await expect(eng.explainerMedia('local', 'p1', 'final.mp4', signal)).rejects.toBeInstanceOf(BadGatewayException);
+      await expect(eng.explainerMedia('local', 'p1', 'aroll_merged.mp4', signal)).rejects.toBeInstanceOf(BadGatewayException);
       fetchMock.mockRejectedValueOnce(new Error('net'));
-      await expect(eng.explainerMedia('local', 'p1', 'final.mp4', signal)).rejects.toBeInstanceOf(BadGatewayException);
+      await expect(eng.explainerMedia('local', 'p1', 'aroll_merged.mp4', signal)).rejects.toBeInstanceOf(BadGatewayException);
 
       // media probe / check / adapt / transcode / bundle / publishFile
       fetchMock.mockResolvedValueOnce(json({ sizeBytes: 100 }));

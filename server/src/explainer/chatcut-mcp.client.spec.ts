@@ -204,8 +204,13 @@ rl.on('line', (line) => {
     const calloutPng = join(dir, 'callout_04.png');
     const sfxWav = join(dir, 'sfx_track.wav');
     const cover16x9 = join(dir, 'cover_16_9.png');
+    const cover9x16 = join(dir, 'cover.png');
+    const cover3x4 = join(dir, 'cover_3_4.png');
 
-    for (const f of [agendaClip, agendaMg, graphAudio, graphMg, walkClip, walkScreen, navPng, calloutPng, sfxWav, cover16x9]) {
+    for (const f of [
+      agendaClip, agendaMg, graphAudio, graphMg, walkClip, walkScreen, navPng, calloutPng, sfxWav,
+      cover16x9, cover9x16, cover3x4,
+    ]) {
       writeFileSync(f, 'fake');
     }
 
@@ -239,7 +244,7 @@ rl.on('line', (line) => {
       const idx = ++assetSeq;
       const fullId = 'asset-' + idx;
       const filename = require('node:path').basename(args.filePath || '');
-      pushedList.push({ fullId, folder: args.folder, filename, duration: 3000000 });
+      pushedList.push({ fullId, folder: args.folder, filename, duration: 2999999 });
       payload = { fullId };
     }
     else if (name === 'browse_assets') {
@@ -276,6 +281,7 @@ rl.on('line', (line) => {
     const client = new ChatCutMcpClient();
     const pack16x9: ExplainerPackSummary = {
       packDir: dir,
+      presentationStyle: 'guided',
       zipAsset: 'chatcut_pack.zip',
       arollAsset: 'aroll_merged.mp4',
       aspectRatio: '16:9',
@@ -284,6 +290,8 @@ rl.on('line', (line) => {
       sfxPath: sfxWav,
       cover6x7Path: coverPath,
       cover16x9Path: cover16x9,
+      cover9x16Path: cover9x16,
+      cover3x4Path: cover3x4,
       chapters: [
         { id: 'ch1', badge: '步骤 1', title: '看懂原理' },
         { id: 'ch2', badge: '步骤 2', title: '实操演示' },
@@ -354,7 +362,8 @@ rl.on('line', (line) => {
           label: '实操演示',
           narration: '第三段',
           visualType: 'screen_walkthrough',
-          pipCamera: false,
+          speechCues: [{ startSec: .8, endSec: 2.6, text: '点击这里', tone: 'action' }],
+          pipCamera: true,
           callout: '点击这里',
           cardTitle: '',
           cardMetric: '',
@@ -394,10 +403,13 @@ rl.on('line', (line) => {
     const createProj = calls.find((c) => c.name === 'create_project');
     expect(createProj?.args.compositionWidth).toBe(1920);
     expect(createProj?.args.compositionHeight).toBe(1080);
+    const pushedVoices = calls.filter(c => c.name === 'push_asset' && c.args.folder === 'Assets/A-Roll');
+    expect(pushedVoices).toHaveLength(3);
+    expect(pushedVoices.every(c => c.args.skipTranscription === true)).toBe(true);
 
-    // nav_ch1.png 去重只推送 1 次；cover_16_9.png 推送到 Assets/Covers
+    // nav_ch1.png 去重只推送 1 次，四种画幅的定稿都进入封面素材库。
     const pushedCovers = calls.filter((c) => c.name === 'push_asset' && c.args.folder === 'Assets/Covers');
-    expect(pushedCovers.some((c) => String(c.args.filePath).endsWith('cover_16_9.png'))).toBe(true);
+    expect(pushedCovers.map(c => c.args.filePath).sort()).toEqual([coverPath, cover16x9, cover9x16, cover3x4].sort());
     const pushedNavs = calls.filter((c) => c.name === 'push_asset' && String(c.args.filePath).endsWith('nav_ch1.png'));
     expect(pushedNavs).toHaveLength(1);
 
@@ -412,7 +424,7 @@ rl.on('line', (line) => {
     const editAddsCall = calls.find((c) => c.name === 'edit_item' && Array.isArray(c.args.adds));
     const adds = (editAddsCall?.args.adds ?? []) as Array<Record<string, unknown>>;
     expect(adds.some((a) => a.trackId === 'V1')).toBe(true);
-    expect(adds.some((a) => a.trackId === 'V2')).toBe(true);
+    expect(adds.find((a) => a.trackId === 'V2')).toMatchObject({ startFrame: 204, durationFrames: 66 });
     expect(adds.some((a) => a.trackId === 'V3')).toBe(true);
     expect(
       adds.some(

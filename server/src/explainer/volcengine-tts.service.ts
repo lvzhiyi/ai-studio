@@ -1,3 +1,4 @@
+import { pcm16MonoToWav } from './guided-audio';
 import {
   BadGatewayException,
   BadRequestException,
@@ -93,24 +94,6 @@ async function readErrorSnippet(response: Response, limit = 4096): Promise<strin
     await reader.cancel().catch(() => undefined);
   }
   return Buffer.concat(chunks, total).toString('utf8');
-}
-
-function pcm16MonoToWav(pcm: Buffer, sampleRate = 24000): Buffer {
-  const header = Buffer.alloc(44);
-  header.write('RIFF', 0, 'ascii');
-  header.writeUInt32LE(36 + pcm.length, 4);
-  header.write('WAVE', 8, 'ascii');
-  header.write('fmt ', 12, 'ascii');
-  header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20);
-  header.writeUInt16LE(1, 22);
-  header.writeUInt32LE(sampleRate, 24);
-  header.writeUInt32LE(sampleRate * 2, 28);
-  header.writeUInt16LE(2, 32);
-  header.writeUInt16LE(16, 34);
-  header.write('data', 36, 'ascii');
-  header.writeUInt32LE(pcm.length, 40);
-  return Buffer.concat([header, pcm]);
 }
 
 interface StoredVolcengineConfig {
@@ -375,7 +358,7 @@ export class VolcengineTtsService {
   async synthesize(
     owner: string,
     text: string,
-    opts?: { speedRatio?: number; profileId?: string; signal?: AbortSignal },
+    opts?: { speedRatio?: number; profileId?: string; signal?: AbortSignal; sectionId?: string; direction?: string },
   ): Promise<Buffer> {
     const creds = this.resolveCredentials(owner, opts?.profileId);
     if (!creds) {
@@ -394,7 +377,7 @@ export class VolcengineTtsService {
           : 1.0;
 
     if (creds.apiVersion === 'v3') {
-      return this.synthesizeV3(owner, cleanText, creds, speedRatio, opts?.signal);
+      return this.synthesizeV3(owner, cleanText, creds, speedRatio, opts?.signal, opts?.sectionId, opts?.direction);
     }
     return this.synthesizeV1(owner, cleanText, creds, speedRatio, opts?.signal);
   }
@@ -483,12 +466,17 @@ export class VolcengineTtsService {
     creds: ResolvedCredentials,
     speedRatio: number,
     signal?: AbortSignal,
+    sectionId?: string,
+    direction?: string,
   ): Promise<Buffer> {
     const payload = JSON.stringify({
       user: { uid: owner },
       req_params: {
         text: cleanText,
         speaker: creds.speakerId,
+        // 复刻音色不能使用语音指令，分句之间仅共享段落上下文。
+        ...(sectionId && ['seed-icl-2.0', 'seed-tts-2.0'].includes(creds.cluster) && { section_id: sectionId }),
+        ...(direction && creds.cluster === 'seed-tts-2.0' && { context_texts: [direction] }),
         audio_params: {
           format: 'pcm',
           sample_rate: 24000,

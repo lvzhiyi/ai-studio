@@ -1,3 +1,4 @@
+import type { ExplainerStore } from '../explainer/explainer.store';
 import { BadRequestException, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -116,6 +117,7 @@ describe('PublishService 单元测试（变体管理、文案适配、打包与�
       engine as unknown as StudioEngineAdapter,
       llm as unknown as LlmService,
       schedule as unknown as PublishScheduleService,
+      {} as ExplainerStore,
     );
   });
 
@@ -134,7 +136,7 @@ describe('PublishService 单元测试（变体管理、文案适配、打包与�
     await service.addVariants(owner, pack.id, ['douyin', 'xiaohongshu']);
     expect(service.listPacks(owner, { sourceKind: 'vlog', platform: 'douyin', q: '橘座' })).toHaveLength(1);
     expect(service.listPacks(owner, { status: 'published_manual' })).toHaveLength(0);
-    expect(service.deletePack(owner, pack.id)).toEqual({ deleted: true });
+    await expect(service.deletePack(owner, pack.id)).resolves.toEqual({ deleted: true });
   });
 
   it('addVariants 与 updateVariant 覆盖全部校验分支与排期状态流转', async () => {

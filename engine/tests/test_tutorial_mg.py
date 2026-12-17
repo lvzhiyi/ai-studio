@@ -224,16 +224,6 @@ class TutorialMgTest(unittest.TestCase):
             self.assertEqual((w2, h2), (1920, 1080))
             self.assertAlmostEqual(dur2, 2.0, delta=0.15)
 
-            # Circular avatar overlay preserving audio
-            base = self._make_sample_video(root / "base.mp4", width=1920, height=1080, duration=1.2, with_audio=True)
-            cam = self._make_sample_video(root / "cam.mp4", width=640, height=480, duration=0.8)
-            av_out = root / "with_avatar.mp4"
-            tutorial_mg.compose_circular_avatar_overlay(base, cam, 1.2, av_out, accent="lime")
-            aw, ah, adur, ahas = self._probe_video(av_out)
-            self.assertEqual((aw, ah), (1920, 1080))
-            self.assertAlmostEqual(adur, 1.2, delta=0.15)
-            self.assertTrue(ahas)
-
     def test_synthesize_sfx_track(self):
         with tempfile.TemporaryDirectory() as tmp:
             out_wav = Path(tmp) / "sfx.wav"

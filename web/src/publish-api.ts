@@ -1,3 +1,5 @@
+import type { ExplainerCovers } from './explainer-api';
+import type { CoverDraft } from './explainer-cover';
 import { AGENT_BASE } from './agent-api';
 import { sessionResponse } from './session';
 
@@ -13,7 +15,7 @@ export const PUBLISH_PLATFORMS = [
 
 export type PublishPlatform = (typeof PUBLISH_PLATFORMS)[number];
 export type PublishCoverRatio = '6:7' | '3:4' | '16:9' | '4:3' | '9:16';
-export type PublishSourceKind = 'vlog' | 'dance_clone' | 'drama' | 'manual';
+export type PublishSourceKind = 'explainer' | 'vlog' | 'dance_clone' | 'drama' | 'manual';
 export type PublishMediaKind = 'video' | 'image_post';
 export type PublishAccessMode = 'manual_pack' | 'oauth_api';
 
@@ -74,6 +76,7 @@ export interface PublishPlatformOptions {
 }
 
 export interface PublishPlatformVariant {
+  copyLocked?: boolean;
   id: string;
   platform: PublishPlatform;
   accountId?: string;
@@ -103,6 +106,12 @@ export interface PublishPlatformVariant {
 }
 
 export interface PublishPack {
+  explainer?: {
+    cover: CoverDraft;
+    covers?: ExplainerCovers;
+    hasCoverSource?: boolean;
+    uploadId?: string;
+  };
   id: string;
   owner: string;
   title: string;
@@ -148,7 +157,7 @@ export interface PlatformSpecRule {
 }
 
 export interface CreatePublishPackRequest {
-  sourceKind: 'vlog' | 'dance_clone';
+  sourceKind: 'explainer' | 'vlog' | 'dance_clone';
   projectId: string;
   episodeId?: string;
   variantLanguage?: 'zh' | 'en';
@@ -166,6 +175,7 @@ export interface AdaptCopyResponse {
   pack: PublishPack;
   source: 'model' | 'fallback';
   adaptedPlatforms: PublishPlatform[];
+  fallbackPlatforms?: PublishPlatform[];
 }
 
 export interface AdaptMediaRequest {
@@ -186,6 +196,8 @@ export interface AdaptMediaResponse {
 }
 
 export interface UpdateVariantRequest {
+  expectedUpdatedAt?: string;
+  copyLocked?: boolean;
   accountId?: string | null;
   title?: string;
   caption?: string;
@@ -392,6 +404,7 @@ export const COVER_RATIO_LABELS: Record<PublishCoverRatio, string> = {
 };
 
 export const SOURCE_KIND_LABELS: Record<PublishSourceKind, string> = {
+  explainer: '口播工坊',
   vlog: 'Vlog',
   dance_clone: '动作复刻',
   drama: '短剧',
@@ -427,7 +440,33 @@ export function notifyPublishUpdated() {
   window.dispatchEvent(new Event('studio-publish-updated'));
 }
 
+function readCoverImage(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error('无法读取底图，请重试'));
+    reader.readAsDataURL(file);
+  });
+}
+
 export const publishApi = {
+  saveCover: async (id: string, draft: CoverDraft, updatedAt: string, file?: File) =>
+    pubReq<PublishPack>(`/packs/${encodeURIComponent(id)}/cover`, 'PUT', {
+      ...draft, updatedAt, ...(file && { image: await readCoverImage(file) }),
+    }),
+  syncSource: (id: string, updatedAt: string, refreshCover: boolean) =>
+    pubReq<PublishPack>(`/packs/${encodeURIComponent(id)}/sync-source`, 'POST', { updatedAt, refreshCover }),
+  uploadVideo: async (id: string, file: File): Promise<PublishPack> => {
+    const response = await fetch(`${AGENT_BASE}/api/publish/packs/${encodeURIComponent(id)}/master-video`, {
+      method: 'PUT', headers: { 'Content-Type': 'video/mp4' }, body: file,
+    });
+    sessionResponse(response.status);
+    if (!response.ok) {
+      const data = await response.json().catch(() => null);
+      throw new Error(data?.message || `成片上传失败（HTTP ${response.status}）`);
+    }
+    return response.json();
+  },
   specs: () => pubReq<{ items: PlatformSpecRule[] }>('/specs'),
   listPacks: (filter?: { sourceKind?: string; platform?: string; status?: string; q?: string }) => {
     const query = new URLSearchParams();
@@ -443,6 +482,8 @@ export const publishApi = {
   deletePack: (id: string) => pubReq<{ deleted: boolean }>(`/packs/${encodeURIComponent(id)}`, 'DELETE'),
   addVariants: (id: string, platforms: PublishPlatform[]) =>
     pubReq<PublishPack>(`/packs/${encodeURIComponent(id)}/variants`, 'POST', { platforms }),
+  removeVariant: (id: string, variantId: string, updatedAt: string) =>
+    pubReq<PublishPack>(`/packs/${encodeURIComponent(id)}/variants/${encodeURIComponent(variantId)}?updatedAt=${encodeURIComponent(updatedAt)}`, 'DELETE'),
   updateVariant: (id: string, variantId: string, patch: UpdateVariantRequest) =>
     pubReq<PublishPack>(`/packs/${encodeURIComponent(id)}/variants/${encodeURIComponent(variantId)}`, 'PUT', patch),
   confirmManual: (id: string, variantId: string, body: { externalUrl?: string | null; externalPostId?: string | null } = {}) =>

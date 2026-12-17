@@ -406,6 +406,14 @@ export class PlatformSpecValidator {
   recomputePackStatuses(pack: PublishPack): PublishPack {
     for (const variant of pack.variants) {
       variant.validation = this.validateVariant(variant, pack.masterAssets);
+      if (pack.explainer) {
+        const { errors } = variant.validation;
+        if (!pack.masterAssets.some(a => a.role === 'cover' && a.id === variant.coverAssetId)) {
+          errors.push('请先生成口播封面');
+        }
+        if (!variant.caption.trim()) errors.push('请填写发布正文');
+        variant.validation.passed = errors.length === 0;
+      }
       if (variant.status === 'draft' || variant.status === 'ready') {
         variant.status = variant.validation.passed ? 'ready' : 'draft';
       }
@@ -434,6 +442,49 @@ export class PlatformSpecValidator {
     hint?: string,
   ): { title: string; caption: string; hashtags: string[] } {
     const spec = PLATFORM_SPECS[platform];
+    if (pack.source.kind === 'explainer') {
+      // 未配置模型时只摘取少量原句。编辑提示和整段口播稿都不应直接变成待发布的正文。
+      const clip = (text: string, limit: number) => {
+        const chars = [...text];
+        return chars.length <= limit ? text : chars.slice(0, limit - 1).join('').trimEnd() + '…';
+      };
+      const topic = (pack.title || pack.rawMeta.coverTitle || '').replace(/[<>]/g, '').replace(/\s+/g, ' ').trim() || '本期解读';
+      const keywords = topic.match(/[a-z0-9][a-z0-9.+-]*[a-z0-9]/gi) ?? [];
+      const topicTags = keywords.filter(word => /^[a-z0-9]+$/i.test(word) && /[a-z]/i.test(word));
+      if (spec.defaultLanguage === 'en') {
+        const english = /[\u3400-\u9fff]/.test(topic) ? keywords.join(' ') : topic;
+        const subject = clip(english, 65);
+        const tags = pack.rawMeta.hashtags.filter((tag) => /^[a-z0-9_]+$/i.test(tag));
+        const shorts = platform === 'youtube_shorts';
+        return {
+          title: shorts ? (subject ? `A closer look at ${subject}` : 'The idea in brief') : (subject || 'What stands out?'),
+          caption: shorts
+            ? `The key points${subject ? ` about ${subject}` : ''}, explained in one short video.`
+            : `What caught your attention${subject ? ` about ${subject}` : ''}?`,
+          hashtags: normalizeHashtags([...(shorts ? ['Shorts'] : []), ...tags, ...topicTags, 'Explained', 'LearnSomethingNew', 'QuickTake'], 5),
+        };
+      }
+      const sentences = [...new Set(pack.rawMeta.caption.split(/(?<=[。！？!?])|\n/).map(s => s.trim()).filter(Boolean))];
+      const lead = clip(sentences[0] || topic, 80);
+      const details = sentences.slice(1, 3).map(s => clip(s, 100));
+      const tags = normalizeHashtags([
+        ...pack.rawMeta.hashtags, ...topicTags, '知识分享', '涨知识', '科普', '知识解读', '学习笔记',
+      ], spec.recommendedHashtags[1]);
+      const title = platform === 'douyin' && /[？?]$/.test(lead) && charCount(lead) <= spec.titleMaxLength
+        ? lead
+        : clip(topic, Math.min(spec.titleMaxLength, 25));
+      const shortTitle = spec.titleMinLength && charCount(title) < spec.titleMinLength ? `${title}·本期看点` : title;
+      const captions: Partial<Record<PublishPlatform, string>> = {
+        channels_video: [lead, details[0]].filter(Boolean).join('\n\n'),
+        douyin: title === lead ? details[0] ?? `一起看看「${topic}」。` : lead,
+        xiaohongshu: [lead, ...details.map(s => `• ${s}`)].join('\n\n'),
+        kuaishou: `${lead}\n你怎么看？`,
+        bilibili: [lead, ...details.map((s, index) => `${index + 1}. ${s}`)].join('\n'),
+      };
+      const body = captions[platform] ?? lead;
+      const caption = body === pack.rawMeta.caption.trim() ? `本期聊聊「${topic}」。\n${body}` : body;
+      return { title: shortTitle, caption, hashtags: tags };
+    }
     const baseTitle = (pack.rawMeta.coverTitle || pack.title || '今日精选视频').replace(/[<>]/g, '').trim();
     const baseCaption = (pack.rawMeta.caption || pack.title || '').trim();
     const baseTags = pack.rawMeta.hashtags.length ? pack.rawMeta.hashtags : (spec.defaultLanguage === 'en'

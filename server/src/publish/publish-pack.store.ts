@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, Module, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -46,15 +46,14 @@ export class PublishPackStore {
       createdAt: now,
       updatedAt: now,
     };
-    this.save(owner, full);
-    return full;
+    return this.save(owner, full);
   }
 
   save(owner: string, pack: PublishPack): PublishPack {
     const next: PublishPack = {
       ...pack,
       owner,
-      updatedAt: new Date().toISOString(),
+      updatedAt: new Date(Math.max(Date.now(), Date.parse(pack.updatedAt) + 1)).toISOString(),
     };
     writeJson(this.packPath(owner, next.id), next);
     return next;
@@ -77,6 +76,10 @@ export class PublishPackStore {
     return join(this.root, owner, 'packs', `${id}.json`);
   }
 }
+
+/** 两个工作台共享同一份发布包，口播导出只读已选封面，不依赖发布调度模块。 */
+@Module({ providers: [PublishPackStore], exports: [PublishPackStore] })
+export class PublishStorageModule {}
 
 function entries(dir: string) {
   try { return readdirSync(dir); }

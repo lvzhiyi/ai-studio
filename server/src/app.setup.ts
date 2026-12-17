@@ -12,7 +12,13 @@ export function configureApp(app: NestExpressApplication): void {
   const imageJson = json({ limit: '30mb', inflate: false });
   const videoJson = json({ limit: '21mb', inflate: false });
   const motionJson = json({ limit: '45mb', inflate: false });
-  app.use(/^\/api\/local-model-jobs\/?$/, (req: Request, res: Response, next: NextFunction) => localJobJson(req, res, next));
+  app.use(/^\/api\/explainer\/[0-9a-f-]{36}\/live\/takes\/[a-zA-Z0-9_-]{1,32}\/?$/, raw({
+    type: ['video/mp4', 'video/quicktime', 'video/webm', 'application/octet-stream'],
+    limit: '256mb', inflate: false,
+  }));
+  // 仅这两类含底图的请求放宽限制，包装中间件以保留 Nest 默认的全局 JSON 解析。
+  app.use(/^\/api\/(?:local-model-jobs|publish\/packs\/[0-9a-f-]{36}\/cover)\/?$/,
+    (req: Request, res: Response, next: NextFunction) => localJobJson(req, res, next));
   app.use(/^\/api\/vlogs\/[\w-]+\/episodes\/[\w-]+\/opening\/?$/, raw({
     type: ['image/png', 'image/jpeg', 'image/webp'], limit: '5mb', inflate: false,
   }));
@@ -34,7 +40,7 @@ export function configureApp(app: NestExpressApplication): void {
     limit: '40mb',
     inflate: false,
   }));
-  app.use(/^\/api\/explainer\/[0-9a-f-]{36}\/avatar-portrait\/?$/, raw({
+  app.use(/^\/api\/explainer\/[0-9a-f-]{36}\/(?:avatar-portrait|cover-source)\/?$/, raw({
     type: ['image/png', 'image/jpeg', 'image/webp'],
     limit: '10mb',
     inflate: false,

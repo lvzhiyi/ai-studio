@@ -39,6 +39,15 @@ describe('ai-studio 后端', () => {
 
   afterAll(() => app.close());
 
+  it('口播封面底图按原始图片流接收并校验项目，拒绝非图片类型', async () => {
+    const url = `${baseUrl}/api/explainer/00000000-0000-4000-8000-000000000000/cover-source`;
+    const put = (mime: string) => fetch(url, {
+      method: 'PUT', headers: { 'content-type': mime }, body: new Uint8Array(1024),
+    });
+    expect((await put('image/webp')).status).toBe(404);
+    expect((await put('text/plain')).status).toBe(400);
+  });
+
   it('超过旧 50 MB 限制的动态底片能进入口播项目校验', async () => {
     // 使用不存在的项目，验证 HTTP 请求体已通过解析，不写入素材或调用引擎。
     const res = await fetch(`${baseUrl}/api/explainer/00000000-0000-4000-8000-000000000000/avatar-base-video?saveDefault=1`, {

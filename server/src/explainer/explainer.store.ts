@@ -2,6 +2,8 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { editInputs, invalidateFilm } from './live-edit';
 import type { ExplainerProject } from './explainer.types';
 
 const SAFE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -50,6 +52,10 @@ export class ExplainerStore {
     if (!SAFE_ID.test(project.id)) throw new NotFoundException('无效的口播项目 ID');
     const all = this.load(owner);
     const updated: ExplainerProject = { ...project, owner, updatedAt: new Date().toISOString() };
+    const previous = all.find(p => p.id === project.id);
+    if (updated.live && previous?.live && !isDeepStrictEqual(editInputs(previous), editInputs(updated))) {
+      updated.live = invalidateFilm(updated.live);
+    }
     const next = [updated, ...all.filter((p) => p.id !== project.id)].slice(0, 120);
     this.persist(owner, next);
     return updated;

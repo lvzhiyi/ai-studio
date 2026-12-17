@@ -107,7 +107,8 @@ function extractBrowsedAssets(payload: Record<string, unknown>): BrowsedAsset[] 
 
 function computeSafeDurationFrames(durationUs: number | undefined, fallbackSec: number): number {
   if (durationUs && durationUs > 0) {
-    return Math.max(1, Math.floor((durationUs * 30) / 1_000_000));
+    // 帧边界转整微秒时可能被截断（如 16 帧记作 533333 µs），不能每段都丢一帧。
+    return Math.max(1, Math.floor(((durationUs + 1) * 30) / 1_000_000));
   }
   // 留 2 帧安全余量，避免容器估算时长比解码器实测多出 1~2 帧触发超界拒绝
   return Math.max(1, Math.floor(fallbackSec * 30) - 2);
@@ -563,7 +564,10 @@ export class ChatCutMcpClient {
 
       for (const clip of input.pack.clips) {
         if (clip.absPath && clip.kind !== 'none') {
-          pushedAroll.set(clip.segId, await pushUniqueAsset(clip.absPath, 'Assets/A-Roll', false));
+          // 讲解模式直接导入同一时间轴上的 SRT，不额外提交云端转写。
+          pushedAroll.set(clip.segId, await pushUniqueAsset(
+            clip.absPath, 'Assets/A-Roll', input.pack.presentationStyle === 'guided',
+          ));
         }
 
         if (is16x9) {
@@ -790,12 +794,15 @@ export class ChatCutMcpClient {
           if (pushedCallout && v2TrackId) {
             const calloutId = findBrowsed(pushedCallout)?.id ?? pushedCallout.pushedId;
             if (calloutId) {
+              // 与本地预览相同，讲到操作时再出现标注，保留到结果展示结束。
+              const action = clip.speechCues?.find(cue => cue.tone === 'action');
+              const offset = Math.max(0, Math.min(durationFrames - 1, Math.round((action?.startSec ?? 0) * 30)));
               adds.push({
                 type: 'image',
                 assetId: calloutId,
                 trackId: v2TrackId,
-                startFrame,
-                durationFrames,
+                startFrame: startFrame + offset,
+                durationFrames: durationFrames - offset,
                 fit: 'contain',
                 left: 0,
                 top: 0,
@@ -827,10 +834,12 @@ export class ChatCutMcpClient {
 
           // V4 圆形/分屏人像层（视频流与人声音轨显式拆分，避免生成未设闪避锚点的游离音轨）
           let v4VideoPlaced = false;
-          if (clip.kind === 'video' && arollAssetId && v4TrackId) {
+          if (clip.kind === 'video' && arollAssetId && v4TrackId && !arollPlacedOnVideo &&
+              (input.pack.presentationStyle !== 'guided' || clip.pipCamera || clip.visualType === 'split_agenda')) {
             if (
               clip.visualType === 'knowledge_graph' ||
               clip.visualType === 'screen_walkthrough' ||
+              clip.visualType === 'screen_demo' ||
               clip.visualType === 'concept_visual'
             ) {
               const addIndex = adds.length;
@@ -897,7 +906,8 @@ export class ChatCutMcpClient {
               } else if (clip.kind === 'audio' || !arollPlacedOnVideo) {
                 hasA1Clips = true;
                 adds.push({
-                  type: 'audio',
+                  type: clip.kind === 'video' ? 'video' : 'audio',
+                  ...(clip.kind === 'video' && { media: 'audio' }),
                   assetId: arollAssetId,
                   trackId: a1TrackId ?? 'A1',
                   startFrame,
@@ -989,10 +999,9 @@ export class ChatCutMcpClient {
                 });
             }
           }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          this.logger.warn(`ChatCut edit_item 铺轨失败: ${msg}`);
-          warnings.push(`部分素材自动铺轨失败（可在媒体池 Assets/A-Roll 或 B-Roll 手动拖入时间轴；原因：${msg}）`);
+        } catch {
+          this.logger.warn('ChatCut 未能确认时间线写入');
+          warnings.push('自动铺轨未完成，素材已保存在 ChatCut 媒体池。');
         }
       }
 
@@ -1059,6 +1068,8 @@ export class ChatCutMcpClient {
         { path: input.pack.promptPath, folder: 'Assets/Script' },
         { path: input.pack.cover6x7Path, folder: 'Assets/Covers' },
         { path: input.pack.cover16x9Path, folder: 'Assets/Covers' },
+        { path: input.pack.cover9x16Path, folder: 'Assets/Covers' },
+        { path: input.pack.cover3x4Path, folder: 'Assets/Covers' },
       ]) {
         if (!extra.path || !existsSync(extra.path)) continue;
         try {

@@ -210,12 +210,30 @@ def _draw_node_icon(
         draw.ellipse((cx + r - 8, cy - 4, cx + r, cy + 4), fill=white)
 
 
+def reveal_times(count: int, duration: float, cues: list[dict]) -> list[float]:
+    """条目优先在讲到下一句时出现，条目多于句子时在句内分布，留白时不弹新内容。"""
+    if not cues:
+        return [duration * 0.76 * i / max(1, count - 1) for i in range(count)]
+    starts = []
+    for i in range(count):
+        if count <= len(cues):
+            index = round(i * (len(cues) - 1) / max(1, count - 1))
+            start = cues[index]["startSec"]
+        else:
+            position = i * len(cues) / count
+            cue = cues[int(position)]
+            start = cue["startSec"] + (position % 1) * (cue["endSec"] - cue["startSec"])
+        starts.append(min(start, max(0, duration - 0.40)))
+    return starts
+
+
 def _stream_raw_mp4(
     out_mp4: Path,
     total_frames: int,
     frame_fn: Callable[[int], bytes],
     *,
     static_after: int | None = None,
+    reveals: list[float] | None = None,
     width: int = CANVAS_W,
     height: int = CANVAS_H,
     fps: int = FPS,
@@ -258,13 +276,11 @@ def _stream_raw_mp4(
         cached_bytes: bytes | None = None
         try:
             for idx in range(frames):
-                if static_after is not None and idx >= static_after and cached_bytes is not None:
-                    raw = cached_bytes
-                else:
-                    raw = frame_fn(idx)
-                    if static_after is not None and idx >= static_after:
-                        cached_bytes = raw
-                proc.stdin.write(raw)
+                # 讲解较长，条目间可能有数秒静帧，仅在动效时间窗内重绘。
+                active = not reveals or idx <= fps or any(0 <= idx / fps - t <= 0.5 for t in reveals)
+                if cached_bytes is None or (active and (static_after is None or idx <= static_after)):
+                    cached_bytes = frame_fn(idx)
+                proc.stdin.write(cached_bytes)
         finally:
             proc.stdin.close()
         stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
@@ -361,6 +377,7 @@ def render_split_agenda_clip(
     *,
     rec_video_path: Path | None = None,
     accent: str = "lime",
+    cues: list[dict] | None = None,
 ) -> Path:
     """原语 2：左 35% 圆角人像框（或极简图标卡）+ 右 65% 纯白极简大纲页，条目逐条滑入。"""
     dur = max(0.5, float(duration))
@@ -376,7 +393,10 @@ def render_split_agenda_clip(
 
     stagger_sec = min(0.24, (dur * 0.45) / max(1, len(clean_items)))
     item_anim_sec = min(0.38, dur * 0.35)
-    anim_end_sec = min(dur, 0.20 + stagger_sec * max(0, len(clean_items) - 1) + item_anim_sec)
+    starts = reveal_times(len(clean_items), dur, cues) if cues is not None else [
+        0.08 + i * stagger_sec for i in range(len(clean_items))
+    ]
+    anim_end_sec = min(dur, starts[-1] + item_anim_sec + 0.12)
     static_after = max(0, min(total_frames - 1, int(math.ceil(anim_end_sec * FPS))))
 
     f_tag = packaging.find_font(24, bold=True, language="zh")
@@ -467,7 +487,7 @@ def render_split_agenda_clip(
         row_h = min(112, max(82, (avail_h - row_gap * max(0, len(clean_items) - 1)) // max(1, len(clean_items))))
 
         for item_idx, text in enumerate(clean_items):
-            start_t = 0.08 + item_idx * stagger_sec
+            start_t = starts[item_idx]
             local = (t - start_t) / max(0.05, item_anim_sec)
             if local <= 0.0:
                 continue
@@ -521,6 +541,7 @@ def render_split_agenda_clip(
             total_frames,
             lambda idx: _draw_agenda_canvas(idx, transparent_cam=False).tobytes(),
             static_after=static_after,
+            reveals=starts,
         )
 
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
@@ -620,6 +641,7 @@ def render_knowledge_graph_clip(
     duration: float,
     out_mp4: Path,
     accent: str = "lime",
+    cues: list[dict] | None = None,
 ) -> Path:
     """原语 3：纯黑底动态知识图谱（compare / tree / flow / unlock_cards），保留左下角 220x220 安全区。"""
     dur = max(0.5, float(duration))
@@ -728,7 +750,10 @@ def render_knowledge_graph_clip(
 
     stagger = min(0.28, (dur * 0.55) / max(1, len(boxes)))
     node_anim = min(0.35, dur * 0.32)
-    anim_end = min(dur, 0.15 + stagger * max(0, len(boxes) - 1) + node_anim)
+    starts = reveal_times(len(boxes), dur, cues) if cues is not None else [
+        0.06 + i * stagger for i in range(len(boxes))
+    ]
+    anim_end = min(dur, starts[-1] + node_anim + 0.09)
     static_after = max(0, min(total_frames - 1, int(math.ceil(anim_end * FPS))))
 
     f_pill = packaging.find_font(24, bold=True, language="zh")
@@ -766,7 +791,7 @@ def render_knowledge_graph_clip(
 
         # 虚线连线先画在底层
         for p1, p2, target_i in edges:
-            start_t = 0.08 + target_i * stagger
+            start_t = starts[target_i] + 0.02
             local = (t - start_t) / max(0.05, node_anim)
             if local <= 0.0:
                 continue
@@ -776,7 +801,7 @@ def render_knowledge_graph_clip(
 
         # 绘制每个节点卡片
         for bi, (bx, by, bw, bh, nd) in enumerate(boxes):
-            start_t = 0.06 + bi * stagger
+            start_t = starts[bi]
             local = (t - start_t) / max(0.05, node_anim)
             if local <= 0.0:
                 continue
@@ -842,7 +867,7 @@ def render_knowledge_graph_clip(
 
         return canvas.tobytes()
 
-    return _stream_raw_mp4(out_mp4, total_frames, render_frame, static_after=static_after)
+    return _stream_raw_mp4(out_mp4, total_frames, render_frame, static_after=static_after, reveals=starts)
 
 
 def render_chapter_sidebar_png(
@@ -998,6 +1023,7 @@ def render_concept_visual_clip(
     duration: float,
     out_mp4: Path,
     accent: str = "lime",
+    cues: list[dict] | None = None,
 ) -> Path:
     """原语 6：暗底居中圆角概念图 + 荧光重点条，留出左下角圆头像安全区。"""
     dur = max(0.5, float(duration))
@@ -1014,7 +1040,8 @@ def render_concept_visual_clip(
     f_body = packaging.find_font(32, bold=False, language="zh")
 
     # 主内容区避开左侧 210px 导航栏与左下角 220x220 头像安全区
-    cx = 1065
+    centered = cues is not None and not seg.get("chapterId") and not seg.get("pipCamera")
+    cx = CANVAS_W // 2 if centered else 1065
     bg = _dark_grid_base(CANVAS_W, CANVAS_H)
 
     has_img = bool(broll_img and Path(broll_img).is_file())
@@ -1024,7 +1051,7 @@ def render_concept_visual_clip(
         with Image.open(Path(broll_img)) as raw_im:
             src = raw_im.convert("RGB")
             sw, sh = src.size
-            max_w, max_h = 1360, 740
+            max_w, max_h = (1780 if centered else 1360), 740
             scale = min(max_w / max(1, sw), max_h / max(1, sh))
             fw, fh = max(2, int(sw * scale)), max(2, int(sh * scale))
             fg = src.resize((fw, fh), Image.Resampling.LANCZOS).convert("RGBA")
@@ -1045,48 +1072,92 @@ def render_concept_visual_clip(
     # 预先构造静帧概念图/卡图层用于平滑缩放动画
     fg_layer = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
     fd = ImageDraw.Draw(fg_layer)
-    _draw_pill(
-        fd,
-        cx,
-        96,
-        callout,
-        f_pill,
-        fill=(*accent_color, 255),
-        text_fill=(10, 11, 14, 255),
-        pad_x=28,
-        pad_y=10,
-        centered=True,
-    )
+    if cues is None or has_img or callout != title:
+        _draw_pill(
+            fd, cx, 96, callout, f_pill, fill=(*accent_color, 255),
+            text_fill=(10, 11, 14, 255), pad_x=28, pad_y=10, centered=True,
+        )
+    demo = cues is not None and not has_img and seg.get("visualType") in ("screen_walkthrough", "screen_demo")
+    rows = []
+    starts = []
     if card_img is not None:
         fx, fy = card_pos
         fw, fh = card_img.size
         fd.rounded_rectangle((fx - 3, fy - 3, fx + fw + 3, fy + fh + 3), radius=28, outline=(*accent_color, 185), width=3)
         fg_layer.paste(card_img, (fx, fy), card_img)
     else:
-        cw, ch = 1280, 660
-        fx, fy = cx - cw // 2, 210
+        if cues and not items:
+            items = [cue["text"] for cue in cues[:4]]
+        cw = 1280
+        ch = 200 + 112 * max(1, len(items)) if cues is not None else 660
+        fx, fy = cx - cw // 2, (CANVAS_H - ch) // 2
         fd.rounded_rectangle((fx, fy, fx + cw, fy + ch), radius=28, fill=(*BG_CARD, 255), outline=(*accent_color, 185), width=3)
         fd.rounded_rectangle((fx + 44, fy + 44, fx + 54, fy + 114), radius=5, fill=(*accent_color, 255))
         head_txt = title or str(seg.get("narration") or "核心概念")[:24]
+        head_txt = (packaging.wrap_lines(fd, head_txt, f_title, cw - 110, language="zh", max_lines=1) or [""])[0]
         fd.text((fx + 74, fy + 48), head_txt, font=f_title, fill=(*TEXT_WHITE, 255))
         iy = fy + 158
-        for idx_i, it in enumerate(items or [str(seg.get("narration") or "")[:48]], 1):
+        for it in items or [str(seg.get("narration") or "")[:48]]:
             if iy > fy + ch - 80:
                 break
-            fd.rounded_rectangle((fx + 44, iy, fx + cw - 44, iy + 94), radius=16, fill=(26, 30, 40, 255), outline=(52, 60, 76, 255), width=1)
-            fd.text((fx + 72, iy + 26), f"{idx_i:02d}  {it}", font=f_body, fill=(232, 236, 244, 255))
+            lines = packaging.wrap_lines(fd, it, f_body, cw - (340 if demo else 212), language="zh", max_lines=2)
+            rows.append((iy, lines))
             iy += 112
+        if cues is not None:
+            starts = reveal_times(len(rows), dur, cues)
 
     def render_frame(idx: int) -> bytes:
+        layer = fg_layer
+        if rows:
+            layer = fg_layer.copy()
+            draw = ImageDraw.Draw(layer)
+            for i, (row_y, lines) in enumerate(rows):
+                progress = _ease_out_cubic((idx / FPS - starts[i]) / 0.28) if starts else 1.0
+                if progress <= 0:
+                    continue
+                active = bool(starts) and (i + 1 == len(starts) or idx / FPS < starts[i + 1])
+                y = row_y + int(14 * (1 - progress))
+                border = accent_color if active else (52, 60, 76)
+                draw.rounded_rectangle(
+                    (fx + 44, y, fx + cw - 44, y + 94), radius=16,
+                    fill=_lerp_color(BG_CARD, (26, 30, 40), progress),
+                    outline=_lerp_color(BG_CARD, border, progress), width=2 if active else 1,
+                )
+                fg = _lerp_color(BG_CARD, TEXT_WHITE, progress)
+                draw.text((fx + 72, y + 26), f"{i + 1:02d}", font=f_body, fill=accent_color if active else fg)
+                for j, line in enumerate(lines):
+                    draw.text((fx + 140, y + (7 if len(lines) == 2 else 26) + 39 * j), line, font=f_body, fill=fg)
+                if demo and not active:
+                    # 完成的步骤只保留勾选标志，强调当前操作。
+                    x = fx + cw - 113
+                    draw.line([(x - 13, y + 47), (x - 3, y + 57), (x + 17, y + 35)], accent_color, width=5)
+            if demo and starts:
+                current = max((i for i, t in enumerate(starts) if t <= idx / FPS), default=0)
+                age = idx / FPS - starts[current]
+                # 用示意指针在步骤间移动。选择后静止到下一句，避免在留白里干扰阅读。
+                if age >= 0:
+                    move = _ease_out_cubic(age / 0.23)
+                    origin = rows[current - 1][0] if current else rows[0][0] + 84
+                    px = fx + cw - 113 + int((1 - move) * 72)
+                    py = int(origin + (rows[current][0] - origin) * move) + 43
+                    if 0.2 <= age < 0.46:
+                        pulse = (age - 0.2) / 0.26
+                        radius = round(9 + 31 * pulse)
+                        draw.ellipse((px - radius, py - radius, px + radius, py + radius),
+                                     outline=_lerp_color(accent_color, BG_CARD, pulse), width=4)
+                    points = [(px + dx, py + dy) for dx, dy in (
+                        (0, 0), (3, 41), (14, 31), (23, 49), (33, 44), (23, 26), (38, 24),
+                    )]
+                    draw.polygon(points, fill=TEXT_WHITE, outline=BG_DARK, width=2)
         progress = 1.0 if idx >= anim_frames - 1 else idx / max(1, anim_frames - 1)
         eased = _ease_out_cubic(progress)
         scale = 0.92 + 0.08 * eased
         if abs(scale - 1.0) < 0.002:
-            comp = Image.alpha_composite(bg.convert("RGBA"), fg_layer)
+            comp = Image.alpha_composite(bg.convert("RGBA"), layer)
         else:
             sw = max(2, int(CANVAS_W * scale))
             sh = max(2, int(CANVAS_H * scale))
-            scaled = fg_layer.resize((sw, sh), Image.Resampling.BILINEAR)
+            scaled = layer.resize((sw, sh), Image.Resampling.BILINEAR)
             if eased < 0.99:
                 alpha = scaled.getchannel("A").point(lambda v: int(v * eased))
                 scaled.putalpha(alpha)
@@ -1095,24 +1166,38 @@ def render_concept_visual_clip(
             comp = Image.alpha_composite(bg.convert("RGBA"), stage)
         return comp.convert("RGB").tobytes()
 
-    return _stream_raw_mp4(out_mp4, total_frames, render_frame, static_after=anim_frames - 1)
+    tail = 0.49 if demo else 0.28
+    static_after = max(anim_frames - 1, math.ceil((starts[-1] + tail) * FPS)) if starts else anim_frames - 1
+    return _stream_raw_mp4(out_mp4, total_frames, render_frame, static_after=static_after, reveals=starts)
 
 
-def speed_fit_screen_video(src_mp4: Path, target_dur: float, out_mp4: Path) -> Path:
-    """将静音操作录屏按 0.5x–2.5x 变速对齐到口播时长，铺在右侧 1710x1080 主区（避开左侧 210px 导航栏）。"""
+def speed_fit_screen_video(
+    src_mp4: Path, target_dur: float, out_mp4: Path, *, cues: list[dict] | None = None,
+) -> Path:
+    """经典模式按 0.5x–2.5x 适配整段，跟做模式把完整操作安排在动作句期间，末帧留给结果观察。"""
     if not Path(src_mp4).is_file():
         raise FileNotFoundError(f"找不到录屏文件：{src_mp4}")
     dur = max(0.5, float(target_dur))
-    src_dur = _probe_duration(Path(src_mp4))
+    still = src_mp4.suffix.lower() == ".png"
+    src_dur = 1 / FPS if still else _probe_duration(Path(src_mp4))
     if src_dur <= 0.0:
         raise ValueError("录屏文件时长无效")
 
-    raw_speed = src_dur / dur
-    speed = max(0.5, min(2.5, raw_speed))
+    begin = 0.0
+    if cues is None:
+        speed = max(0.5, min(2.5, src_dur / dur))
+    else:
+        # 最后一条操作结束后把结果留在屏幕上，允许后续反应句继续讲。
+        actions = [c for c in cues if c.get("tone") == "action"]
+        begin = actions[0]["startSec"] if actions else 0.0
+        finish = (actions or cues)[-1]["endSec"] if cues else dur - min(0.8, dur * 0.2)
+        speed = max(0.5, src_dur / max(0.1, min(finish, dur) - begin))
     fitted_dur = src_dur / speed
 
-    vf_parts = [f"setpts=PTS/{speed:.6f}"]
-    if fitted_dur < dur - 0.02:
+    vf_parts = [f"setpts=(PTS-STARTPTS)/{speed:.6f}"]
+    if cues is not None:
+        vf_parts.append(f"tpad=start_mode=clone:start_duration={begin:.4f}:stop_mode=clone:stop=-1")
+    elif fitted_dur < dur - 0.02:
         pad_sec = dur - fitted_dur + 0.5
         vf_parts.append(f"tpad=stop_mode=clone:stop_duration={pad_sec:.3f}")
     vf_parts.extend([
@@ -1151,84 +1236,6 @@ def speed_fit_screen_video(src_mp4: Path, target_dur: float, out_mp4: Path) -> P
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError("录屏变速对齐失败：\n" + r.stderr[-1200:])
-    return out_mp4
-
-
-def compose_circular_avatar_overlay(
-    base_mp4: Path,
-    rec_video_path: Path,
-    duration: float,
-    out_mp4: Path,
-    *,
-    accent: str = "lime",
-    x: int = 28,
-    y: int = 872,
-    size: int = 180,
-) -> Path:
-    """在 16:9 画面左下角叠加 180x180 圆形遮罩+荧光细描边人像。"""
-    dur = max(0.5, float(duration))
-    accent_color = resolve_accent(accent)
-    sz = max(48, int(size))
-    ss = sz * 4  # 4x 超采样抗锯齿
-
-    out_mp4.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=out_mp4.parent) as tmp:
-        tmp_dir = Path(tmp)
-        mask_png = tmp_dir / "avatar_mask.png"
-        ring_png = tmp_dir / "avatar_ring.png"
-
-        mask_hi = Image.new("L", (ss, ss), 0)
-        ImageDraw.Draw(mask_hi).ellipse((8, 8, ss - 9, ss - 9), fill=255)
-        mask_hi.resize((sz, sz), Image.Resampling.LANCZOS).save(mask_png, format="PNG")
-
-        ring_hi = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
-        ImageDraw.Draw(ring_hi).ellipse((8, 8, ss - 9, ss - 9), outline=(*accent_color, 255), width=14)
-        ring_hi.resize((sz, sz), Image.Resampling.LANCZOS).save(ring_png, format="PNG")
-
-        fc = (
-            f"[1:v]scale={sz}:{sz}:force_original_aspect_ratio=increase,crop={sz}:{sz},"
-            f"fps={FPS},tpad=stop_mode=clone:stop_duration={dur:.3f},format=rgba[cam];"
-            f"[cam][2:v]alphamerge[cam_round];"
-            f"[cam_round][3:v]overlay=0:0[avatar];"
-            f"[0:v][avatar]overlay=x={int(x)}:y={int(y)}:repeatlast=1,format=yuv420p[vout]"
-        )
-        with artifact_path(out_mp4) as temp_mp4:
-            cmd = [
-                "ffmpeg",
-                "-v",
-                "error",
-                "-y",
-                "-i",
-                str(base_mp4),
-                "-i",
-                str(rec_video_path),
-                "-i",
-                str(mask_png),
-                "-i",
-                str(ring_png),
-                "-filter_complex",
-                fc,
-                "-map",
-                "[vout]",
-                "-map",
-                "0:a?",
-                "-t",
-                f"{dur:.3f}",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-video_track_timescale",
-                "15360",
-                "-c:a",
-                "copy",
-                "-movflags",
-                "+faststart",
-                str(temp_mp4),
-            ]
-            r = subprocess.run(cmd, capture_output=True, text=True)
-            if r.returncode != 0:
-                raise RuntimeError("圆形人像叠加失败：\n" + r.stderr[-1200:])
     return out_mp4
 
 

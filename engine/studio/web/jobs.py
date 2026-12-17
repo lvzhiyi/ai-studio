@@ -39,7 +39,6 @@ _STAGE_HINTS = [  # 流水线日志（"[时:分:秒] 出图：……"）以这�
     ("配音", "配音"), ("图生视频", "图生视频"), ("字幕", "字幕"), ("预览视频", "预览视频"),
     ("动作驱动", "动作驱动"), ("首帧", "生成首帧"), ("成片合成", "合成成片"),
     ("对照组", "校准"), ("正样本", "校准"),
-    ("口播", "口播合片"), ("信息卡", "渲染信息卡"),
 ]
 _TIMESTAMP = re.compile(r"^\[\d\d:\d\d:\d\d\]\s*")
 _RATE_LIMIT_RE = re.compile(r"HTTP(?:\s+Error)?\s+429\b|\b429\b.*(?:too many|rate|limit|quota)|Too Many Requests|请求受限（429）", re.IGNORECASE)
@@ -85,7 +84,7 @@ def classify_job_queue(kind: str, argv: list[str], media_env: dict[str, str] | N
         return "remote" if has_image else "local"
     if kind in ("dance-motion", "i2v", "vlog-shot", "vlog-export", "video"):
         return "remote" if has_video else "local"
-    if kind in ("tts", "vlog-variant", "calibrate", "voice-sample", "voice-design", "dance-compose", "dance-pool-import", "media-transcode", "explainer-compose"):
+    if kind in ("tts", "vlog-variant", "calibrate", "voice-sample", "voice-design", "dance-compose", "dance-pool-import", "media-transcode"):
         return "local"
     if kind == "qa-check":
         return ("remote" if has_text else "local") if "--with-vision" in argv else "remote"

@@ -183,8 +183,7 @@ class LocalLatentSyncTest(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for module in (config, explainer.C, web_app):
             self.enterContext(mock.patch.object(module, "ROOT", root))
-        self.manager = self.enterContext(mock.patch.object(web_app, "manager")).return_value
-        self.manager.busy.return_value = False
+        self.enterContext(mock.patch.object(web_app, "manager"))
         self.render = self.enterContext(mock.patch.object(latentsync_local, "render"))
         self.musetalk = self.enterContext(mock.patch.object(avatar_local, "generate_local_avatar_video"))
         self.probe = self.enterContext(mock.patch.object(explainer, "_probe_streams", return_value=(False, True, 60.0)))
@@ -222,14 +221,11 @@ class LocalLatentSyncTest(unittest.TestCase):
         self.musetalk.assert_not_called()
         self.assertEqual(self.video.read_bytes(), b"previous")
 
-    def test_route_rejects_invalid_options_and_busy_project_before_render(self):
+    def test_route_rejects_invalid_options_before_render(self):
         self.assertEqual(self.client.post(self.url, json=[]).status_code, 400)
         self.assertEqual(self.client.post(self.url, content=b" " * 4097).status_code, 400)
         invalid = {"localAvatarOptions": {"tempo": True}}
         self.assertEqual(self.client.post(self.url, json=invalid).status_code, 400)
-        self.manager.busy.return_value = True
-        self.assertEqual(self.client.post(self.url).status_code, 409)
-        self.manager.busy.assert_called_with(f"explainer:local:{self.ident}:compose")
         self.render.assert_not_called()
         self.musetalk.assert_not_called()
 
