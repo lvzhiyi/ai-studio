@@ -4,10 +4,11 @@ import { tmpdir } from 'node:os';
 import type { Response as ExpressResponse } from 'express';
 import { BudgetExceededException } from '../cost/cost.types';
 import { LlmService, UpstreamError } from '../llm/llm.service';
-import { AiResearchService } from './ai-research';
+import { AiResearchService, ResearchProgressEvent } from './ai-research';
 import { IntelligenceController } from './intelligence.controller';
+import { OwnerLock } from './owner-lock';
 import { StudioRequest } from '../auth/session';
-import { query } from './research';
+import { query, research } from './research';
 
 const prev = process.env.INTELLIGENCE_DATA_DIR;
 let dir: string;
@@ -438,5 +439,430 @@ describe('IntelligenceController 与 AiResearchService', () => {
     );
     expect(emptySummaryRes.analysis.status).toBe('fallback');
     expect(emptySummaryRes.analysis.fallbackReason).toContain('未生成有效研究摘要');
+  });
+
+  test('OwnerLock 按 owner 串行执行、跨 owner 并行、异常后释放并清理空队列', async () => {
+    const lock = new OwnerLock();
+    const order: string[] = [];
+
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const p1 = lock.run('owner-a', async () => {
+      order.push('a1-start');
+      await firstGate;
+      order.push('a1-end');
+      return 'one';
+    });
+    const p2 = lock.run('owner-a', async () => {
+      order.push('a2');
+      throw new Error('boom');
+    });
+    const p3 = lock.run('owner-a', async () => {
+      order.push('a3');
+      return 'three';
+    });
+    const pOther = lock.run('owner-b', async () => {
+      order.push('b1');
+      return 'other';
+    });
+
+    // 不同 owner 不会等待 owner-a
+    expect(await pOther).toBe('other');
+    expect(order).toEqual(['a1-start', 'b1']);
+
+    releaseFirst();
+    expect(await p1).toBe('one');
+    await expect(p2).rejects.toThrow('boom');
+    expect(await p3).toBe('three');
+    expect(order).toEqual(['a1-start', 'b1', 'a1-end', 'a2', 'a3']);
+    expect((lock as unknown as { queues: Map<string, unknown> }).queues.size).toBe(0);
+  });
+
+  test('research 支持 Bing 新闻 RSS、Google 旧版 URL 解包、excerpt 清洗及中英文分流', async () => {
+    const nowIso = new Date().toISOString();
+    const nowRfc = new Date().toUTCString();
+    const oldRfc = new Date(Date.now() - 20 * 86400_000).toUTCString();
+
+    const legacyTarget = 'https://legacy.example.com/report/1';
+    const legacyProto = Buffer.concat([
+      Buffer.from([0x08, 0x13, 0x22, Buffer.byteLength(legacyTarget)]),
+      Buffer.from(legacyTarget, 'utf8'),
+    ]).toString('base64url');
+
+    const requested: Array<{ platformHint: string; url: string }> = [];
+    jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
+      const s = String(url);
+      if (s.includes('bing.com/news/search')) {
+        requested.push({ platformHint: 'bing', url: s });
+        return new Response(
+          `<rss><channel>
+            <item>
+              <title>Bing 新闻动态</title>
+              <link>https://www.bing.com/news/apiclick.aspx?tid=1&amp;url=${encodeURIComponent('https://real.example.com/bing-1?utm_source=bing')}</link>
+              <pubDate>${nowRfc}</pubDate>
+              <News:Source>澎湃新闻</News:Source>
+              <description>&lt;p&gt;核心&lt;b&gt;摘要&lt;/b&gt;信息&amp;nbsp;展示&lt;/p&gt;</description>
+            </item>
+            <item>
+              <title>Bing 过期新闻</title>
+              <link>https://www.bing.com/news/apiclick.aspx?url=javascript:alert(1)</link>
+              <pubDate>${oldRfc}</pubDate>
+              <source>旧闻</source>
+            </item>
+            <item>
+              <title>Bing 回退链接</title>
+              <link>https://www.bing.com/news/apiclick.aspx?tid=2</link>
+              <pubDate>${nowRfc}</pubDate>
+              <source>科技日报</source>
+              <description><![CDATA[<div>${'超长摘要内容'.repeat(60)}</div>]]></description>
+            </item>
+          </channel></rss>`,
+          { status: 200 },
+        );
+      }
+      if (s.includes('news.google.com/rss/search')) {
+        requested.push({ platformHint: 'google', url: s });
+        return new Response(
+          `<rss><channel>
+            <item>
+              <title>Google 旧版链接</title>
+              <link>https://news.google.com/rss/articles/${legacyProto}</link>
+              <pubDate>${nowRfc}</pubDate>
+              <source>36氪</source>
+              <description><![CDATA[<a href="https://news.google.com/x">Google 旧版链接</a> &nbsp;深度摘要文本]]></description>
+            </item>
+            <item>
+              <title>Google 新版壳链接</title>
+              <link>https://news.google.com/rss/articles/AU_yqL_modern_opaque_token</link>
+              <pubDate>${nowRfc}</pubDate>
+              <source>界面新闻</source>
+            </item>
+          </channel></rss>`,
+          { status: 200 },
+        );
+      }
+      if (s.includes('hn.algolia.com')) {
+        requested.push({ platformHint: 'hn', url: s });
+        return Response.json({
+          hits: [{ objectID: '11', title: 'English AI story', author: 'bob', created_at: nowIso, points: 33 }],
+        });
+      }
+      if (s.includes('youtube.com/feeds')) {
+        requested.push({ platformHint: 'yt', url: s });
+        return new Response(
+          `<feed>
+            <entry><title>中文大模型解析</title><published>${nowIso}</published><name>CH</name><yt:videoId>v1</yt:videoId></entry>
+            <entry><title>English LLM Breakdown</title><published>${nowIso}</published><name>CH</name><yt:videoId>v2</yt:videoId></entry>
+          </feed>`,
+          { status: 200 },
+        );
+      }
+      return new Response('', { status: 404 });
+    });
+
+    const q = query({
+      topic: '大模型多模态进展',
+      days: 7,
+      deep: false,
+      platforms: ['Bing 新闻', 'Google 新闻', 'Hacker News', 'YouTube'],
+      account: 'UC1234567890123456789012',
+    });
+
+    const out = await research(q, {
+      searchQueries: ['大模型', 'LLM'],
+      searchQueriesByLang: { zh: ['大模型'], en: ['LLM'] },
+    });
+
+    const bingUrl = requested.find((r) => r.platformHint === 'bing')?.url || '';
+    const googleUrl = requested.find((r) => r.platformHint === 'google')?.url || '';
+    const hnUrl = requested.find((r) => r.platformHint === 'hn')?.url || '';
+    expect(bingUrl).toContain('format=rss');
+    expect(bingUrl).toContain('mkt=zh-CN');
+    expect(decodeURIComponent(bingUrl)).toContain('大模型');
+    expect(decodeURIComponent(bingUrl)).toContain('UC1234567890123456789012');
+    expect(googleUrl).toContain('hl=zh-CN');
+    expect(decodeURIComponent(googleUrl)).toContain('when:7d');
+    expect(decodeURIComponent(hnUrl)).toContain('query=LLM');
+
+    const bingHit = out.hits.find((h) => h.title === 'Bing 新闻动态');
+    expect(bingHit?.url).toBe('https://real.example.com/bing-1');
+    expect(bingHit?.author).toBe('澎湃新闻');
+    expect(bingHit?.excerpt).toBe('核心 摘要 信息 展示');
+
+    const bingFallback = out.hits.find((h) => h.title === 'Bing 回退链接');
+    expect(bingFallback?.url).toBe('https://www.bing.com/news/apiclick.aspx?tid=2');
+    expect(bingFallback?.excerpt?.length).toBeLessThanOrEqual(260);
+
+    expect(out.hits.some((h) => h.title === 'Bing 过期新闻')).toBe(false);
+    expect(out.hits.find((h) => h.title === 'Google 旧版链接')?.url).toBe(legacyTarget);
+    expect(out.hits.find((h) => h.title === 'Google 旧版链接')?.excerpt).toContain('深度摘要文本');
+    expect(out.hits.find((h) => h.title === 'Google 新版壳链接')?.url).toBe(
+      'https://news.google.com/rss/articles/AU_yqL_modern_opaque_token',
+    );
+    expect(out.hits.filter((h) => h.platform === 'YouTube')).toHaveLength(2);
+  });
+
+  test('AiResearchService 双语拆词、排除 news.google.com 精读、read="excerpt" 与 synthesize 流式进度节流', async () => {
+    const nowIso = new Date().toISOString();
+    const nowRfc = new Date().toUTCString();
+    const baseNow = Date.now();
+    let fakeNow = baseNow;
+    jest.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+
+    const promptsSeen: string[] = [];
+    const streamText = jest.fn()
+      // 1. planQueries 返回双语 JSON
+      .mockImplementationOnce(async function* () {
+        yield '{"zh":["AI 具身智能"],"en":["embodied AI"]}';
+      })
+      // 2. filterRelevance 保留全部 3 条
+      .mockImplementationOnce(async function* () {
+        yield '{"keep":[1,2,3]}';
+      })
+      // 3. synthesizeReport 多段吐字，触发首包 + >=1500ms 节流进度
+      .mockImplementationOnce(async function* (messages: Array<{ content: string }>) {
+        promptsSeen.push(messages.map((m) => m.content).join('\n'));
+        yield '{"summary":"总结[1][2]';
+        fakeNow = baseNow + 400; // < 1500ms 应节流跳过
+        yield '，具身智能提速。",';
+        fakeNow = baseNow + 1800; // >= 1500ms 应再次推送
+        yield '"findings":[{"point":"进展","detail":"依据[1]","sourceIds":[1]}],"topics":[]}';
+      });
+
+    jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
+      const s = String(url);
+      if (s.includes('bing.com')) {
+        return new Response(
+          `<rss><channel><item><title>具身智能摘要新闻</title><link>https://real.example.com/embodied</link><pubDate>${nowRfc}</pubDate><source>财联社</source><description>摘要内容说明技术细节</description></item></channel></rss>`,
+          { status: 200 },
+        );
+      }
+      if (s.includes('news.google.com')) {
+        return new Response(
+          `<rss><channel><item><title>Google 壳链接条目</title><link>https://news.google.com/rss/articles/AU_yqL_opaque</link><pubDate>${nowRfc}</pubDate><source>媒体</source><description>Google新闻RSS摘要内容</description></item></channel></rss>`,
+          { status: 200 },
+        );
+      }
+      if (s.includes('bsky.app')) {
+        return Response.json({
+          posts: [{ record: { text: 'embodied AI demo', createdAt: nowIso }, author: { handle: 'a.bsky.social' }, uri: 'at://1/p/2', likeCount: 8 }],
+        });
+      }
+      return new Response('', { status: 404 });
+    });
+
+    const ai = new AiResearchService({ streamText } as unknown as LlmService);
+    const events: ResearchProgressEvent[] = [];
+    const readArticlesFn = jest.fn(async (hits, opts) => {
+      // 只应尝试 1 篇（排除 Bluesky 和 news.google.com）
+      opts.onProgress?.(1, 1, 0);
+      expect(hits).toHaveLength(3);
+      return new Map(); // 模拟未成功提取正文，回退使用 RSS excerpt
+    });
+
+    const q = query({
+      topic: '具身智能发展',
+      days: 7,
+      deep: false,
+      platforms: ['Bing 新闻', 'Google 新闻', 'Bluesky'],
+      account: '',
+      mode: 'industry_brief',
+    });
+
+    const res = await ai.run(q, 'local', {
+      onProgress: (ev) => events.push(ev),
+      readArticlesFn,
+    });
+
+    expect(res.analysis.status).toBe('ai');
+    expect(res.analysis.searchQueries).toEqual(['AI 具身智能', 'embodied AI']);
+
+    const readProgress = events.find((e) => e.stage === 'read' && (e.detail?.readDone ?? 0) > 0);
+    expect(readProgress?.detail).toMatchObject({ readDone: 1, readTotal: 1, readSucceeded: 0 });
+    expect(readProgress?.message).toContain('已尝试 1/1，成功 0 篇');
+
+    const synthEvents = events.filter((e) => e.stage === 'synthesize');
+    expect(synthEvents[0]?.message).toContain('已精读 0 篇正文（尝试 1 篇）');
+    // 首包 + 1800ms 两轮吐字进度（第 2 个 chunk 400ms 被节流）
+    const chunkEvents = synthEvents.filter((e) => e.detail?.generatedChars !== undefined);
+    expect(chunkEvents).toHaveLength(2);
+    expect(chunkEvents[1]?.detail?.elapsedSec).toBe(1);
+    expect(chunkEvents[1]?.message).toContain('已生成');
+
+    // 验证 prompt 标记 read="excerpt" 且提示不得编造数字
+    expect(promptsSeen[0]).toContain('read="excerpt"');
+    expect(promptsSeen[0]).toContain('read="title_only"');
+    expect(promptsSeen[0]).toContain('不得编造数字');
+  });
+
+  test('监控编辑 update_watch、定时配置校验、并发更新不丢数据与 runDueScheduledWatchesForOwner', async () => {
+    const controller = new IntelligenceController();
+    const req = {} as StudioRequest;
+    const send = (body: object) => controller.update(req, body as Parameters<IntelligenceController['update']>[1]);
+
+    // 1. 新建支持 schedule（默认不传仍兼容），非法 schedule 拒绝
+    await expect(
+      send({
+        action: 'watch',
+        query: { topic: 'A', days: 7, deep: false, platforms: ['Hacker News'], account: '' },
+        schedule: { enabled: true, intervalHours: 5 },
+      }),
+    ).rejects.toThrow();
+
+    const s1 = await send({
+      action: 'watch',
+      query: { topic: '监控一', days: 7, deep: false, platforms: ['Hacker News'], account: '' },
+      schedule: { enabled: true, intervalHours: 6 },
+    });
+    const id1 = s1.tasks[0].id;
+    expect(s1.tasks[0].schedule).toEqual({ enabled: true, intervalHours: 6 });
+
+    const s2 = await send({
+      action: 'watch',
+      query: { topic: '监控二', days: 7, deep: false, platforms: ['Hacker News'], account: '' },
+      schedule: { enabled: true, intervalHours: 12 },
+    });
+    const id2 = s2.tasks[0].id;
+
+    // 2. update_watch 排除自身去重，禁止与另一条监控重复
+    await expect(
+      send({
+        action: 'update_watch',
+        id: id1,
+        query: { topic: '监控二', days: 7, deep: false, platforms: ['Hacker News'], account: '' },
+      }),
+    ).rejects.toThrow('已有相同监控');
+    await expect(
+      send({
+        action: 'update_watch',
+        id: 'not-exist',
+        query: { topic: 'X', days: 7, deep: false, platforms: ['Hacker News'], account: '' },
+      }),
+    ).rejects.toThrow('找不到监控');
+
+    const updated = await send({
+      action: 'update_watch',
+      id: id1,
+      query: { topic: '监控一', days: 30, deep: true, platforms: ['Hacker News'], account: '' },
+      schedule: { enabled: true, intervalHours: 6 },
+    });
+    expect(updated.tasks.find((t) => t.id === id1)).toMatchObject({ days: 30, deep: true });
+
+    // 3. 并发更新同一 owner 不互相覆盖
+    await Promise.all([
+      send({ action: 'watch', query: { topic: '并发监控A', days: 7, deep: false, platforms: ['Hacker News'], account: '' } }),
+      send({ action: 'watch', query: { topic: '并发监控B', days: 7, deep: false, platforms: ['Hacker News'], account: '' } }),
+      send({ action: 'watch', query: { topic: '并发监控C', days: 7, deep: false, platforms: ['Hacker News'], account: '' } }),
+    ]);
+    const afterConcurrent = controller.get(req);
+    expect(afterConcurrent.tasks.map((t) => t.topic)).toEqual(
+      expect.arrayContaining(['并发监控A', '并发监控B', '并发监控C']),
+    );
+
+    // 4. runDueScheduledWatchesForOwner：暂停跳过、到期执行、未到期跳过、预算超限捕获
+    await send({ action: 'toggle', id: id2 }); // 暂停监控二
+    jest.spyOn(global, 'fetch').mockImplementation(async () =>
+      Response.json({
+        hits: [{ objectID: '1', title: 'HN Story', author: 'a', created_at: new Date().toISOString(), points: 5 }],
+      }),
+    );
+
+    const t0 = Date.now();
+    const ranCount1 = await controller.runDueScheduledWatchesForOwner('local', t0);
+    expect(ranCount1).toBe(1); // 只有 id1 到期且未暂停
+    const afterAuto1 = controller.get(req);
+    expect(afterAuto1.tasks.find((t) => t.id === id1)?.schedule?.lastAutoRunAt).toBe(new Date(t0).toISOString());
+    expect(afterAuto1.history).toHaveLength(1);
+
+    // 1 小时后尚未到 6 小时，不应再执行
+    expect(await controller.runDueScheduledWatchesForOwner('local', t0 + 3600_000)).toBe(0);
+
+    // 6 小时后再次到期，若 AI 抛 BudgetExceededException，应捕获并写入 lastAutoError
+    const aiBudget = {
+      run: jest.fn().mockRejectedValue(new BudgetExceededException('日预算已达上限', 'daily', 10, 10)),
+    } as unknown as AiResearchService;
+    const budgetController = new IntelligenceController(aiBudget);
+    const ranCount2 = await budgetController.runDueScheduledWatchesForOwner('local', t0 + 6 * 3600_000);
+    expect(ranCount2).toBe(1);
+    const afterBudget = budgetController.get(req);
+    expect(afterBudget.tasks.find((t) => t.id === id1)?.schedule?.lastAutoError).toBe('日预算已达上限');
+    expect(afterBudget.tasks.find((t) => t.id === id1)?.schedule?.lastAutoRunAt).toBe(
+      new Date(t0 + 6 * 3600_000).toISOString(),
+    );
+
+    // 5. 其他分支覆盖：Google url= 参数解包、数字实体、仅 en 关键词回退、schedule null 清除、unsave 按 url、未知错误捕获
+    const nowRfc = new Date().toUTCString();
+    jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
+      const s = String(url);
+      if (s.includes('bing.com')) return new Response('not-rss', { status: 200 });
+      if (s.includes('news.google.com')) {
+        return new Response(
+          `<rss><channel><item><title>Google url参数</title><link>https://news.google.com/url?url=${encodeURIComponent('https://site.example.org/post')}</link><pubDate>${nowRfc}</pubDate><source>S</source><description>&#20013;&#x6587; &lt;b&gt;Test&lt;/b&gt;</description></item></channel></rss>`,
+          { status: 200 },
+        );
+      }
+      return Response.json({ hits: [] });
+    });
+    const langFallback = await research(
+      query({ topic: '默认词', days: 7, deep: false, platforms: ['Bing 新闻', 'Google 新闻', 'Hacker News'], account: '' }),
+      { searchQueriesByLang: { en: ['only-en'] } },
+    );
+    expect(langFallback.sources.find((x) => x.platform === 'Bing 新闻')?.error).toBeTruthy();
+    const gHit = langFallback.hits.find((h) => h.title === 'Google url参数');
+    expect(gHit?.url).toBe('https://site.example.org/post');
+    expect(gHit?.excerpt).toBe('中文 Test');
+
+    await expect(
+      send({
+        action: 'watch',
+        query: { topic: 'bad-sched', days: 7, deep: false, platforms: ['Hacker News'], account: '' },
+        schedule: 'invalid',
+      }),
+    ).rejects.toThrow();
+    await expect(
+      send({
+        action: 'watch',
+        query: { topic: 'bad-sched2', days: 7, deep: false, platforms: ['Hacker News'], account: '' },
+        schedule: { enabled: 'yes', intervalHours: 12 },
+      }),
+    ).rejects.toThrow();
+
+    // update_watch 传 schedule: null 清除定时，不传保留原有定时
+    const cleared = await send({
+      action: 'update_watch',
+      id: id1,
+      query: { topic: '监控一', days: 30, deep: true, platforms: ['Hacker News'], account: '' },
+      schedule: null,
+    });
+    expect(cleared.tasks.find((t) => t.id === id1)?.schedule).toBeUndefined();
+
+    // 空 owner 返回 0，非法 owner 抛错
+    expect(await controller.runDueScheduledWatchesForOwner('fresh-owner', t0)).toBe(0);
+    await expect(controller.runDueScheduledWatchesForOwner('../bad', t0)).rejects.toThrow();
+
+    // 定时巡检遇到非 HttpException 通用异常时记录兜底错误提示
+    const sFail = await send({
+      action: 'watch',
+      query: { topic: '异常监控', days: 7, deep: false, platforms: ['Hacker News'], account: '' },
+      schedule: { enabled: true, intervalHours: 24 },
+    });
+    const failId = sFail.tasks[0].id;
+    const errController = new IntelligenceController({
+      run: jest.fn().mockRejectedValue(new Error('unexpected failure')),
+    } as unknown as AiResearchService);
+    expect(await errController.runDueScheduledWatchesForOwner('local', t0)).toBe(1);
+    expect(errController.get(req).tasks.find((t) => t.id === failId)?.schedule?.lastAutoError).toContain(
+      '定时巡检执行失败',
+    );
+
+    // unsave 按 url 删除
+    const ranNow = await send({ action: 'run', query: { topic: 'Google url参数', days: 7, deep: false, platforms: ['Google 新闻'], account: '' } });
+    const urlToSave = ranNow.history[0].hits[0].url;
+    await send({ action: 'save', id: ranNow.history[0].id, url: urlToSave });
+    const afterUrlUnsave = await send({ action: 'unsave', url: urlToSave });
+    expect(afterUrlUnsave.ideas.some((i) => i.url === urlToSave)).toBe(false);
   });
 });

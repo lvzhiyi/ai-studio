@@ -1,6 +1,12 @@
 import { createHash } from 'node:crypto';
 import { safe } from './research';
-import type { RadarItem, RadarSourceStatus, RadarTrack } from './radar.types';
+import type {
+  CustomRadarTrack,
+  RadarItem,
+  RadarSourceKind,
+  RadarSourceStatus,
+  RadarTrack,
+} from './radar.types';
 
 const SOURCE_TIMEOUT_MS = 10_000;
 const MAX_BODY_BYTES = 4_000_000;
@@ -34,8 +40,35 @@ function cleanText(value: unknown, max: number): string {
   return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, max) : '';
 }
 
+function cleanHtmlSummary(value: string, max: number): string {
+  if (!value) return '';
+  const stripped = value
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;|&#160;/gi, ' ')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;|&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+  return cleanText(stripped, max);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildKeywordRegex(keywords: string[]): RegExp | null {
+  const escaped = keywords
+    .map((k) => k.trim())
+    .filter(Boolean)
+    .slice(0, 12)
+    .map(escapeRegExp);
+  if (!escaped.length) return null;
+  return new RegExp(escaped.join('|'), 'i');
+}
+
 function xmlTag(xml: string, name: string): string {
-  const raw = new RegExp('<' + name + '(?: [^>]*)?>([\\s\\S]*?)</' + name + '>').exec(xml)?.[1] || '';
+  const raw = new RegExp('<' + name + '(?: [^>]*)?>([\\s\\S]*?)</' + name + '>', 'i').exec(xml)?.[1] || '';
   return raw
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
     .replace(/&quot;/g, '"')
@@ -217,7 +250,10 @@ interface HfModelEntry {
   pipeline_tag?: string;
 }
 
-async function fetchHuggingFace(signal?: AbortSignal): Promise<RadarItem[]> {
+async function fetchHuggingFace(
+  signal?: AbortSignal,
+  track: RadarTrack = 'ai_opensource',
+): Promise<RadarItem[]> {
   const source = 'Hugging Face';
   const nowIso = new Date().toISOString();
   const headers = { 'User-Agent': GITHUB_USER_AGENT };
@@ -242,7 +278,7 @@ async function fetchHuggingFace(signal?: AbortSignal): Promise<RadarItem[]> {
         );
         items.push({
           id: radarItemId(source, url),
-          track: 'ai_opensource',
+          track,
           source,
           title,
           url,
@@ -280,7 +316,7 @@ async function fetchHuggingFace(signal?: AbortSignal): Promise<RadarItem[]> {
       const summary = model.pipeline_tag ? `模型任务：${cleanText(model.pipeline_tag, 60)}` : undefined;
       items.push({
         id: radarItemId(source, url),
-        track: 'ai_opensource',
+        track,
         source,
         title: modelId,
         url,
@@ -313,12 +349,13 @@ interface BilibiliVideo {
 async function fetchBilibili(
   track: RadarTrack,
   source: string,
-  pattern: RegExp,
+  pattern: RegExp | null,
   fallbackTop8: boolean,
   signal?: AbortSignal,
 ): Promise<RadarItem[]> {
+  if (!pattern) return [];
   const nowIso = new Date().toISOString();
-  const text = await fetchText('https://api.bilibili.com/x/web-interface/popular?ps=25&pn=1', {
+  const text = await fetchText('https://api.bilibili.com/x/web-interface/popular?ps=50&pn=1', {
     headers: {
       'User-Agent': BILIBILI_USER_AGENT,
       Referer: 'https://www.bilibili.com/',
@@ -375,41 +412,202 @@ async function fetchBilibili(
     .slice(0, 8);
 }
 
-async function fetchGoogleNewsBusiness(signal?: AbortSignal): Promise<RadarItem[]> {
-  const source = 'Google 新闻商业出海';
+function resolveBingNewsUrl(rawLink: string): string {
+  const parsed = URL.parse(rawLink);
+  if (!parsed) return '';
+  if (
+    /(?:^|\.)bing\.com$/i.test(parsed.hostname) &&
+    parsed.pathname.toLowerCase().includes('/news/apiclick.aspx')
+  ) {
+    const target = parsed.searchParams.get('url');
+    if (target !== null) {
+      return target ? safe(target) : '';
+    }
+  }
+  return safe(rawLink);
+}
+
+async function fetchRssFeed(
+  track: RadarTrack,
+  source: string,
+  url: string,
+  options: {
+    resolveUrl: (rawLink: string) => string;
+    authorTags: string[];
+    signal?: AbortSignal;
+  },
+): Promise<RadarItem[]> {
   const nowIso = new Date().toISOString();
-  const params = new URLSearchParams({
-    q: '(AI 出海 OR 独立开发 OR SaaS 创业 OR 跨境电商) when:7d',
-    hl: 'zh-CN',
-    gl: 'CN',
-    ceid: 'CN:zh-Hans',
-  });
-  const xml = await fetchText(`https://news.google.com/rss/search?${params.toString()}`, {
+  const xml = await fetchText(url, {
     headers: { 'User-Agent': GITHUB_USER_AGENT },
-    signal,
+    signal: options.signal,
   });
   if (!xml.includes('<rss')) throw new Error('来源格式不可用');
 
   const items: RadarItem[] = [];
-  for (const chunk of xml.split('<item>').slice(1)) {
+  for (const chunk of xml.split(/<item(?:\s[^>]*)?>/i).slice(1)) {
     const title = cleanText(xmlTag(chunk, 'title'), 200);
-    const url = safe(xmlTag(chunk, 'link'));
-    if (!url || !title) continue;
-    const author = cleanText(xmlTag(chunk, 'source'), 80);
+    const link = options.resolveUrl(xmlTag(chunk, 'link'));
+    if (!link || !title) continue;
+    let rawAuthor = '';
+    for (const tagName of options.authorTags) {
+      rawAuthor = xmlTag(chunk, tagName);
+      if (rawAuthor) break;
+    }
+    const author = cleanText(rawAuthor, 80);
+    const summary = cleanHtmlSummary(xmlTag(chunk, 'description'), 240);
     items.push({
-      id: radarItemId(source, url),
-      track: 'business_global',
+      id: radarItemId(source, link),
+      track,
       source,
       title,
-      url,
+      url: link,
       ...(author ? { author } : {}),
       date: isoDate(xmlTag(chunk, 'pubDate'), nowIso),
       scoreValue: 0,
       scoreLabel: author ? `媒体 · ${author}` : '近期报道',
+      ...(summary ? { summary } : {}),
     });
     if (items.length >= 15) break;
   }
   return items;
+}
+
+async function fetchGoogleNews(
+  track: RadarTrack,
+  source: string,
+  q: string,
+  signal?: AbortSignal,
+): Promise<RadarItem[]> {
+  if (!q.trim()) return [];
+  const params = new URLSearchParams({
+    q,
+    hl: 'zh-CN',
+    gl: 'CN',
+    ceid: 'CN:zh-Hans',
+  });
+  return fetchRssFeed(track, source, `https://news.google.com/rss/search?${params.toString()}`, {
+    resolveUrl: safe,
+    authorTags: ['source'],
+    signal,
+  });
+}
+
+async function fetchBingNews(
+  track: RadarTrack,
+  source: string,
+  q: string,
+  signal?: AbortSignal,
+): Promise<RadarItem[]> {
+  if (!q.trim()) return [];
+  const params = new URLSearchParams({
+    q,
+    format: 'rss',
+    mkt: 'zh-CN',
+  });
+  return fetchRssFeed(track, source, `https://www.bing.com/news/search?${params.toString()}`, {
+    resolveUrl: resolveBingNewsUrl,
+    authorTags: ['News:Source', 'source'],
+    signal,
+  });
+}
+
+function formatGithubKeywordQuery(keywords: string[], since14d: string): string {
+  const terms = keywords
+    .map((k) => k.replace(/"/g, '').trim())
+    .filter(Boolean)
+    .map((k) => (/\s/.test(k) ? `"${k}"` : k));
+  if (!terms.length) return `created:>${since14d}`;
+  const clause = terms.length === 1 ? terms[0] : `(${terms.join(' OR ')})`;
+  return `${clause} created:>${since14d}`;
+}
+
+function tasksForCustomTrack(
+  track: RadarTrack,
+  customTrack: CustomRadarTrack,
+  signal?: AbortSignal,
+): SourceTask[] {
+  const keywords = customTrack.keywords.map((k) => k.trim()).filter(Boolean);
+  const since14d = daysAgoDate(14);
+  const since14dSec = Math.floor((Date.now() - 14 * 86_400_000) / 1000);
+  const seenSources = new Set<RadarSourceKind>();
+  const tasks: SourceTask[] = [];
+
+  for (const kind of customTrack.sources) {
+    if (seenSources.has(kind)) continue;
+    seenSources.add(kind);
+    switch (kind) {
+      case 'github':
+        tasks.push({
+          source: 'GitHub 飙升',
+          run: () =>
+            keywords.length
+              ? fetchGithubRepos(
+                  track,
+                  'GitHub 飙升',
+                  formatGithubKeywordQuery(keywords, since14d),
+                  signal,
+                )
+              : Promise.resolve([]),
+        });
+        break;
+      case 'hackernews': {
+        const hnParams = new URLSearchParams({
+          query: keywords.join(' '),
+          tags: 'story',
+          numericFilters: `created_at_i>${since14dSec}`,
+          hitsPerPage: '20',
+          removeWordsIfNoResults: 'allOptional',
+        });
+        tasks.push({
+          source: 'Hacker News',
+          run: () =>
+            keywords.length
+              ? fetchHackerNews(
+                  track,
+                  'Hacker News',
+                  `https://hn.algolia.com/api/v1/search?${hnParams.toString()}`,
+                  signal,
+                )
+              : Promise.resolve([]),
+        });
+        break;
+      }
+      case 'huggingface':
+        tasks.push({
+          source: 'Hugging Face',
+          run: () => fetchHuggingFace(signal, track),
+        });
+        break;
+      case 'bilibili': {
+        const pattern = buildKeywordRegex(keywords);
+        tasks.push({
+          source: 'B站热门',
+          run: () => fetchBilibili(track, 'B站热门', pattern, false, signal),
+        });
+        break;
+      }
+      case 'google_news':
+        tasks.push({
+          source: 'Google 新闻',
+          run: () =>
+            fetchGoogleNews(
+              track,
+              'Google 新闻',
+              keywords.length ? `(${keywords.join(' OR ')}) when:7d` : '',
+              signal,
+            ),
+        });
+        break;
+      case 'bing_news':
+        tasks.push({
+          source: 'Bing 新闻',
+          run: () => fetchBingNews(track, 'Bing 新闻', keywords.join(' OR '), signal),
+        });
+        break;
+    }
+  }
+  return tasks;
 }
 
 function sourceErrorMessage(error: unknown): string {
@@ -422,7 +620,14 @@ interface SourceTask {
   run: () => Promise<RadarItem[]>;
 }
 
-function tasksForTrack(track: RadarTrack, signal?: AbortSignal): SourceTask[] {
+function tasksForTrack(
+  track: RadarTrack,
+  signal?: AbortSignal,
+  customTrack?: CustomRadarTrack,
+): SourceTask[] {
+  if (customTrack) {
+    return tasksForCustomTrack(track, customTrack, signal);
+  }
   const since14d = daysAgoDate(14);
   if (track === 'ai_opensource') {
     return [
@@ -442,7 +647,7 @@ function tasksForTrack(track: RadarTrack, signal?: AbortSignal): SourceTask[] {
       },
       {
         source: 'Hugging Face',
-        run: () => fetchHuggingFace(signal),
+        run: () => fetchHuggingFace(signal, 'ai_opensource'),
       },
       {
         source: 'B站热门',
@@ -451,44 +656,54 @@ function tasksForTrack(track: RadarTrack, signal?: AbortSignal): SourceTask[] {
     ];
   }
 
-  return [
-    {
-      source: 'HN 创业与产品',
-      run: () =>
-        fetchHackerNews(
-          'business_global',
-          'HN 创业与产品',
-          'https://hn.algolia.com/api/v1/search_by_date?tags=show_hn&numericFilters=points>15&hitsPerPage=20',
-          signal,
-        ),
-    },
-    {
-      source: 'GitHub 商业工具',
-      run: () =>
-        fetchGithubRepos(
-          'business_global',
-          'GitHub 商业工具',
-          `saas OR automation OR agent OR indie OR workflow created:>${since14d}`,
-          signal,
-        ),
-    },
-    {
-      source: 'Google 新闻商业出海',
-      run: () => fetchGoogleNewsBusiness(signal),
-    },
-    {
-      source: 'B站商业财经',
-      run: () => fetchBilibili('business_global', 'B站商业财经', BUSINESS_BILI_PATTERN, false, signal),
-    },
-  ];
+  if (track === 'business_global') {
+    return [
+      {
+        source: 'HN 创业与产品',
+        run: () =>
+          fetchHackerNews(
+            'business_global',
+            'HN 创业与产品',
+            'https://hn.algolia.com/api/v1/search_by_date?tags=show_hn&numericFilters=points>15&hitsPerPage=20',
+            signal,
+          ),
+      },
+      {
+        source: 'GitHub 商业工具',
+        run: () =>
+          fetchGithubRepos(
+            'business_global',
+            'GitHub 商业工具',
+            `saas OR automation OR agent OR indie OR workflow created:>${since14d}`,
+            signal,
+          ),
+      },
+      {
+        source: 'Google 新闻商业出海',
+        run: () =>
+          fetchGoogleNews(
+            'business_global',
+            'Google 新闻商业出海',
+            '(AI 出海 OR 独立开发 OR SaaS 创业 OR 跨境电商) when:7d',
+            signal,
+          ),
+      },
+      {
+        source: 'B站商业财经',
+        run: () => fetchBilibili('business_global', 'B站商业财经', BUSINESS_BILI_PATTERN, false, signal),
+      },
+    ];
+  }
+
+  return [];
 }
 
 export async function fetchRadarSources(
   track: RadarTrack,
-  options?: { signal?: AbortSignal },
+  options?: { signal?: AbortSignal; customTrack?: CustomRadarTrack },
 ): Promise<{ items: RadarItem[]; sources: RadarSourceStatus[] }> {
   const signal = options?.signal;
-  const tasks = tasksForTrack(track, signal);
+  const tasks = tasksForTrack(track, signal, options?.customTrack);
 
   const batches = await Promise.all(
     tasks.map(async (task) => {

@@ -1,12 +1,14 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StudioRequest } from '../auth/session';
 import { BudgetExceededException } from '../cost/cost.types';
 import { LlmCostContext, LlmService, UpstreamError } from '../llm/llm.service';
+import { OwnerLock } from './owner-lock';
 import { RadarController } from './radar.controller';
 import { RadarService } from './radar.service';
 import { fetchRadarSources, radarItemId } from './radar-sources';
+import type { CustomRadarTrack } from './radar.types';
 
 const prevDataDir = process.env.INTELLIGENCE_DATA_DIR;
 const prevGithubToken = process.env.GITHUB_TOKEN;
@@ -34,6 +36,7 @@ describe('Radar Sources (radar-sources.ts)', () => {
     const nowSec = Math.floor(Date.now() / 1000);
     let capturedGithubAuth = '';
 
+    let capturedBiliUrl = '';
     jest.spyOn(global, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
       if (url.includes('api.github.com')) {
@@ -90,6 +93,7 @@ describe('Radar Sources (radar-sources.ts)', () => {
         ]);
       }
       if (url.includes('api.bilibili.com')) {
+        capturedBiliUrl = url;
         return Response.json({
           code: 0,
           data: {
@@ -121,6 +125,7 @@ describe('Radar Sources (radar-sources.ts)', () => {
 
     const result = await fetchRadarSources('ai_opensource');
     expect(capturedGithubAuth).toBe('Bearer ghp_test_token');
+    expect(capturedBiliUrl).toBe('https://api.bilibili.com/x/web-interface/popular?ps=50&pn=1');
     expect(result.sources).toHaveLength(4);
     expect(result.sources.every((s) => s.error === '')).toBe(true);
 
@@ -233,7 +238,7 @@ describe('Radar Sources (radar-sources.ts)', () => {
       }
       if (url.includes('news.google.com')) {
         return new Response(
-          `<rss><channel><item><title><![CDATA[AI 出海 SaaS 收入破千万]]></title><link>https://news.example.com/a?utm_medium=rss</link><pubDate>${nowRfc}</pubDate><source>36氪</source></item></channel></rss>`,
+          `<rss><channel><item><title><![CDATA[AI 出海 SaaS 收入破千万]]></title><link>https://news.example.com/a?utm_medium=rss</link><description><![CDATA[<a href="https://news.example.com/a">AI 出海 SaaS 突破</a>&nbsp;&nbsp;<font color="#666">36氪深度报道</font>]]></description><pubDate>${nowRfc}</pubDate><source>36氪</source></item></channel></rss>`,
           { status: 200 },
         );
       }
@@ -271,15 +276,217 @@ describe('Radar Sources (radar-sources.ts)', () => {
     expect(result.sources.every((s) => s.error === '')).toBe(true);
     expect(result.items.some((i) => i.source === 'HN 创业与产品' && i.scoreLabel === '76 积分')).toBe(true);
     expect(result.items.some((i) => i.source === 'GitHub 商业工具' && i.scoreLabel === '610 ⭐')).toBe(true);
-    expect(
-      result.items.some(
-        (i) => i.source === 'Google 新闻商业出海' && i.url === 'https://news.example.com/a',
-      ),
-    ).toBe(true);
+    const googleItem = result.items.find((i) => i.source === 'Google 新闻商业出海');
+    expect(googleItem?.url).toBe('https://news.example.com/a');
+    expect(googleItem?.summary).toBe('AI 出海 SaaS 突破 36氪深度报道');
     // Only business-related Bilibili video is kept; gaming video is excluded
     const biliItems = result.items.filter((i) => i.source === 'B站商业财经');
     expect(biliItems).toHaveLength(1);
     expect(biliItems[0].title).toContain('出海');
+  });
+
+  test('自定义赛道动态采集 6 类数据源、安全转义 B站关键词与 Bing apiclick URL 提取', async () => {
+    const nowIso = new Date().toISOString();
+    const nowRfc = new Date().toUTCString();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const seenUrls: string[] = [];
+
+    jest.spyOn(global, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      seenUrls.push(url);
+      if (url.includes('api.github.com')) {
+        return Response.json({
+          items: [
+            {
+              full_name: 'open/embodied-c++',
+              html_url: 'https://github.com/open/embodied-c++',
+              description: 'Robotics stack in C++',
+              stargazers_count: 330,
+              created_at: nowIso,
+              owner: { login: 'open' },
+            },
+          ],
+        });
+      }
+      if (url.includes('hn.algolia.com')) {
+        return Response.json({
+          hits: [
+            {
+              objectID: '8801',
+              title: 'Embodied AI benchmarks',
+              url: 'https://robotics.example.com/bench',
+              author: 'alice',
+              created_at: nowIso,
+              points: 180,
+              num_comments: 24,
+            },
+          ],
+        });
+      }
+      if (url.includes('huggingface.co/api/daily_papers')) {
+        return Response.json([
+          {
+            publishedAt: nowIso,
+            paper: {
+              id: '2602.00010',
+              title: 'Humanoid Control Policy',
+              summary: 'Whole-body control',
+              upvotes: 45,
+            },
+          },
+        ]);
+      }
+      if (url.includes('api.bilibili.com')) {
+        return Response.json({
+          code: 0,
+          data: {
+            list: [
+              {
+                bvid: 'BV1robo001',
+                title: 'C++ 具身智能机器人实测',
+                tname: '科技',
+                desc: '人形机器人动态平衡',
+                pubdate: nowSec,
+                owner: { name: '机器人实验室' },
+                stat: { view: 66_000 },
+              },
+              {
+                bvid: 'BV1cook002',
+                title: '家常红烧肉教程',
+                tname: '美食',
+                desc: '美食日常',
+                pubdate: nowSec,
+                owner: { name: '厨师' },
+                stat: { view: 500_000 },
+              },
+            ],
+          },
+        });
+      }
+      if (url.includes('news.google.com')) {
+        return new Response(
+          `<rss><channel><item><title>具身智能融资动态</title><link>https://gn.example.com/1</link><description><![CDATA[<p>多模态<b>机器人</b>融资创新高</p>]]></description><pubDate>${nowRfc}</pubDate><source>机器之心</source></item></channel></rss>`,
+          { status: 200 },
+        );
+      }
+      if (url.includes('bing.com/news/search')) {
+        return new Response(
+          `<rss><channel>` +
+            `<item><title>人形机器人量产加速</title><link>https://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;url=https%3A%2F%2F36kr.com%2Fp%2F999%3Futm_source%3Dbing&amp;c=1</link><description><![CDATA[<div>产业进入<b>放量期</b>&nbsp;产业链受关注</div>]]></description><pubDate>${nowRfc}</pubDate><News:Source>36氪</News:Source></item>` +
+            `<item><title>恶意跳转链接应被过滤</title><link>https://www.bing.com/news/apiclick.aspx?url=javascript%3Aalert(1)</link><description>xss</description><pubDate>${nowRfc}</pubDate></item>` +
+            `</channel></rss>`,
+          { status: 200 },
+        );
+      }
+      return new Response('', { status: 404 });
+    });
+
+    const customTrack: CustomRadarTrack = {
+      id: 'custom_robotics',
+      label: '具身智能与机器人',
+      shortDesc: '关注人形机器人与 C++ 控制',
+      keywords: ['C++', 'embodied ai', '人形机器人'],
+      sources: ['github', 'hackernews', 'huggingface', 'bilibili', 'google_news', 'bing_news', 'github'],
+      createdAt: nowIso,
+    };
+
+    const result = await fetchRadarSources(customTrack.id, { customTrack });
+    expect(result.sources).toHaveLength(6);
+    expect(result.sources.every((s) => s.error === '')).toBe(true);
+    expect(result.items.every((i) => i.track === 'custom_robotics')).toBe(true);
+
+    // GitHub query quotes multi-word keywords
+    const ghUrl = seenUrls.find((u) => u.includes('api.github.com'))!;
+    expect(new URL(ghUrl).searchParams.get('q')).toContain('"embodied ai"');
+
+    // HN query targets search endpoint with 14-day numeric filter
+    const hnUrl = seenUrls.find((u) => u.includes('hn.algolia.com'))!;
+    expect(hnUrl).toContain('/api/v1/search?');
+    expect(new URL(hnUrl).searchParams.get('numericFilters')).toContain('created_at_i>');
+
+    // Hugging Face sets track to custom track ID
+    const hfItem = result.items.find((i) => i.source === 'Hugging Face');
+    expect(hfItem?.track).toBe('custom_robotics');
+
+    // Bilibili escapes C++ safely (no regex crash / no unescaped + matching everything) and excludes cooking
+    const biliItems = result.items.filter((i) => i.source === 'B站热门');
+    expect(biliItems).toHaveLength(1);
+    expect(biliItems[0].title).toContain('C++');
+
+    // Google News uses OR query when:7d and cleans description
+    const gUrl = seenUrls.find((u) => u.includes('news.google.com'))!;
+    expect(new URL(gUrl).searchParams.get('q')).toBe('(C++ OR embodied ai OR 人形机器人) when:7d');
+    const gItem = result.items.find((i) => i.source === 'Google 新闻');
+    expect(gItem?.summary).toBe('多模态 机器人 融资创新高');
+
+    // Bing News unwraps real URL, runs safe(), extracts News:Source and cleans description
+    const bingItems = result.items.filter((i) => i.source === 'Bing 新闻');
+    expect(bingItems).toHaveLength(1);
+    expect(bingItems[0]).toMatchObject({
+      url: 'https://36kr.com/p/999',
+      author: '36氪',
+      summary: '产业进入 放量期 产业链受关注',
+    });
+
+    // Unknown track without customTrack returns empty safely
+    const unknown = await fetchRadarSources('custom_unknown');
+    expect(unknown).toEqual({ items: [], sources: [] });
+  });
+
+  test('数据源异常格式、空关键词自定义赛道与 Bing 直链回退边界处理', async () => {
+    const nowRfc = new Date().toUTCString();
+    jest.spyOn(global, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('huggingface.co')) {
+        return new Response('', { status: 500 });
+      }
+      if (url.includes('api.bilibili.com')) {
+        return Response.json({ code: -400, data: null });
+      }
+      if (url.includes('news.google.com')) {
+        return new Response('<html>not rss</html>', { status: 200 });
+      }
+      if (url.includes('bing.com/news/search')) {
+        return new Response(
+          `<rss><channel><item><title>Bing 直链新闻</title><link>https://direct.example.com/news/1</link><pubDate>${nowRfc}</pubDate></item></channel></rss>`,
+          { status: 200 },
+        );
+      }
+      return Response.json({ items: [], hits: [] });
+    });
+
+    const res = await fetchRadarSources('custom_edge', {
+      customTrack: {
+        id: 'custom_edge',
+        label: '边界测试',
+        shortDesc: '',
+        keywords: ['Agent'],
+        sources: ['huggingface', 'bilibili', 'google_news', 'bing_news'],
+        createdAt: new Date().toISOString(),
+      },
+    });
+
+    expect(res.sources.find((s) => s.source === 'Hugging Face')?.error).toBe('HTTP 500');
+    expect(res.sources.find((s) => s.source === 'B站热门')?.error).toBe('网络超时或来源暂不可用');
+    expect(res.sources.find((s) => s.source === 'Google 新闻')?.error).toBe('网络超时或来源暂不可用');
+    const bing = res.items.find((i) => i.source === 'Bing 新闻');
+    expect(bing).toMatchObject({
+      url: 'https://direct.example.com/news/1',
+      scoreLabel: '近期报道',
+    });
+
+    const emptyKw = await fetchRadarSources('custom_empty_kw', {
+      customTrack: {
+        id: 'custom_empty_kw',
+        label: '空词',
+        shortDesc: '',
+        keywords: ['   '],
+        sources: ['github', 'hackernews', 'bilibili', 'google_news', 'bing_news'],
+        createdAt: new Date().toISOString(),
+      },
+    });
+    expect(emptyKw.items).toEqual([]);
+    expect(emptyKw.sources.every((s) => s.error === '')).toBe(true);
   });
 });
 
@@ -687,5 +894,243 @@ describe('RadarService & RadarController', () => {
     service.ingestExternal('cap_user', makeBatch(100));
     const capped = service.ingestExternal('cap_user', makeBatch(200));
     expect(capped.externalItems).toHaveLength(200);
+  });
+
+  test('旧版 radar-*.json 自动补齐默认 customTracks 与 schedule', () => {
+    writeFileSync(
+      join(dir, 'radar-legacy.json'),
+      JSON.stringify({ snapshots: {}, externalItems: [] }),
+    );
+    const service = new RadarService({ streamText: () => null } as unknown as LlmService);
+    const state = service.getState('legacy');
+    expect(state.customTracks).toEqual([]);
+    expect(state.schedule).toEqual({ enabled: false, intervalHours: 12, tracks: [] });
+  });
+
+  test('自定义赛道 CRUD、参数校验、真实赛道标签注入与删除级联清理', async () => {
+    let capturedUserPrompt = '';
+    const streamText = jest.fn((messages) => {
+      capturedUserPrompt = messages[1].content;
+      return (async function* () {
+        yield JSON.stringify({ clusters: [] });
+      })();
+    });
+    const service = new RadarService({ streamText } as unknown as LlmService, new OwnerLock());
+    const controller = new RadarController(service);
+    const req = { studioUser: 'creator' } as StudioRequest;
+
+    // Validation errors
+    await expect(controller.saveTrack(req, { label: 'A', keywords: ['AI'], sources: ['github'] })).rejects.toThrow();
+    await expect(controller.saveTrack(req, { label: '合法名称', keywords: [], sources: ['github'] })).rejects.toThrow();
+    await expect(controller.saveTrack(req, { label: '合法名称', keywords: ['AI'], sources: ['invalid_source'] })).rejects.toThrow();
+    await expect(controller.saveTrack(req, { id: '../evil', label: '合法名称', keywords: ['AI'], sources: ['github'] })).rejects.toThrow();
+    await expect(controller.saveTrack(req, { label: '合法名称', shortDesc: 'x'.repeat(81), keywords: ['AI'], sources: ['github'] })).rejects.toThrow();
+    await expect(controller.deleteTrack(req, 'ai_opensource')).rejects.toThrow();
+
+    // Create custom track without explicit ID
+    const created = await controller.saveTrack(req, {
+      label: '低空经济',
+      shortDesc: 'eVTOL 与无人机',
+      keywords: ['eVTOL', '无人机', 'eVTOL'],
+      sources: ['bing_news', 'bilibili'],
+    });
+    expect(created.customTracks).toHaveLength(1);
+    const track = created.customTracks![0];
+    expect(track.id).toMatch(/^custom_[a-f0-9]{8}$/);
+    expect(track.keywords).toEqual(['eVTOL', '无人机']);
+
+    // Update existing custom track keeps createdAt
+    const updated = await controller.saveTrack(req, {
+      id: track.id,
+      label: '低空经济观察',
+      shortDesc: '聚焦城市空中交通',
+      keywords: ['eVTOL', '低空经济'],
+      sources: ['bing_news', 'google_news'],
+    });
+    expect(updated.customTracks).toHaveLength(1);
+    expect(updated.customTracks![0].createdAt).toBe(track.createdAt);
+    expect(updated.customTracks![0].label).toBe('低空经济观察');
+
+    // Ingest external item for custom track & refresh custom track with real label in LLM prompt
+    controller.ingest(req, {
+      items: [
+        {
+          title: '某飞行汽车试飞爆火',
+          url: 'https://www.douyin.com/video/evtol1',
+          platform: '抖音',
+          track: track.id,
+          views: 30_000,
+        },
+      ],
+    });
+
+    const owner = 'ab72f56b4d23c1a272f5f027e22c2a3f65c4a7b9f8d9a38c4e5b2f8d722a11c0';
+    // Test via service with customTrack passed into refresh
+    const aliceTrackOwner = created.customTracks![0];
+    expect(aliceTrackOwner.id).toMatch(/^custom_/);
+    // Refresh via controller with mocked fetchRadarSources
+    jest.spyOn(global, 'fetch').mockResolvedValue(
+      new Response(
+        '<rss><channel><item><title>eVTOL 获批</title><link>https://news.example.com/evtol</link><description>详细进展</description></item></channel></rss>',
+        { status: 200 },
+      ),
+    );
+    const refreshed = await controller.refresh(req, { track: track.id });
+    expect(refreshed.snapshots[track.id]).toBeDefined();
+    expect(capturedUserPrompt).toContain('赛道：低空经济观察');
+    expect(owner).toHaveLength(64);
+
+    // Add custom track to schedule, then delete track and verify cascade cleanup
+    await controller.saveSchedule(req, {
+      enabled: true,
+      intervalHours: 6,
+      tracks: ['ai_opensource', track.id],
+    });
+    const afterDelete = await controller.deleteTrack(req, track.id);
+    expect(afterDelete.customTracks).toEqual([]);
+    expect(afterDelete.snapshots[track.id]).toBeUndefined();
+    expect(afterDelete.externalItems).toEqual([]);
+    expect(afterDelete.schedule?.tracks).toEqual(['ai_opensource']);
+
+    // Cap at 10 custom tracks
+    for (let i = 0; i < 10; i++) {
+      await service.saveCustomTrack('cap_tracks', {
+        id: `custom_track_${i}`,
+        label: `赛道名称${i}`,
+        keywords: ['AI'],
+        sources: ['github'],
+      });
+    }
+    await expect(
+      service.saveCustomTrack('cap_tracks', {
+        label: '第十一条',
+        keywords: ['AI'],
+        sources: ['github'],
+      }),
+    ).rejects.toThrow('自定义赛道最多支持 10 条');
+  });
+
+  test('定时巡检配置校验、到期执行、BudgetExceededException 捕获与并发锁不互相覆盖', async () => {
+    const service = new RadarService({ streamText: () => null } as unknown as LlmService, new OwnerLock());
+    const controller = new RadarController(service);
+    const req = { studioUser: 'sched_user' } as StudioRequest;
+
+    // Schedule validation errors
+    await expect(controller.saveSchedule(req, { enabled: 'yes', intervalHours: 12, tracks: [] })).rejects.toThrow();
+    await expect(controller.saveSchedule(req, { enabled: true, intervalHours: 8, tracks: [] })).rejects.toThrow();
+    await expect(controller.saveSchedule(req, { enabled: true, intervalHours: 12, tracks: ['custom_missing'] })).rejects.toThrow();
+
+    // Disabled schedule runs 0
+    expect(await service.runDueScheduledRadarForOwner('local')).toBe(0);
+
+    await service.saveSchedule('local', {
+      enabled: true,
+      intervalHours: 6,
+      tracks: ['ai_opensource', 'business_global'],
+    });
+
+    const mockFetch = async (track: string) => ({
+      items: [
+        {
+          id: radarItemId('Hacker News', `https://news.ycombinator.com/item?id=${track}`),
+          track,
+          source: 'Hacker News',
+          title: `Trend ${track}`,
+          url: `https://news.ycombinator.com/item?id=${track}`,
+          date: new Date().toISOString(),
+          scoreValue: 50,
+          scoreLabel: '50 积分',
+        },
+      ],
+      sources: [{ source: 'Hacker News', count: 1, error: '' }],
+    });
+
+    const t0 = Date.parse('2026-06-01T00:00:00Z');
+    const ran1 = await service.runDueScheduledRadarForOwner('local', t0, { fetchSourcesFn: mockFetch });
+    expect(ran1).toBe(2);
+    const stateAfter1 = service.getState('local');
+    expect(stateAfter1.snapshots.ai_opensource).toBeDefined();
+    expect(stateAfter1.snapshots.business_global).toBeDefined();
+    expect(stateAfter1.schedule?.lastAutoRunAt).toBe('2026-06-01T00:00:00.000Z');
+    expect(stateAfter1.schedule?.lastAutoError).toBeUndefined();
+
+    // Not due yet (5h later < 6h)
+    expect(
+      await service.runDueScheduledRadarForOwner('local', t0 + 5 * 3_600_000, {
+        fetchSourcesFn: mockFetch,
+      }),
+    ).toBe(0);
+
+    // BudgetExceededException on one track is caught and recorded in lastAutoError without throwing
+    const budgetService = new RadarService(
+      {
+        streamText: () =>
+          (async function* () {
+            throw new BudgetExceededException('已达日预算上限', 'daily', 10, 10);
+          })(),
+      } as unknown as LlmService,
+      new OwnerLock(),
+    );
+    const ranBudget = await budgetService.runDueScheduledRadarForOwner('local', t0 + 6 * 3_600_000, {
+      fetchSourcesFn: mockFetch,
+    });
+    expect(ranBudget).toBe(2);
+    const stateAfterBudget = budgetService.getState('local');
+    expect(stateAfterBudget.schedule?.lastAutoRunAt).toBe('2026-06-01T06:00:00.000Z');
+    expect(stateAfterBudget.schedule?.lastAutoError).toContain('已达日预算上限');
+
+    // Concurrent refresh on two tracks preserves both snapshots via OwnerLock
+    const concurrentService = new RadarService({ streamText: () => null } as unknown as LlmService, new OwnerLock());
+    await Promise.all([
+      concurrentService.refresh('concurrent_owner', 'ai_opensource', {
+        fetchSourcesFn: async (track) => {
+          await new Promise((r) => setTimeout(r, 25));
+          return mockFetch(track);
+        },
+      }),
+      concurrentService.refresh('concurrent_owner', 'business_global', {
+        fetchSourcesFn: async (track) => {
+          await new Promise((r) => setTimeout(r, 5));
+          return mockFetch(track);
+        },
+      }),
+    ]);
+    const persisted = JSON.parse(readFileSync(join(dir, 'radar-concurrent_owner.json'), 'utf8'));
+    expect(persisted.snapshots.ai_opensource).toBeDefined();
+    expect(persisted.snapshots.business_global).toBeDefined();
+
+    // Generic error in scheduled run sets fallback error message, and next successful run clears lastAutoError
+    const failingService = new RadarService({ streamText: () => null } as unknown as LlmService, new OwnerLock());
+    await failingService.saveSchedule('recover_user', {
+      enabled: true,
+      intervalHours: 6,
+      tracks: ['ai_opensource'],
+    });
+    const ranFail = await failingService.runDueScheduledRadarForOwner('recover_user', t0, {
+      fetchSourcesFn: async () => {
+        throw new Error('disk failure');
+      },
+    });
+    expect(ranFail).toBe(1);
+    expect(failingService.getState('recover_user').schedule?.lastAutoError).toBe('赛道自动刷新失败');
+
+    await failingService.runDueScheduledRadarForOwner('recover_user', t0 + 6 * 3_600_000, {
+      fetchSourcesFn: mockFetch,
+    });
+    expect(failingService.getState('recover_user').schedule?.lastAutoError).toBeUndefined();
+
+    // Controller empty refresh & extra validation edges
+    await expect(controller.refresh(req, { track: '' })).rejects.toThrow();
+    await expect(service.saveCustomTrack('local', null)).rejects.toThrow();
+    await expect(service.saveCustomTrack('local', { id: 123, label: '合法名称', keywords: ['AI'], sources: ['github'] })).rejects.toThrow();
+    await expect(service.saveCustomTrack('local', { label: 123, keywords: ['AI'], sources: ['github'] })).rejects.toThrow();
+    await expect(service.saveCustomTrack('local', { label: '合法名称', shortDesc: 123, keywords: ['AI'], sources: ['github'] })).rejects.toThrow();
+    await expect(service.saveCustomTrack('local', { label: '合法名称', keywords: 'AI', sources: ['github'] })).rejects.toThrow();
+    await expect(service.saveCustomTrack('local', { label: '合法名称', keywords: [''], sources: ['github'] })).rejects.toThrow();
+    await expect(service.saveCustomTrack('local', { label: '合法名称', keywords: ['AI'], sources: 'github' })).rejects.toThrow();
+    await expect(service.saveCustomTrack('local', { label: '合法名称', keywords: ['AI'], sources: [] })).rejects.toThrow();
+    await expect(service.saveSchedule('local', null)).rejects.toThrow();
+    await expect(service.saveSchedule('local', { enabled: true, intervalHours: 12, tracks: 'ai_opensource' })).rejects.toThrow();
+    await expect(service.saveSchedule('local', { enabled: true, intervalHours: 12, tracks: [123] })).rejects.toThrow();
   });
 });

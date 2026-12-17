@@ -6,12 +6,18 @@ import { BudgetExceededException } from '../cost/cost.types';
 import { LlmCostContext, LlmService, UpstreamError } from '../llm/llm.service';
 import type { ChatMessage } from '../storyboard/storyboard.prompt';
 import { extractJsonObject } from './ai-research';
+import { defaultOwnerLock, OwnerLock } from './owner-lock';
 import { clean, safe } from './research';
 import { fetchRadarSources, radarItemId } from './radar-sources';
 import {
+  BuiltinRadarTrack,
+  CustomRadarTrack,
   RadarCluster,
   RadarItem,
+  RadarScheduleConfig,
   RadarSnapshot,
+  RadarSourceKind,
+  radarSourceKinds,
   RadarState,
   RadarTrack,
   radarTracks,
@@ -19,18 +25,224 @@ import {
 } from './radar.types';
 
 const VALID_STAGES = new Set<RadarWindowStage>(['early_window', 'breaking_out', 'mainstream']);
+const VALID_SOURCE_KINDS = new Set<RadarSourceKind>(radarSourceKinds);
+const CUSTOM_TRACK_ID_RE = /^custom_[a-z0-9_-]{1,32}$/;
+const MAX_CUSTOM_TRACKS = 10;
 const MAX_EXTERNAL_ITEMS = 200;
 const MAX_INGEST_BATCH = 100;
 const MAX_LLM_ITEMS = 45;
 const MAX_LLM_RESPONSE_CHARS = 24_000;
+
+const BUILTIN_TRACK_LABELS: Record<BuiltinRadarTrack, string> = {
+  ai_opensource: 'AI 与开源科技',
+  business_global: '商业与出海',
+};
 
 export interface RefreshRadarOptions {
   signal?: AbortSignal;
   fetchSourcesFn?: typeof fetchRadarSources;
 }
 
-function isRadarTrack(value: unknown): value is RadarTrack {
+function isBuiltinTrack(value: unknown): value is BuiltinRadarTrack {
   return typeof value === 'string' && (radarTracks as readonly string[]).includes(value);
+}
+
+function defaultSchedule(): RadarScheduleConfig {
+  return { enabled: false, intervalHours: 12, tracks: [] };
+}
+
+function normalizeSchedule(raw: unknown): RadarScheduleConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return defaultSchedule();
+  }
+  const rec = raw as Record<string, unknown>;
+  const intervalHours =
+    rec.intervalHours === 6 || rec.intervalHours === 12 || rec.intervalHours === 24
+      ? rec.intervalHours
+      : 12;
+  const tracks = Array.isArray(rec.tracks)
+    ? [...new Set(rec.tracks.filter((t): t is string => typeof t === 'string' && t.trim().length > 0))]
+    : [];
+  const lastAutoRunAt =
+    typeof rec.lastAutoRunAt === 'string' && rec.lastAutoRunAt.trim()
+      ? rec.lastAutoRunAt.trim()
+      : undefined;
+  const lastAutoError =
+    typeof rec.lastAutoError === 'string' && rec.lastAutoError.trim()
+      ? rec.lastAutoError.trim()
+      : undefined;
+  return {
+    enabled: Boolean(rec.enabled),
+    intervalHours,
+    tracks,
+    ...(lastAutoRunAt ? { lastAutoRunAt } : {}),
+    ...(lastAutoError ? { lastAutoError } : {}),
+  };
+}
+
+function normalizeCustomTracks(raw: unknown): CustomRadarTrack[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CustomRadarTrack[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    if (typeof rec.id !== 'string' || !CUSTOM_TRACK_ID_RE.test(rec.id) || seen.has(rec.id)) {
+      continue;
+    }
+    if (typeof rec.label !== 'string' || !rec.label.trim()) continue;
+    const keywords = Array.isArray(rec.keywords)
+      ? rec.keywords.filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+      : [];
+    const sources = Array.isArray(rec.sources)
+      ? rec.sources.filter(
+          (s): s is RadarSourceKind =>
+            typeof s === 'string' && VALID_SOURCE_KINDS.has(s as RadarSourceKind),
+        )
+      : [];
+    if (!keywords.length || !sources.length) continue;
+    seen.add(rec.id);
+    out.push({
+      id: rec.id,
+      label: rec.label.trim(),
+      shortDesc: typeof rec.shortDesc === 'string' ? rec.shortDesc.trim() : '',
+      keywords,
+      sources,
+      createdAt:
+        typeof rec.createdAt === 'string' && rec.createdAt.trim()
+          ? rec.createdAt.trim()
+          : new Date(0).toISOString(),
+    });
+  }
+  return out;
+}
+
+function resolveTrackLabel(track: RadarTrack, customTrack?: CustomRadarTrack): string {
+  if (customTrack) return customTrack.label;
+  if (isBuiltinTrack(track)) return BUILTIN_TRACK_LABELS[track];
+  return track;
+}
+
+function parseCustomTrackInput(input: unknown): Omit<CustomRadarTrack, 'createdAt'> {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new BadRequestException('自定义赛道参数无效');
+  }
+  const rec = input as Record<string, unknown>;
+
+  let id: string;
+  if (rec.id === undefined || rec.id === null || rec.id === '') {
+    id = `custom_${randomUUID().slice(0, 8)}`;
+  } else if (typeof rec.id !== 'string') {
+    throw new BadRequestException('自定义赛道 ID 格式无效');
+  } else {
+    const trimmedId = rec.id.trim();
+    if (!trimmedId) {
+      id = `custom_${randomUUID().slice(0, 8)}`;
+    } else if (!CUSTOM_TRACK_ID_RE.test(trimmedId)) {
+      throw new BadRequestException('自定义赛道 ID 格式无效');
+    } else {
+      id = trimmedId;
+    }
+  }
+
+  if (typeof rec.label !== 'string') {
+    throw new BadRequestException('赛道名称需为 2 至 24 个字');
+  }
+  const label = rec.label.replace(/\s+/g, ' ').trim();
+  if (label.length < 2 || label.length > 24) {
+    throw new BadRequestException('赛道名称需为 2 至 24 个字');
+  }
+
+  let shortDesc = '';
+  if (rec.shortDesc !== undefined && rec.shortDesc !== null) {
+    if (typeof rec.shortDesc !== 'string') {
+      throw new BadRequestException('赛道描述格式无效');
+    }
+    shortDesc = rec.shortDesc.replace(/\s+/g, ' ').trim();
+    if (shortDesc.length > 80) {
+      throw new BadRequestException('赛道描述不能超过 80 字');
+    }
+  }
+
+  if (!Array.isArray(rec.keywords)) {
+    throw new BadRequestException('关键词需填写 1 至 8 条');
+  }
+  const keywords: string[] = [];
+  const seenKeywords = new Set<string>();
+  for (const item of rec.keywords) {
+    if (typeof item !== 'string') {
+      throw new BadRequestException('每条关键词需为 1 至 40 个字');
+    }
+    const kw = item.replace(/\s+/g, ' ').trim();
+    if (kw.length < 1 || kw.length > 40) {
+      throw new BadRequestException('每条关键词需为 1 至 40 个字');
+    }
+    const key = kw.toLowerCase();
+    if (!seenKeywords.has(key)) {
+      seenKeywords.add(key);
+      keywords.push(kw);
+    }
+  }
+  if (keywords.length < 1 || keywords.length > 8) {
+    throw new BadRequestException('关键词需填写 1 至 8 条');
+  }
+
+  if (!Array.isArray(rec.sources)) {
+    throw new BadRequestException('请选择 1 至 6 个有效信号源');
+  }
+  const sources: RadarSourceKind[] = [];
+  const seenSources = new Set<RadarSourceKind>();
+  for (const item of rec.sources) {
+    if (typeof item !== 'string' || !VALID_SOURCE_KINDS.has(item as RadarSourceKind)) {
+      throw new BadRequestException('包含不支持的信号源类型');
+    }
+    const kind = item as RadarSourceKind;
+    if (!seenSources.has(kind)) {
+      seenSources.add(kind);
+      sources.push(kind);
+    }
+  }
+  if (sources.length < 1 || sources.length > 6) {
+    throw new BadRequestException('请选择 1 至 6 个有效信号源');
+  }
+
+  return { id, label, shortDesc, keywords, sources };
+}
+
+function parseScheduleInput(
+  input: unknown,
+  state: RadarState,
+): { enabled: boolean; intervalHours: 6 | 12 | 24; tracks: string[] } {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new BadRequestException('定时巡检参数无效');
+  }
+  const rec = input as Record<string, unknown>;
+  if (typeof rec.enabled !== 'boolean') {
+    throw new BadRequestException('请指定是否开启自动巡检');
+  }
+  if (rec.intervalHours !== 6 && rec.intervalHours !== 12 && rec.intervalHours !== 24) {
+    throw new BadRequestException('巡检间隔仅支持 6、12 或 24 小时');
+  }
+  if (!Array.isArray(rec.tracks)) {
+    throw new BadRequestException('请选择有效的定时巡检赛道');
+  }
+  const customIds = new Set((state.customTracks ?? []).map((t) => t.id));
+  const tracks: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of rec.tracks) {
+    if (typeof entry !== 'string') {
+      throw new BadRequestException('包含无效或不存在的雷达赛道');
+    }
+    const trackId = entry.trim();
+    if (!isBuiltinTrack(trackId) && !customIds.has(trackId)) {
+      throw new BadRequestException('包含无效或不存在的雷达赛道');
+    }
+    if (!seen.has(trackId)) {
+      seen.add(trackId);
+      tracks.push(trackId);
+    }
+  }
+  return { enabled: rec.enabled, intervalHours: rec.intervalHours, tracks };
 }
 
 function str(value: unknown, max: number): string {
@@ -95,7 +307,14 @@ function parseOptionalPublishedAt(value: unknown, fallbackIso: string): string {
 export class RadarService {
   private readonly logger = new Logger(RadarService.name);
 
-  constructor(@Optional() private readonly llm?: LlmService) {}
+  constructor(
+    @Optional() private readonly llm?: LlmService,
+    @Optional() private readonly lock?: OwnerLock,
+  ) {}
+
+  private get ownerLock(): OwnerLock {
+    return this.lock ?? defaultOwnerLock;
+  }
 
   private fileOf(owner: string): string {
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(owner)) {
@@ -109,12 +328,22 @@ export class RadarService {
     try {
       const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<RadarState>;
       return {
-        snapshots: parsed.snapshots && typeof parsed.snapshots === 'object' ? parsed.snapshots : {},
+        snapshots:
+          parsed.snapshots && typeof parsed.snapshots === 'object' && !Array.isArray(parsed.snapshots)
+            ? parsed.snapshots
+            : {},
         externalItems: Array.isArray(parsed.externalItems) ? parsed.externalItems : [],
+        customTracks: normalizeCustomTracks(parsed.customTracks),
+        schedule: normalizeSchedule(parsed.schedule),
       };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      return { snapshots: {}, externalItems: [] };
+      return {
+        snapshots: {},
+        externalItems: [],
+        customTracks: [],
+        schedule: defaultSchedule(),
+      };
     }
   }
 
@@ -184,6 +413,7 @@ export class RadarService {
   private async clusterWithLlm(
     owner: string,
     track: RadarTrack,
+    trackLabel: string,
     items: RadarItem[],
     signal: AbortSignal,
   ): Promise<{ analysisStatus: 'ai' | 'fallback'; fallbackReason?: string; clusters: RadarCluster[] }> {
@@ -206,7 +436,7 @@ export class RadarService {
     const candidates = items.slice(0, MAX_LLM_ITEMS);
     const validIds = new Set(items.map((item) => item.id));
 
-    const trackLabel = track === 'ai_opensource' ? 'AI 与开源科技' : '商业与出海';
+    const safeTrackLabel = sanitizeXmlText(trackLabel) || track;
     const itemLines = candidates.map((item) => {
       const badges = [
         item.isNew ? '新上榜' : '',
@@ -236,7 +466,7 @@ export class RadarService {
       },
       {
         role: 'user',
-        content: `赛道：${trackLabel}\n候选条目数：${candidates.length}\n<items>\n${itemLines.join('\n')}\n</items>`,
+        content: `赛道：${safeTrackLabel}\n候选条目数：${candidates.length}\n<items>\n${itemLines.join('\n')}\n</items>`,
       },
     ];
 
@@ -353,24 +583,95 @@ export class RadarService {
     }
   }
 
+  async saveCustomTrack(owner: string, input: unknown): Promise<RadarState> {
+    this.fileOf(owner);
+    const parsed = parseCustomTrackInput(input);
+    return this.ownerLock.run(owner, () => {
+      const state = this.load(owner);
+      const customTracks = [...(state.customTracks ?? [])];
+      const existingIdx = customTracks.findIndex((t) => t.id === parsed.id);
+      if (existingIdx >= 0) {
+        customTracks[existingIdx] = {
+          ...parsed,
+          createdAt: customTracks[existingIdx].createdAt,
+        };
+      } else {
+        if (customTracks.length >= MAX_CUSTOM_TRACKS) {
+          throw new BadRequestException(`自定义赛道最多支持 ${MAX_CUSTOM_TRACKS} 条`);
+        }
+        customTracks.push({
+          ...parsed,
+          createdAt: new Date().toISOString(),
+        });
+      }
+      state.customTracks = customTracks;
+      this.save(owner, state);
+      return state;
+    });
+  }
+
+  async deleteCustomTrack(owner: string, id: unknown): Promise<RadarState> {
+    this.fileOf(owner);
+    if (typeof id !== 'string' || !CUSTOM_TRACK_ID_RE.test(id)) {
+      throw new BadRequestException('无效自定义赛道 ID');
+    }
+    return this.ownerLock.run(owner, () => {
+      const state = this.load(owner);
+      state.customTracks = (state.customTracks ?? []).filter((t) => t.id !== id);
+      delete state.snapshots[id];
+      state.externalItems = state.externalItems.filter((item) => item.track !== id);
+      if (state.schedule) {
+        state.schedule = {
+          ...state.schedule,
+          tracks: state.schedule.tracks.filter((t) => t !== id),
+        };
+      }
+      this.save(owner, state);
+      return state;
+    });
+  }
+
+  async saveSchedule(owner: string, input: unknown): Promise<RadarState> {
+    this.fileOf(owner);
+    return this.ownerLock.run(owner, () => {
+      const state = this.load(owner);
+      const parsed = parseScheduleInput(input, state);
+      const lastAutoRunAt = state.schedule?.lastAutoRunAt;
+      state.schedule = {
+        ...parsed,
+        ...(lastAutoRunAt ? { lastAutoRunAt } : {}),
+      };
+      this.save(owner, state);
+      return state;
+    });
+  }
+
   async refresh(
     owner: string,
     track: RadarTrack,
     options?: RefreshRadarOptions,
   ): Promise<RadarState> {
-    if (!isRadarTrack(track)) {
-      throw new BadRequestException('请选择有效的雷达赛道');
-    }
+    const { initialState, customTrack } = await this.ownerLock.run(owner, () => {
+      const state = this.load(owner);
+      const foundCustom = state.customTracks?.find((t) => t.id === track);
+      if (!isBuiltinTrack(track) && !foundCustom) {
+        throw new BadRequestException('请选择有效的雷达赛道');
+      }
+      return { initialState: state, customTrack: foundCustom };
+    });
+
     const signal = options?.signal ?? AbortSignal.timeout(90_000);
     const fetchFn = options?.fetchSourcesFn ?? fetchRadarSources;
-
-    const initialState = this.load(owner);
     const previousSnapshot = initialState.snapshots[track];
 
-    const fetched = await fetchFn(track, { signal });
+    const fetched = await fetchFn(track, {
+      signal,
+      ...(customTrack ? { customTrack } : {}),
+    });
     const merged = this.mergeItems(fetched.items, initialState.externalItems, track);
     const diffed = this.diffWithPrevious(merged, previousSnapshot);
-    const analysis = await this.clusterWithLlm(owner, track, diffed, signal);
+    const trackLabel = resolveTrackLabel(track, customTrack);
+    const analysis = await this.clusterWithLlm(owner, track, trackLabel, diffed, signal);
 
     const snapshot: RadarSnapshot = {
       track,
@@ -383,10 +684,70 @@ export class RadarService {
       sources: fetched.sources,
     };
 
-    const latestState = this.load(owner);
-    latestState.snapshots[track] = snapshot;
-    this.save(owner, latestState);
-    return latestState;
+    return this.ownerLock.run(owner, () => {
+      const latestState = this.load(owner);
+      if (!isBuiltinTrack(track) && !latestState.customTracks?.some((t) => t.id === track)) {
+        throw new BadRequestException('自定义赛道不存在或已被删除');
+      }
+      latestState.snapshots[track] = snapshot;
+      this.save(owner, latestState);
+      return latestState;
+    });
+  }
+
+  async runDueScheduledRadarForOwner(
+    owner: string,
+    nowMs = Date.now(),
+    options?: RefreshRadarOptions,
+  ): Promise<number> {
+    this.fileOf(owner);
+    const tracksToRun = await this.ownerLock.run(owner, () => {
+      const state = this.load(owner);
+      const schedule = state.schedule;
+      if (!schedule?.enabled || !schedule.tracks.length) return [];
+      const lastRunMs = schedule.lastAutoRunAt ? Date.parse(schedule.lastAutoRunAt) : Number.NaN;
+      const intervalMs = schedule.intervalHours * 3_600_000;
+      const isDue =
+        !schedule.lastAutoRunAt || !Number.isFinite(lastRunMs) || nowMs - lastRunMs >= intervalMs;
+      if (!isDue) return [];
+      const customIds = new Set((state.customTracks ?? []).map((t) => t.id));
+      return [...new Set(schedule.tracks)].filter((t) => isBuiltinTrack(t) || customIds.has(t));
+    });
+
+    if (!tracksToRun.length) return 0;
+
+    let ran = 0;
+    const errors: string[] = [];
+    for (const track of tracksToRun) {
+      ran++;
+      try {
+        await this.refresh(owner, track, options);
+      } catch (error) {
+        if (error instanceof BudgetExceededException || error instanceof BadRequestException) {
+          errors.push(error.message);
+        } else {
+          errors.push('赛道自动刷新失败');
+        }
+        this.logger.warn(
+          `定时巡检雷达赛道失败：${error instanceof Error ? error.name : 'Error'}`,
+        );
+      }
+    }
+
+    await this.ownerLock.run(owner, () => {
+      const latest = this.load(owner);
+      if (!latest.schedule) return;
+      latest.schedule = {
+        enabled: latest.schedule.enabled,
+        intervalHours: latest.schedule.intervalHours,
+        tracks: latest.schedule.tracks,
+        lastAutoRunAt: new Date(nowMs).toISOString(),
+        ...(errors.length ? { lastAutoError: errors.slice(0, 3).join('；').slice(0, 240) } : {}),
+      };
+      this.save(owner, latest);
+    });
+
+    return ran;
   }
 
   ingestExternal(owner: string, rawItems: unknown): RadarState {
@@ -394,6 +755,8 @@ export class RadarService {
       throw new BadRequestException(`每次导入 1 至 ${MAX_INGEST_BATCH} 条外部爆款`);
     }
 
+    const state = this.load(owner);
+    const customTrackIds = new Set((state.customTracks ?? []).map((t) => t.id));
     const nowIso = new Date().toISOString();
     const parsedItems: RadarItem[] = [];
 
@@ -408,7 +771,10 @@ export class RadarService {
       if (!url) {
         throw new BadRequestException('请提供合法的 http/https 链接');
       }
-      if (!isRadarTrack(entry.track)) {
+      if (
+        typeof entry.track !== 'string' ||
+        (!isBuiltinTrack(entry.track) && !customTrackIds.has(entry.track))
+      ) {
         throw new BadRequestException('请选择有效的雷达赛道');
       }
       const author = parseOptionalAuthor(entry.author);
@@ -437,7 +803,6 @@ export class RadarService {
       });
     }
 
-    const state = this.load(owner);
     const byUrl = new Map<string, RadarItem>();
     // Newer items in the batch override earlier duplicates and existing entries
     const ordered: RadarItem[] = [];

@@ -1,7 +1,35 @@
 export const radarTracks = ['ai_opensource', 'business_global'] as const;
-export type RadarTrack = (typeof radarTracks)[number];
+export type BuiltinRadarTrack = (typeof radarTracks)[number];
+export type RadarTrack = string;
+
+export const radarSourceKinds = [
+  'github',
+  'hackernews',
+  'huggingface',
+  'bilibili',
+  'google_news',
+  'bing_news',
+] as const;
+export type RadarSourceKind = (typeof radarSourceKinds)[number];
 
 export type RadarWindowStage = 'early_window' | 'breaking_out' | 'mainstream';
+
+export interface CustomRadarTrack {
+  id: string;
+  label: string;
+  shortDesc: string;
+  keywords: string[];
+  sources: RadarSourceKind[];
+  createdAt: string;
+}
+
+export interface RadarScheduleConfig {
+  enabled: boolean;
+  intervalHours: 6 | 12 | 24;
+  tracks: string[];
+  lastAutoRunAt?: string;
+  lastAutoError?: string;
+}
 
 export interface RadarItem {
   id: string;
@@ -50,6 +78,8 @@ export interface RadarSnapshot {
 }
 
 export interface RadarState {
-  snapshots: Partial<Record<RadarTrack, RadarSnapshot>>;
+  snapshots: Record<string, RadarSnapshot>;
   externalItems: RadarItem[];
+  customTracks?: CustomRadarTrack[];
+  schedule?: RadarScheduleConfig;
 }

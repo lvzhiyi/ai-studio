@@ -2,8 +2,10 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   Get,
   Header,
+  Param,
   Post,
   Req,
   UseGuards,
@@ -12,7 +14,7 @@ import { Throttle } from '@nestjs/throttler';
 import { SessionGuard, StudioRequest } from '../auth/session';
 import { modelOwner } from '../llm/model-settings';
 import { RadarService } from './radar.service';
-import { RadarState, RadarTrack, radarTracks } from './radar.types';
+import { RadarState } from './radar.types';
 
 type RefreshBody = { track?: unknown };
 type IngestBody = { items?: unknown };
@@ -33,10 +35,10 @@ export class RadarController {
   @Post('refresh')
   async refresh(@Req() req: StudioRequest, @Body() body: RefreshBody): Promise<RadarState> {
     const track = body?.track;
-    if (typeof track !== 'string' || !(radarTracks as readonly string[]).includes(track)) {
+    if (typeof track !== 'string' || !track.trim()) {
       throw new BadRequestException('请选择有效的雷达赛道');
     }
-    return this.radar.refresh(modelOwner(req.studioUser), track as RadarTrack);
+    return this.radar.refresh(modelOwner(req.studioUser), track.trim());
   }
 
   @Post('ingest')
@@ -50,5 +52,20 @@ export class RadarController {
       throw new BadRequestException('请提供要删除的条目 ID');
     }
     return this.radar.removeExternal(modelOwner(req.studioUser), body.id);
+  }
+
+  @Post('tracks')
+  async saveTrack(@Req() req: StudioRequest, @Body() body: unknown): Promise<RadarState> {
+    return this.radar.saveCustomTrack(modelOwner(req.studioUser), body);
+  }
+
+  @Delete('tracks/:id')
+  async deleteTrack(@Req() req: StudioRequest, @Param('id') id: string): Promise<RadarState> {
+    return this.radar.deleteCustomTrack(modelOwner(req.studioUser), id);
+  }
+
+  @Post('schedule')
+  async saveSchedule(@Req() req: StudioRequest, @Body() body: unknown): Promise<RadarState> {
+    return this.radar.saveSchedule(modelOwner(req.studioUser), body);
   }
 }

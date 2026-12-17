@@ -1,11 +1,33 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AGENT_BASE } from '../agent-api';
-import { Field } from '../components/ui';
+import { ErrorBox, Field } from '../components/ui';
 import { go, href } from '../hooks';
 import { stashIntelDraft } from '../intelligence-handoff';
+import {
+  RADAR_SOURCE_OPTIONS,
+  parseOptionalCount,
+  parseRadarBulkLines,
+  radarSourceLabel,
+  resolveActiveTextModel,
+  validateCustomTrackDraft,
+  type BuiltinRadarTrack,
+  type CustomRadarTrack,
+  type RadarIngestItemInput,
+  type RadarScheduleConfig,
+  type RadarSourceKind,
+  type RadarTrack,
+} from '../intelligence-utils';
+import { modelApi, type ModelSettingsView } from '../model-api';
 import { sessionResponse } from '../session';
 
-export type RadarTrack = 'ai_opensource' | 'business_global';
+export type {
+  BuiltinRadarTrack,
+  CustomRadarTrack,
+  RadarScheduleConfig,
+  RadarSourceKind,
+  RadarTrack,
+};
+
 export type RadarWindowStage = 'early_window' | 'breaking_out' | 'mainstream';
 
 export interface RadarItem {
@@ -57,18 +79,8 @@ export interface RadarSnapshot {
 export interface RadarState {
   snapshots: Partial<Record<RadarTrack, RadarSnapshot>>;
   externalItems: RadarItem[];
-}
-
-interface RadarIngestItemInput {
-  title: string;
-  url: string;
-  platform: string;
-  track: RadarTrack;
-  author?: string;
-  views?: number;
-  likes?: number;
-  followers?: number;
-  publishedAt?: string;
+  customTracks?: CustomRadarTrack[];
+  schedule?: RadarScheduleConfig;
 }
 
 export interface IntelligenceRadarProps {
@@ -77,12 +89,15 @@ export interface IntelligenceRadarProps {
   reloadKey?: number;
 }
 
-const TRACK_OPTIONS: Array<{
+interface TrackMeta {
   id: RadarTrack;
   label: string;
   shortDesc: string;
   monitorDesc: string;
-}> = [
+  custom?: CustomRadarTrack;
+}
+
+const BUILTIN_TRACKS: TrackMeta[] = [
   {
     id: 'ai_opensource',
     label: 'AI 与开源科技',
@@ -106,6 +121,7 @@ const STAGE_META: Record<RadarWindowStage, { label: string; cls: string }> = {
 };
 
 const EXTERNAL_PLATFORMS = ['抖音', '视频号', '小红书', 'YouTube', 'TikTok', 'B站', 'X'];
+const DEFAULT_CUSTOM_SOURCES: RadarSourceKind[] = ['bing_news', 'google_news', 'github'];
 
 const stamp = (s?: string) => {
   if (!s) return '';
@@ -116,25 +132,22 @@ const stamp = (s?: string) => {
 
 const formatOutlier = (n: number) => `${n.toFixed(1)}× 爆款倍率`;
 
-function parseOptionalCount(raw: string): number | undefined {
-  const trimmed = raw.trim().replaceAll(',', '');
-  if (!trimmed) return undefined;
-  const num = Number(trimmed);
-  if (!Number.isFinite(num) || num < 0) return undefined;
-  return Math.round(num);
-}
-
 function buildItemResearchPrompt(item: RadarItem): string {
   const base = `深挖「${item.title}」（来源：${item.source}），分析近期走红原因、关键事实与适合短视频切入的角度`;
   return base.slice(0, 240);
 }
 
-async function radarRequest(path = '', body?: object, timeoutMs = 30000): Promise<RadarState> {
+async function radarRequest(
+  path = '',
+  body?: object,
+  timeoutMs = 30000,
+  method: 'GET' | 'POST' | 'DELETE' = body ? 'POST' : 'GET',
+): Promise<RadarState> {
   const res = await fetch(`${AGENT_BASE}/api/intelligence/radar${path}`, {
+    method,
     cache: 'no-store',
     signal: AbortSignal.timeout(timeoutMs),
     ...(body && {
-      method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
@@ -174,6 +187,30 @@ export function IntelligenceRadar({ onDeepResearch, vlogs, reloadKey = 0 }: Inte
   const [sourceFilter, setSourceFilter] = useState('');
   const [targetVlog, setTargetVlog] = useState('');
 
+  // 文字模型状态
+  const [modelView, setModelView] = useState<ModelSettingsView | null>(null);
+  const [modelLoading, setModelLoading] = useState(true);
+  const [modelError, setModelError] = useState(false);
+
+  // 自定义赛道表单
+  const [trackFormOpen, setTrackFormOpen] = useState(false);
+  const [editingTrackId, setEditingTrackId] = useState<string | null>(null);
+  const [trackLabel, setTrackLabel] = useState('');
+  const [trackShortDesc, setTrackShortDesc] = useState('');
+  const [trackKeywordsRaw, setTrackKeywordsRaw] = useState('');
+  const [trackSources, setTrackSources] = useState<RadarSourceKind[]>(DEFAULT_CUSTOM_SOURCES);
+  const [trackError, setTrackError] = useState('');
+  const [trackBusy, setTrackBusy] = useState(false);
+
+  // 定时巡检面板
+  const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [schedEnabled, setSchedEnabled] = useState(false);
+  const [schedInterval, setSchedInterval] = useState<6 | 12 | 24>(12);
+  const [schedTracks, setSchedTracks] = useState<string[]>([]);
+  const [schedBusy, setSchedBusy] = useState(false);
+  const [schedError, setSchedError] = useState('');
+  const [schedNotice, setSchedNotice] = useState('');
+
   // 单条外部爆款导入表单
   const [extTitle, setExtTitle] = useState('');
   const [extPlatform, setExtPlatform] = useState(EXTERNAL_PLATFORMS[0]);
@@ -183,13 +220,21 @@ export function IntelligenceRadar({ onDeepResearch, vlogs, reloadKey = 0 }: Inte
   const [extFollowers, setExtFollowers] = useState('');
   const [bulkRaw, setBulkRaw] = useState('');
 
-  useEffect(() => {
+  function syncScheduleDraft(schedule?: RadarScheduleConfig) {
+    setSchedEnabled(schedule?.enabled ?? false);
+    setSchedInterval(schedule?.intervalHours ?? 12);
+    setSchedTracks(schedule?.tracks ?? []);
+  }
+
+  function loadAll() {
     let active = true;
     setLoading(true);
     setError('');
     radarRequest()
       .then((next) => {
-        if (active) setState(next);
+        if (!active) return;
+        setState(next);
+        syncScheduleDraft(next.schedule);
       })
       .catch((e: Error) => {
         if (active) setError(e.message);
@@ -197,16 +242,61 @@ export function IntelligenceRadar({ onDeepResearch, vlogs, reloadKey = 0 }: Inte
       .finally(() => {
         if (active) setLoading(false);
       });
+
+    setModelLoading(true);
+    setModelError(false);
+    modelApi
+      .get()
+      .then((res) => {
+        if (active) setModelView(res);
+      })
+      .catch(() => {
+        if (active) setModelError(true);
+      })
+      .finally(() => {
+        if (active) setModelLoading(false);
+      });
+
     return () => {
       active = false;
     };
+  }
+
+  useEffect(() => {
+    return loadAll();
   }, [reloadKey]);
 
-  const currentTrackMeta = TRACK_OPTIONS.find((t) => t.id === track) ?? TRACK_OPTIONS[0];
-  const snapshot = state?.snapshots?.[track];
+  const trackOptions = useMemo<TrackMeta[]>(() => {
+    const custom = (state?.customTracks ?? []).map((ct) => ({
+      id: ct.id,
+      label: ct.label,
+      shortDesc: ct.shortDesc || `关键词：${ct.keywords.join(' · ')}`,
+      monitorDesc:
+        ct.shortDesc ||
+        `围绕「${ct.keywords.join('、')}」定向扫描 ${ct.sources.map(radarSourceLabel).join('、')} 公开飙升信号，并融合手动导入的外部爆款。`,
+      custom: ct,
+    }));
+    return [...BUILTIN_TRACKS, ...custom];
+  }, [state?.customTracks]);
+
+  const currentTrackMeta = trackOptions.find((t) => t.id === track) ?? trackOptions[0];
+  const activeTrackId = currentTrackMeta.id;
+  const activeCustomTrack = currentTrackMeta.custom;
+  const snapshot = state?.snapshots?.[activeTrackId];
+  const modelSummary = resolveActiveTextModel(modelView, {
+    loading: modelLoading,
+    error: modelError,
+  });
+
+  useEffect(() => {
+    if (track !== activeTrackId) {
+      setTrack(activeTrackId);
+    }
+  }, [track, activeTrackId]);
+
   const trackExternalItems = useMemo(
-    () => (state?.externalItems ?? []).filter((item) => item.track === track),
-    [state, track],
+    () => (state?.externalItems ?? []).filter((item) => item.track === activeTrackId),
+    [state, activeTrackId],
   );
 
   const itemById = useMemo(() => {
@@ -238,17 +328,133 @@ export function IntelligenceRadar({ onDeepResearch, vlogs, reloadKey = 0 }: Inte
     [snapshot],
   );
 
+  const busy = refreshing || submitting || trackBusy || schedBusy;
+
   async function handleRefresh() {
     setRefreshing(true);
     setError('');
     try {
-      const next = await radarRequest('/refresh', { track }, 120000);
+      const next = await radarRequest('/refresh', { track: activeTrackId }, 120000);
       setState(next);
       setSourceFilter('');
     } catch (e) {
       setError((e as Error).message);
     } finally {
       setRefreshing(false);
+    }
+  }
+
+  function openNewTrackForm() {
+    setEditingTrackId(null);
+    setTrackLabel('');
+    setTrackShortDesc('');
+    setTrackKeywordsRaw('');
+    setTrackSources(DEFAULT_CUSTOM_SOURCES);
+    setTrackError('');
+    setTrackFormOpen(true);
+  }
+
+  function openEditTrackForm(ct: CustomRadarTrack) {
+    setEditingTrackId(ct.id);
+    setTrackLabel(ct.label);
+    setTrackShortDesc(ct.shortDesc);
+    setTrackKeywordsRaw(ct.keywords.join('，'));
+    setTrackSources(ct.sources);
+    setTrackError('');
+    setTrackFormOpen(true);
+  }
+
+  async function handleSaveCustomTrack(e: React.FormEvent) {
+    e.preventDefault();
+    const check = validateCustomTrackDraft({
+      ...(editingTrackId ? { id: editingTrackId } : {}),
+      label: trackLabel,
+      shortDesc: trackShortDesc,
+      keywordsRaw: trackKeywordsRaw,
+      sources: trackSources,
+    });
+    if (!check.ok) {
+      setTrackError(check.error);
+      return;
+    }
+
+    setTrackBusy(true);
+    setTrackError('');
+    setError('');
+    try {
+      const prevIds = new Set((state?.customTracks ?? []).map((t) => t.id));
+      const next = await radarRequest('/tracks', check.payload);
+      setState(next);
+      syncScheduleDraft(next.schedule);
+      if (editingTrackId) {
+        setTrack(editingTrackId);
+      } else {
+        const created = (next.customTracks ?? []).find((t) => !prevIds.has(t.id));
+        if (created) setTrack(created.id);
+      }
+      setSourceFilter('');
+      setTrackFormOpen(false);
+      setEditingTrackId(null);
+    } catch (e) {
+      setTrackError((e as Error).message);
+    } finally {
+      setTrackBusy(false);
+    }
+  }
+
+  async function handleDeleteCustomTrack(ct: CustomRadarTrack) {
+    if (!window.confirm(`确认删除自定义赛道「${ct.label}」？相关快照与已导入外部爆款也会一并清理。`)) {
+      return;
+    }
+    setTrackBusy(true);
+    setTrackError('');
+    setError('');
+    try {
+      const next = await radarRequest(
+        `/tracks/${encodeURIComponent(ct.id)}`,
+        undefined,
+        30000,
+        'DELETE',
+      );
+      setState(next);
+      syncScheduleDraft(next.schedule);
+      if (activeTrackId === ct.id) {
+        setTrack('ai_opensource');
+        setSourceFilter('');
+      }
+      if (editingTrackId === ct.id) {
+        setTrackFormOpen(false);
+        setEditingTrackId(null);
+      }
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setTrackBusy(false);
+    }
+  }
+
+  async function handleSaveSchedule(e: React.FormEvent) {
+    e.preventDefault();
+    setSchedError('');
+    setSchedNotice('');
+    if (schedEnabled && !schedTracks.length) {
+      setSchedError('开启自动巡检时请至少勾选 1 条巡检赛道。');
+      return;
+    }
+    setSchedBusy(true);
+    try {
+      const next = await radarRequest('/schedule', {
+        enabled: schedEnabled,
+        intervalHours: schedInterval,
+        tracks: schedTracks,
+      });
+      setState(next);
+      syncScheduleDraft(next.schedule);
+      setSchedNotice('定时巡检设置已保存。');
+    } catch (e) {
+      setSchedError((e as Error).message);
+    } finally {
+      setSchedBusy(false);
     }
   }
 
@@ -288,7 +494,7 @@ export function IntelligenceRadar({ onDeepResearch, vlogs, reloadKey = 0 }: Inte
       title,
       url,
       platform,
-      track,
+      track: activeTrackId,
     };
     const views = parseOptionalCount(extViews);
     const likes = parseOptionalCount(extLikes);
@@ -300,37 +506,12 @@ export function IntelligenceRadar({ onDeepResearch, vlogs, reloadKey = 0 }: Inte
   }
 
   function handleBulkSubmit() {
-    const lines = bulkRaw
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean);
-    if (!lines.length) {
-      setIngestError('请先粘贴制表符分隔的爆款数据。');
+    const parsed = parseRadarBulkLines(bulkRaw, activeTrackId);
+    if (!parsed.ok) {
+      setIngestError(parsed.error);
       return;
     }
-    const items: RadarIngestItemInput[] = [];
-    for (let i = 0; i < lines.length; i++) {
-      const cols = lines[i].split('\t').map((c) => c.trim());
-      const [title, platform, url, viewsRaw = '', likesRaw = '', followersRaw = ''] = cols;
-      if (!title || !platform || !url) {
-        setIngestError(`第 ${i + 1} 行缺少必填列（需至少包含：标题、平台、网址，以 Tab 分隔）。`);
-        return;
-      }
-      const item: RadarIngestItemInput = {
-        title,
-        platform,
-        url,
-        track,
-      };
-      const views = parseOptionalCount(viewsRaw);
-      const likes = parseOptionalCount(likesRaw);
-      const followers = parseOptionalCount(followersRaw);
-      if (views !== undefined) item.views = views;
-      if (likes !== undefined) item.likes = likes;
-      if (followers !== undefined) item.followers = followers;
-      items.push(item);
-    }
-    void submitIngest(items, 'bulk');
+    void submitIngest(parsed.items, 'bulk');
   }
 
   async function handleRemoveExternal(id: string) {
@@ -347,20 +528,28 @@ export function IntelligenceRadar({ onDeepResearch, vlogs, reloadKey = 0 }: Inte
     }
   }
 
-  const busy = refreshing || submitting;
-
   return (
     <div className="stack">
       {/* 顶部控制栏 */}
       <section className="card stack tight">
+        <div className="intelModelBar">
+          <span className={`intelModelStatus ${modelSummary.configured ? 'ok' : 'warn'}`}>
+            <span className="dot" aria-hidden="true" />
+            <span>{modelSummary.text}</span>
+          </span>
+          <a className="btn xs ghost" href={href('models')}>
+            切换模型
+          </a>
+        </div>
+
         <div className="intelSectionHead">
-          <div className="intelModeRow">
+          <div className="radarTrackBar">
             <div className="intelModeSeg" role="group" aria-label="雷达赛道">
-              {TRACK_OPTIONS.map((opt) => (
+              {trackOptions.map((opt) => (
                 <button
                   key={opt.id}
                   type="button"
-                  className={track === opt.id ? 'on' : ''}
+                  className={activeTrackId === opt.id ? 'on' : ''}
                   disabled={refreshing}
                   onClick={() => {
                     setTrack(opt.id);
@@ -372,12 +561,34 @@ export function IntelligenceRadar({ onDeepResearch, vlogs, reloadKey = 0 }: Inte
                 </button>
               ))}
             </div>
-            <span className="muted small">
-              {snapshot ? `最近扫描：${stamp(snapshot.updatedAt)}` : currentTrackMeta.shortDesc}
-            </span>
+            <button
+              type="button"
+              className="btn small"
+              disabled={busy}
+              onClick={() => {
+                if (trackFormOpen && !editingTrackId) setTrackFormOpen(false);
+                else openNewTrackForm();
+              }}
+            >
+              {trackFormOpen && !editingTrackId ? '收起赛道表单' : '+ 自定义赛道'}
+            </button>
           </div>
 
           <div className="row wrap">
+            <button
+              type="button"
+              className={`btn small ${scheduleOpen ? '' : 'ghost'}`}
+              disabled={refreshing}
+              onClick={() => {
+                setScheduleOpen((v) => !v);
+                setSchedError('');
+                setSchedNotice('');
+              }}
+            >
+              {state?.schedule?.enabled
+                ? `定时巡检 · 每 ${state.schedule.intervalHours}h`
+                : '定时巡检'}
+            </button>
             <button
               type="button"
               className={`btn small ${ingestOpen ? '' : 'ghost'}`}
@@ -402,6 +613,44 @@ export function IntelligenceRadar({ onDeepResearch, vlogs, reloadKey = 0 }: Inte
           </div>
         </div>
 
+        <div className="intelRow small">
+          <div className="row wrap" style={{ gap: '6px 10px' }}>
+            <span className="muted">
+              {snapshot ? `最近扫描：${stamp(snapshot.updatedAt)}` : currentTrackMeta.shortDesc}
+            </span>
+            {activeCustomTrack && (
+              <>
+                {activeCustomTrack.keywords.map((kw) => (
+                  <span key={kw} className="chip">{kw}</span>
+                ))}
+                <span className="muted">
+                  信号源：{activeCustomTrack.sources.map(radarSourceLabel).join(' / ')}
+                </span>
+              </>
+            )}
+          </div>
+          {activeCustomTrack && (
+            <div className="row wrap" style={{ flexShrink: 0 }}>
+              <button
+                type="button"
+                className="btn xs"
+                disabled={busy}
+                onClick={() => openEditTrackForm(activeCustomTrack)}
+              >
+                编辑赛道
+              </button>
+              <button
+                type="button"
+                className="btn xs danger ghost"
+                disabled={busy}
+                onClick={() => void handleDeleteCustomTrack(activeCustomTrack)}
+              >
+                删除赛道
+              </button>
+            </div>
+          )}
+        </div>
+
         {refreshing && (
           <div className="row small muted" role="status" style={{ gap: 8 }}>
             <span className="pulse" />
@@ -411,9 +660,219 @@ export function IntelligenceRadar({ onDeepResearch, vlogs, reloadKey = 0 }: Inte
       </section>
 
       {error && (
-        <div className="error-box" role="alert">
-          {error}
-        </div>
+        <ErrorBox
+          error={error}
+          onRetry={loading || !state ? () => void loadAll() : () => void handleRefresh()}
+        />
+      )}
+
+      {/* 可折叠：新建 / 编辑自定义赛道 */}
+      {trackFormOpen && (
+        <section className="card stack">
+          <div className="intelSectionHead">
+            <div>
+              <h2 style={{ marginBottom: 2 }}>
+                {editingTrackId ? '编辑自定义赛道' : '新建自定义雷达赛道'}
+              </h2>
+              <span className="muted small">
+                配置你的垂直主题关键词与公开信号源（最多支持 10 条自定义赛道）。
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn small ghost"
+              disabled={trackBusy}
+              onClick={() => {
+                setTrackFormOpen(false);
+                setEditingTrackId(null);
+                setTrackError('');
+              }}
+            >
+              取消
+            </button>
+          </div>
+
+          {trackError && <div className="intelErrorNotice" role="alert">✕ {trackError}</div>}
+
+          <form className="stack" onSubmit={(e) => void handleSaveCustomTrack(e)}>
+            <div className="form-row">
+              <Field size="md" label="赛道名称" hint="2~24 字">
+                <input
+                  required
+                  minLength={2}
+                  maxLength={24}
+                  placeholder="例如：具身智能与机器人"
+                  value={trackLabel}
+                  disabled={trackBusy}
+                  onChange={(e) => setTrackLabel(e.target.value)}
+                />
+              </Field>
+              <Field size="md" label="简短描述" hint="选填，不超过 80 字">
+                <input
+                  maxLength={80}
+                  placeholder="例如：跟踪国内外机器人产品发布与开源动态"
+                  value={trackShortDesc}
+                  disabled={trackBusy}
+                  onChange={(e) => setTrackShortDesc(e.target.value)}
+                />
+              </Field>
+              <Field size="lg" label="监控关键词" hint="逗号、顿号或换行分隔，1~8 条">
+                <input
+                  required
+                  placeholder="例如：具身智能, 人形机器人, VLA, Unitree"
+                  value={trackKeywordsRaw}
+                  disabled={trackBusy}
+                  onChange={(e) => setTrackKeywordsRaw(e.target.value)}
+                />
+              </Field>
+            </div>
+
+            <div className="stack tight">
+              <span className="field-label">信号源（至少选 1 项）</span>
+              <div className="intelPillGroup">
+                {RADAR_SOURCE_OPTIONS.map((opt) => {
+                  const active = trackSources.includes(opt.id);
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className="intelPill"
+                      aria-pressed={active}
+                      disabled={trackBusy}
+                      onClick={() =>
+                        setTrackSources((prev) =>
+                          prev.includes(opt.id)
+                            ? prev.filter((item) => item !== opt.id)
+                            : [...prev, opt.id],
+                        )
+                      }
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="row wrap">
+              <button type="submit" className="btn primary small" disabled={trackBusy}>
+                {trackBusy ? '保存中…' : editingTrackId ? '保存赛道修改' : '创建自定义赛道'}
+              </button>
+              {editingTrackId && (
+                <button
+                  type="button"
+                  className="btn small danger ghost"
+                  disabled={trackBusy}
+                  onClick={() => {
+                    const target = state?.customTracks?.find((t) => t.id === editingTrackId);
+                    if (target) void handleDeleteCustomTrack(target);
+                  }}
+                >
+                  删除该赛道
+                </button>
+              )}
+            </div>
+          </form>
+        </section>
+      )}
+
+      {/* 可折叠：雷达定时巡检配置 */}
+      {scheduleOpen && (
+        <section className="card stack">
+          <div className="intelSectionHead">
+            <div>
+              <h2 style={{ marginBottom: 2 }}>雷达自动定时巡检</h2>
+              <span className="muted small">
+                开启后，后台将按所选时间间隔自动扫描勾选的雷达赛道并更新趋势聚类快照。
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn small ghost"
+              disabled={schedBusy}
+              onClick={() => setScheduleOpen(false)}
+            >
+              收起
+            </button>
+          </div>
+
+          {schedError && <div className="intelErrorNotice" role="alert">✕ {schedError}</div>}
+          {schedNotice && <div className="intelSuccessNotice" role="status">✓ {schedNotice}</div>}
+
+          {state?.schedule?.lastAutoError && (
+            <div className="intelWarnNotice" role="alert">
+              <span>
+                <span className="intelWarnNoticeStrong">⚠ 上次自动巡检异常：</span>
+                {state.schedule.lastAutoError}
+              </span>
+            </div>
+          )}
+
+          <form className="stack" onSubmit={(e) => void handleSaveSchedule(e)}>
+            <div className="form-row">
+              <label className="check-opt">
+                <input
+                  type="checkbox"
+                  checked={schedEnabled}
+                  disabled={schedBusy}
+                  onChange={(e) => setSchedEnabled(e.target.checked)}
+                />
+                <span>开启雷达自动定时巡检</span>
+              </label>
+
+              <Field size="sm" label="巡检间隔">
+                <select
+                  aria-label="雷达巡检间隔"
+                  value={schedInterval}
+                  disabled={schedBusy}
+                  onChange={(e) => setSchedInterval(Number(e.target.value) as 6 | 12 | 24)}
+                >
+                  <option value={6}>每 6 小时</option>
+                  <option value={12}>每 12 小时</option>
+                  <option value={24}>每 24 小时</option>
+                </select>
+              </Field>
+            </div>
+
+            <div className="stack tight">
+              <span className="field-label">勾选需要定时巡检的赛道</span>
+              <div className="intelPillGroup">
+                {trackOptions.map((opt) => {
+                  const selected = schedTracks.includes(opt.id);
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className="intelPill"
+                      aria-pressed={selected}
+                      disabled={schedBusy}
+                      onClick={() =>
+                        setSchedTracks((prev) =>
+                          prev.includes(opt.id)
+                            ? prev.filter((item) => item !== opt.id)
+                            : [...prev, opt.id],
+                        )
+                      }
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="intelRow">
+              <span className="muted small">
+                {state?.schedule?.lastAutoRunAt
+                  ? `上次自动运行：${stamp(state.schedule.lastAutoRunAt)}`
+                  : '尚未触发过自动巡检'}
+              </span>
+              <button type="submit" className="btn primary small" disabled={schedBusy}>
+                {schedBusy ? '保存中…' : '保存巡检设置'}
+              </button>
+            </div>
+          </form>
+        </section>
       )}
 
       {/* 可折叠：导入外部爆款 */}
@@ -428,7 +887,7 @@ export function IntelligenceRadar({ onDeepResearch, vlogs, reloadKey = 0 }: Inte
             </div>
           </div>
 
-          {ingestError && <div className="error-inline" role="alert">{ingestError}</div>}
+          {ingestError && <div className="error-inline" role="alert">✕ {ingestError}</div>}
 
           <form className="form-row" onSubmit={handleSingleSubmit}>
             <Field size="md" label="标题">
@@ -578,7 +1037,7 @@ export function IntelligenceRadar({ onDeepResearch, vlogs, reloadKey = 0 }: Inte
         <section className="card">
           <p className="muted small" role="status">正在加载热点雷达快照…</p>
         </section>
-      ) : !snapshot ? (
+      ) : !state ? null : !snapshot ? (
         /* 空态：当前赛道尚未扫描 */
         <section className="card radarEmpty">
           <div className="stack tight" style={{ maxWidth: 560, alignItems: 'center' }}>
@@ -615,7 +1074,7 @@ export function IntelligenceRadar({ onDeepResearch, vlogs, reloadKey = 0 }: Inte
                 )}
               </div>
               <span className={snapshot.analysisStatus === 'ai' ? 'badge ok' : 'intelBadgeWarn'}>
-                {snapshot.analysisStatus === 'ai' ? 'AI 趋势聚类' : '降级展示（未完成 AI 聚类）'}
+                {snapshot.analysisStatus === 'ai' ? 'AI 趋势聚类' : '⚠ 降级展示（未完成 AI 聚类）'}
               </span>
             </div>
 
@@ -637,7 +1096,7 @@ export function IntelligenceRadar({ onDeepResearch, vlogs, reloadKey = 0 }: Inte
             {snapshot.analysisStatus === 'fallback' && (
               <div className="intelFallbackBanner">
                 <div className="stack tight">
-                  <strong>未生成 AI 话题聚类</strong>
+                  <strong>⚠ 未生成 AI 话题聚类</strong>
                   <span className="small muted">
                     {snapshot.fallbackReason || '当前无法调用文字模型，以下保留已抓取的原始飙升榜与基础分组。'}
                   </span>

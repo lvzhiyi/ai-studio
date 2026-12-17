@@ -40,7 +40,7 @@
 }
 
 .tab.on .intelTabCount {
-  background: rgba(57, 135, 229, 0.22);
+  background: var(--accent-soft);
   color: var(--accent-ink);
 }
 
@@ -59,6 +59,7 @@
 
 .intelModeSeg {
   display: inline-flex;
+  flex-wrap: wrap;
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -84,7 +85,7 @@
 
 .intelModeSeg button.on {
   background: var(--accent);
-  color: #fff;
+  color: var(--text-primary);
   font-weight: 500;
 }
 
@@ -123,8 +124,8 @@
 
 .intelComposerControls {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  align-items: flex-end;
+  gap: 10px 12px;
   flex-wrap: wrap;
 }
 
@@ -168,12 +169,12 @@
 }
 
 .intelPill:hover {
-  border-color: #616161;
+  border-color: var(--border-hover);
   color: var(--text-primary);
 }
 
 .intelPill[aria-pressed='true'] {
-  background: rgba(57, 135, 229, 0.18);
+  background: var(--accent-soft);
   border-color: var(--accent);
   color: var(--accent-ink);
 }
@@ -233,7 +234,7 @@
   height: 22px;
   padding: 0 6px;
   border-radius: 6px;
-  background: rgba(57, 135, 229, 0.18);
+  background: var(--accent-soft);
   color: var(--accent-ink);
   font-size: 12px;
   font-weight: 650;
@@ -275,7 +276,7 @@
 }
 
 .intelSourcePill.is-err {
-  border-color: #6a3333;
+  border-color: var(--critical-border);
   color: var(--critical);
 }
 
@@ -287,8 +288,8 @@
   flex-wrap: wrap;
   padding: 12px 14px;
   border-radius: 8px;
-  border: 1px solid #6b5520;
-  background: #262218;
+  border: 1px solid var(--warning-border);
+  background: var(--warning-bg);
 }
 
 .intelBadgeWarn {
@@ -298,7 +299,8 @@
   font-size: 12px;
   padding: 1px 8px;
   border-radius: 99px;
-  border: 1px solid #6b5520;
+  border: 1px solid var(--warning-border);
+  background: var(--warning-bg);
   color: var(--warning);
   white-space: nowrap;
   font-weight: 500;
@@ -366,7 +368,7 @@
 .intelHookBox {
   padding: 8px 10px;
   border-radius: 6px;
-  background: rgba(57, 135, 229, 0.08);
+  background: var(--accent-soft);
   border-left: 2px solid var(--accent);
   font-size: 13px;
   line-height: 1.55;
@@ -408,8 +410,8 @@
   padding: 0 5px;
   margin: 0 2px;
   border-radius: 4px;
-  border: 1px solid rgba(148, 190, 255, 0.4);
-  background: rgba(57, 135, 229, 0.14);
+  border: 1px solid var(--border-strong);
+  background: var(--accent-soft);
   color: var(--accent-ink);
   font-size: 11.5px;
   line-height: 1.5;
@@ -418,7 +420,8 @@
 }
 
 .intelCite:hover {
-  background: rgba(57, 135, 229, 0.28);
+  background: var(--surface-3);
+  border-color: var(--accent);
 }
 
 .intelSourceRow {
@@ -427,7 +430,7 @@
 }
 
 .intelSourceHighlight {
-  background: rgba(57, 135, 229, 0.12);
+  background: var(--accent-soft);
   box-shadow: inset 3px 0 0 var(--accent);
   padding-inline: 10px !important;
 }
@@ -459,7 +462,7 @@
   gap: 8px;
   padding: 12px 14px;
   border-left: 3px solid var(--accent);
-  background: rgba(57, 135, 229, 0.08);
+  background: var(--accent-soft);
   border-radius: 0 8px 8px 0;
   line-height: 1.65;
 }
@@ -500,20 +503,20 @@
 
 .radarStageEarly {
   color: var(--good);
-  border-color: #2c5a3c;
-  background: rgba(63, 179, 107, 0.12);
+  border-color: var(--good-border);
+  background: var(--good-bg);
 }
 
 .radarStageBreaking {
   color: var(--accent-ink);
-  border-color: #2d5280;
-  background: rgba(57, 135, 229, 0.14);
+  border-color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .radarStageMainstream {
   color: var(--warning);
-  border-color: #6b5520;
-  background: rgba(214, 162, 30, 0.12);
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
 }
 
 .radarClusterText {
@@ -564,8 +567,8 @@
   align-items: center;
   padding: 1px 7px;
   border-radius: 99px;
-  background: rgba(63, 179, 107, 0.14);
-  border: 1px solid #2c5a3c;
+  background: var(--good-bg);
+  border: 1px solid var(--good-border);
   color: var(--good);
   font-size: 11.5px;
   font-weight: 550;
@@ -578,13 +581,118 @@
   align-items: center;
   padding: 1px 8px;
   border-radius: 99px;
-  background: rgba(214, 162, 30, 0.14);
-  border: 1px solid #6b5520;
+  background: var(--warning-bg);
+  border: 1px solid var(--warning-border);
   color: var(--warning);
   font-size: 11.5px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+/* 文字模型状态栏与引导提示 */
+.intelModelBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+}
+
+.intelModelStatus {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--text-secondary);
+}
+
+.intelModelStatus.ok .dot {
+  background: var(--good);
+}
+
+.intelModelStatus.warn .dot {
+  background: var(--warning);
+}
+
+.intelSourceGroups {
+  display: grid;
+  gap: 10px;
+}
+
+.intelSourceGroup {
+  display: grid;
+  gap: 6px;
+}
+
+.intelSourceGroupTitle {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.intelWarnNotice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--warning-border);
+  background: var(--warning-bg);
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+
+.intelWarnNoticeStrong {
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.intelFieldWarn input {
+  border-color: var(--warning);
+  box-shadow: 0 0 0 2px var(--warning-bg);
+}
+
+.intelFieldWarn .field-label-text {
+  color: var(--warning);
+}
+
+.intelSuccessNotice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--good-border);
+  background: var(--good-bg);
+  color: var(--good);
+  font-size: 12.5px;
+}
+
+.intelErrorNotice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--critical-border);
+  background: var(--critical-bg);
+  color: var(--critical);
+  font-size: 12.5px;
+}
+
+.radarTrackBar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 @media (max-width: 760px) {

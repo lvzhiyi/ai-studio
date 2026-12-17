@@ -429,3 +429,20 @@ ai-tools 和镜头本合并成一个仓库 ai-studio，放在 `/Users/lv/work/AI
 ### 待同步：跃迁工作台
 
 - 2026-11-18：server 增加内存 run、一轮工具循环和 studio-engine 适配器；typecheck 与 53 项测试通过，覆盖率超过门槛。当前没有可写入的跃迁工作台目标，按 CLAUDE.md 保留此条待同步。
+
+## 2026-12-17 · 情报中心全盘优化
+
+**做了什么**
+- 搜索与精读提质：新增 `Bing 新闻` RSS 源（解包 `apiclick.aspx` `url` 参数并提取 `excerpt` 摘要），Google 新闻 RSS 同步提取摘要并尝试安全还原真实链接；`planQueries` 支持 `zh`/`en` 双语词按平台语言分流；`article-reader` 跳过 `news.google.com` 空壳页、兼容 GBK/GB2312/GB18030/Big5 等中文编码、补充 `role="main"` 与 `<meta>` 描述兜底。
+- 流式进度与并发安全：`synthesize` 阶段通过 `onChunkProgress` 首包及 >=1500ms 节流推送 `generatedChars` 与 `elapsedSec`；`read` 阶段推送 `readSucceeded` 区分尝试数与成功数；新增 `OwnerLock` 按账号串行化状态读写与落盘。
+- 自定义赛道与定时巡检：热点雷达支持每账号最多 10 条自定义赛道（`custom_*` 白名单校验、6 类数据源组合与关键词过滤）并扩大 B站热门抓取范围（`ps=50&pn=1`）；监控任务新增 `update_watch` 编辑与 `schedule` 配置；新增 `IntelligenceSchedulerService` 每 15 分钟检查到期雷达与监控任务（测试环境禁用定时器）。
+- 工作台升级与文档：Tab 改名「AI 深度研究」，展示当前激活文字模型并支持一键跳转切换，修复非雷达页加载/报错空白，区分原生源与站内新闻收录并加 YouTube 频道 ID 引导，补齐监控新建/编辑与自定义赛道/定时巡检 UI，新增 `web/tests/intelligence.test.mjs` 并更新 `docs/development/intelligence.md`。
+
+**验证**
+- `cd server && npm run typecheck && npm run test:cov`：52 suites / 346 tests 全部通过，覆盖率 Lines 91.32%（>=90%）、Branches 78.09%（>=75%）
+- `cd web && npm run typecheck && npm run build && node --test tests/*.test.mjs`：构建通过并同步静态产物，39/39 单测通过（含新增情报中心 8 项）
+- `cd engine && uv run python -m unittest discover -s tests`：210 项单测全部通过
+
+### 待同步：跃迁工作台
+
+- 2026-12-17：完成情报中心全盘优化（Bing 新闻与编码精读、实时吐字进度、OwnerLock 并发锁、自定义雷达赛道、后台定时巡检与工作台交互升级）；三端类型检查、单测与 server 覆盖率均达标。当前没有可写入的跃迁工作台目标，按 CLAUDE.md 保留此条待同步。

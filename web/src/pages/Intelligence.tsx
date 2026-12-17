@@ -1,14 +1,31 @@
 import { useEffect, useRef, useState } from 'react';
 import { AGENT_BASE } from '../agent-api';
-import { Field } from '../components/ui';
+import { ErrorBox, Field } from '../components/ui';
 import { go, href, useAsync } from '../hooks';
 import { stashIntelDraft } from '../intelligence-handoff';
+import {
+  ALL_INTEL_PLATFORMS,
+  DEFAULT_INTEL_PLATFORMS,
+  INTEL_TABS,
+  NATIVE_PLATFORMS,
+  SITE_INDEXED_PLATFORMS,
+  formatReadProgressText,
+  formatScheduleLabel,
+  formatSynthesizeProgressText,
+  needsYoutubeChannelIdHint,
+  parseFeedbackBulkLines,
+  platformDisplayLabel,
+  resolveActiveTextModel,
+  type ProgressDetail,
+  type WatchSchedule,
+} from '../intelligence-utils';
+import { modelApi, type ModelSettingsView } from '../model-api';
 import { sessionResponse } from '../session';
 import { vlogApi } from '../vlog-api';
 import { IntelligenceRadar } from './IntelligenceRadar';
 import './intelligence.css';
 
-const platforms = ['Google 新闻', 'Hacker News', 'YouTube', 'Bluesky', '抖音', 'TikTok', 'Instagram', 'X'];
+const platforms = ALL_INTEL_PLATFORMS;
 type ResearchMode = 'video_topics' | 'industry_brief' | 'competitor_watch';
 const MODE_OPTIONS: Array<{ id: ResearchMode; label: string; hint: string }> = [
   { id: 'video_topics', label: '视频选题', hint: '提炼高传播切入点，产出带钩子与脚本草稿的选题卡' },
@@ -97,9 +114,15 @@ type Idea = Hit & {
   riskNote?: string;
   sourceUrls?: { title: string; url: string; platform: string }[];
 };
+type WatchTask = Omit<Query, 'mode'> & {
+  mode?: ResearchMode;
+  paused: boolean;
+  id: string;
+  schedule?: WatchSchedule;
+};
 type State = {
   history: Report[];
-  tasks: (Omit<Query, 'mode'> & { mode?: ResearchMode; paused: boolean; id: string })[];
+  tasks: WatchTask[];
   ideas: Idea[];
   results: { url: string; date: string; topic: string; views: number; likes: number; platform: string }[];
   review: { topic: string; count: number; views: number; likes: number; rate: number | null }[];
@@ -107,14 +130,7 @@ type State = {
 type ProgressEvent = {
   stage: string;
   message: string;
-  detail?: {
-    queries?: string[];
-    totalHits?: number;
-    keptHits?: number;
-    filteredOut?: number;
-    readDone?: number;
-    readTotal?: number;
-  };
+  detail?: ProgressDetail;
 };
 
 const blank: Query = {
@@ -122,13 +138,13 @@ const blank: Query = {
   account: '',
   days: 30,
   deep: false,
-  platforms: platforms.slice(0, 2),
+  platforms: [...DEFAULT_INTEL_PLATFORMS],
   mode: 'video_topics',
 };
 const stamp = (s: string) => new Date(s).toLocaleString('zh-CN', { hour12: false });
 const pct = (n: number | null) => (n === null ? '暂无播放' : (n * 100).toFixed(2) + '%');
 const modeLabel = (mode?: ResearchMode) => MODE_OPTIONS.find((m) => m.id === mode)?.label ?? '视频选题';
-const tabs = ['热点雷达', '研究报告', '监控任务', '历史', '选题库', '作品复盘'];
+const tabs = INTEL_TABS;
 
 async function request(body?: object): Promise<State> {
   const res = await fetch(AGENT_BASE + '/api/intelligence', {
@@ -452,6 +468,58 @@ function Library({
   );
 }
 
+function PlatformSourceGroups({
+  selected,
+  account,
+  onTogglePlatform,
+  onClearYoutube,
+}: {
+  selected: string[];
+  account: string;
+  onTogglePlatform: (platform: string) => void;
+  onClearYoutube: () => void;
+}) {
+  const showYoutubeHint = needsYoutubeChannelIdHint(selected, account);
+  const renderPill = (p: string) => (
+    <button
+      type="button"
+      key={p}
+      aria-pressed={selected.includes(p)}
+      className="intelPill"
+      onClick={() => onTogglePlatform(p)}
+    >
+      {platformDisplayLabel(p)}
+    </button>
+  );
+
+  return (
+    <div className="stack tight">
+      <span className="field-label">公开来源（至少选 1 项，已选 {selected.length} / {platforms.length}）</span>
+      <div className="intelSourceGroups">
+        <div className="intelSourceGroup">
+          <span className="intelSourceGroupTitle">原生公开源</span>
+          <div className="intelPillGroup">{NATIVE_PLATFORMS.map(renderPill)}</div>
+        </div>
+        <div className="intelSourceGroup">
+          <span className="intelSourceGroupTitle">站内新闻收录（经 Google 新闻 site:）</span>
+          <div className="intelPillGroup">{SITE_INDEXED_PLATFORMS.map(renderPill)}</div>
+        </div>
+      </div>
+      {showYoutubeHint && (
+        <div className="intelWarnNotice" role="alert">
+          <span>
+            <span className="intelWarnNoticeStrong">⚠ 已勾选 YouTube：</span>
+            请在下方「对标账号或频道」填写以 <code>UC</code> 开头的 24 位频道 ID（例如 <code>UC_x5XG1OV2P6uZZ5FSM9Ttw</code>），或先取消勾选 YouTube。
+          </span>
+          <button type="button" className="btn xs" onClick={onClearYoutube}>
+            取消勾选 YouTube
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function Intelligence() {
   const [s, set] = useState<State>();
   const [q, edit] = useState(blank);
@@ -469,6 +537,20 @@ export function Intelligence() {
   const [targetVlog, setTargetVlog] = useState('');
   const [fields, fill] = useState(['', '', '', '', '', '']);
   const [radarReloadKey, setRadarReloadKey] = useState(0);
+  const [modelReloadKey, setModelReloadKey] = useState(0);
+
+  // 当前文字模型
+  const [modelView, setModelView] = useState<ModelSettingsView | null>(null);
+  const [modelLoading, setModelLoading] = useState(true);
+  const [modelError, setModelError] = useState(false);
+
+  // 监控任务：新建 / 编辑 + 定时巡检表单状态
+  const [watchFormOpen, setWatchFormOpen] = useState(false);
+  const [editingWatchId, setEditingWatchId] = useState<string | null>(null);
+  const [watchDraft, setWatchDraft] = useState<Query>(blank);
+  const [watchAutoEnabled, setWatchAutoEnabled] = useState(false);
+  const [watchIntervalHours, setWatchIntervalHours] = useState<6 | 12 | 24>(12);
+
   const abortRef = useRef<AbortController | null>(null);
   const vlogs = useAsync(vlogApi.list, []);
 
@@ -478,7 +560,27 @@ export function Intelligence() {
     };
   }, []);
 
-  async function act(body?: Record<string, unknown>, next?: number) {
+  useEffect(() => {
+    let active = true;
+    setModelLoading(true);
+    setModelError(false);
+    modelApi
+      .get()
+      .then((res) => {
+        if (active) setModelView(res);
+      })
+      .catch(() => {
+        if (active) setModelError(true);
+      })
+      .finally(() => {
+        if (active) setModelLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [modelReloadKey]);
+
+  async function act(body?: Record<string, unknown>, next?: number): Promise<boolean> {
     wait(true);
     fail('');
     try {
@@ -489,8 +591,10 @@ export function Intelligence() {
         write('');
         fill(['', '', '', '', '', '']);
       }
+      return true;
     } catch (e) {
       fail((e as Error).message);
+      return false;
     } finally {
       wait(false);
     }
@@ -590,6 +694,67 @@ export function Intelligence() {
 
   const totalBeforeFilter = r?.analysis ? r.hits.length + r.analysis.filteredOutCount : current.length;
   const activeStageIdx = progress ? STAGE_ORDER.findIndex((st) => st.id === progress.stage) : -1;
+  const modelSummary = resolveActiveTextModel(modelView, {
+    loading: modelLoading,
+    error: modelError,
+  });
+  const readProgressText = progress ? formatReadProgressText(progress.detail) : null;
+  const synthesizeProgressText = progress
+    ? formatSynthesizeProgressText(progress.stage, progress.detail)
+    : null;
+  const composerYtHint = needsYoutubeChannelIdHint(q.platforms, q.account);
+  const watchYtHint = needsYoutubeChannelIdHint(watchDraft.platforms, watchDraft.account);
+
+  function openNewWatchForm() {
+    setEditingWatchId(null);
+    setWatchDraft({ ...blank });
+    setWatchAutoEnabled(false);
+    setWatchIntervalHours(12);
+    setWatchFormOpen(true);
+    fail('');
+  }
+
+  function openEditWatchForm(t: WatchTask) {
+    setEditingWatchId(t.id);
+    setWatchDraft({
+      topic: t.topic,
+      account: t.account,
+      days: t.days,
+      deep: t.deep,
+      platforms: t.platforms,
+      mode: t.mode ?? 'video_topics',
+    });
+    setWatchAutoEnabled(t.schedule?.enabled ?? false);
+    setWatchIntervalHours(t.schedule?.intervalHours ?? 12);
+    setWatchFormOpen(true);
+    fail('');
+  }
+
+  async function submitWatchForm(e: React.FormEvent) {
+    e.preventDefault();
+    if (!watchDraft.topic.trim() || !watchDraft.platforms.length) return;
+    const ok = editingWatchId
+      ? await act({
+          action: 'update_watch',
+          id: editingWatchId,
+          query: watchDraft,
+          schedule: {
+            enabled: watchAutoEnabled,
+            intervalHours: watchIntervalHours,
+          },
+        })
+      : await act({
+          action: 'watch',
+          query: watchDraft,
+          ...(watchAutoEnabled
+            ? { schedule: { enabled: true, intervalHours: watchIntervalHours } }
+            : {}),
+        });
+    if (ok) {
+      setWatchFormOpen(false);
+      setEditingWatchId(null);
+    }
+  }
 
   return (
     <div className="intel stack">
@@ -613,6 +778,7 @@ export function Intelligence() {
             disabled={busy}
             onClick={() => {
               void act();
+              setModelReloadKey((n) => n + 1);
               if (tab === 0) setRadarReloadKey((n) => n + 1);
             }}
           >
@@ -642,15 +808,18 @@ export function Intelligence() {
         })}
       </div>
 
-      {error && <div className="error-box" role="alert">{error}</div>}
-      {busy && !streaming && <p className="muted small" role="status">正在处理，请稍候…</p>}
+      {error && (s || tab === 0) && <div className="error-box" role="alert">{error}</div>}
+      {busy && !streaming && s && <p className="muted small" role="status">正在处理，请稍候…</p>}
 
       {streaming && progress && (
         <section className="card stack tight intelProgress" role="status">
           <div className="intelRow">
-            <div className="row" style={{ gap: 8 }}>
+            <div className="row wrap" style={{ gap: 8 }}>
               <span className="pulse" />
               <strong>{progress.message}</strong>
+              {synthesizeProgressText && (
+                <span className="badge ok intelNum">{synthesizeProgressText}</span>
+              )}
             </div>
             <button type="button" className="btn small" onClick={cancelStream}>
               取消研究
@@ -669,7 +838,10 @@ export function Intelligence() {
           </div>
           {(progress.detail?.queries?.length ||
             progress.detail?.totalHits !== undefined ||
-            progress.detail?.readTotal !== undefined) && (
+            progress.detail?.keptHits !== undefined ||
+            progress.detail?.filteredOut !== undefined ||
+            readProgressText ||
+            synthesizeProgressText) && (
             <div className="row wrap small muted" style={{ gap: '6px 12px' }}>
               {progress.detail?.queries?.map((term) => (
                 <span key={term} className="chip">{term}</span>
@@ -677,9 +849,8 @@ export function Intelligence() {
               {progress.detail?.totalHits !== undefined && <span>召回 {progress.detail.totalHits} 条</span>}
               {progress.detail?.keptHits !== undefined && <span>保留 {progress.detail.keptHits} 条</span>}
               {progress.detail?.filteredOut !== undefined && <span>过滤 {progress.detail.filteredOut} 条</span>}
-              {progress.detail?.readTotal !== undefined && progress.detail.readTotal > 0 && (
-                <span>精读 {progress.detail.readDone ?? 0}/{progress.detail.readTotal} 篇</span>
-              )}
+              {readProgressText && <span className="intelNum">{readProgressText}</span>}
+              {synthesizeProgressText && <span className="intelNum">{synthesizeProgressText}</span>}
             </div>
           )}
         </section>
@@ -691,6 +862,23 @@ export function Intelligence() {
           vlogs={vlogs.data ?? undefined}
           reloadKey={radarReloadKey}
         />
+      )}
+
+      {tab !== 0 && !s && (
+        busy ? (
+          <section className="card stack tight" role="status">
+            <strong>正在加载情报工作台数据…</strong>
+            <p className="muted small">正在读取研究历史、监控任务、选题库与作品复盘，请稍候。</p>
+          </section>
+        ) : (
+          <ErrorBox
+            error={error || '情报数据加载失败，请确认后台服务已启动后重试。'}
+            onRetry={() => {
+              void act();
+              setModelReloadKey((n) => n + 1);
+            }}
+          />
+        )
       )}
 
       {s && tab !== 0 && (
@@ -705,6 +893,16 @@ export function Intelligence() {
                     void startStream({ action: 'run', query: q });
                   }}
                 >
+                  <div className="intelModelBar">
+                    <span className={`intelModelStatus ${modelSummary.configured ? 'ok' : 'warn'}`}>
+                      <span className="dot" aria-hidden="true" />
+                      <span>{modelSummary.text}</span>
+                    </span>
+                    <a className="btn xs ghost" href={href('models')}>
+                      切换模型
+                    </a>
+                  </div>
+
                   <div className="intelModeRow">
                     <div className="intelModeSeg" role="group" aria-label="研究模式">
                       {MODE_OPTIONS.map((m) => (
@@ -726,15 +924,17 @@ export function Intelligence() {
                     </span>
                   </div>
 
-                  <textarea
-                    rows={2}
-                    required
-                    maxLength={240}
-                    aria-label="研究需求"
-                    placeholder="输入你想研究的问题或选题方向（最多 240 字），例如：AI 医疗最近有哪些真实落地进展，适合做成什么科普视频？"
-                    value={q.topic}
-                    onChange={(e) => edit({ ...q, topic: e.target.value })}
-                  />
+                  <Field size="full" label="研究需求" hint="最多 240 字">
+                    <textarea
+                      rows={2}
+                      required
+                      maxLength={240}
+                      aria-label="研究需求"
+                      placeholder="输入你想研究的问题或选题方向（最多 240 字），例如：AI 医疗最近有哪些真实落地进展，适合做成什么科普视频？"
+                      value={q.topic}
+                      onChange={(e) => edit({ ...q, topic: e.target.value })}
+                    />
+                  </Field>
 
                   {!q.topic.trim() && (
                     <div className="intelExampleRow">
@@ -754,8 +954,7 @@ export function Intelligence() {
 
                   <div className="intelComposerFoot">
                     <div className="intelComposerControls">
-                      <label className="intelInlineControl">
-                        <span>范围</span>
+                      <Field size="xs" label="范围">
                         <select
                           aria-label="时间范围"
                           value={q.days}
@@ -767,9 +966,8 @@ export function Intelligence() {
                             </option>
                           ))}
                         </select>
-                      </label>
-                      <label className="intelInlineControl">
-                        <span>深度</span>
+                      </Field>
+                      <Field size="sm" label="深度">
                         <select
                           aria-label="研究深度"
                           value={Number(q.deep)}
@@ -778,13 +976,15 @@ export function Intelligence() {
                           <option value="0">速览（精读 4 篇）</option>
                           <option value="1">标准（精读 10 篇）</option>
                         </select>
-                      </label>
+                      </Field>
                       <button
                         type="button"
                         className="btn small ghost"
                         onClick={() => setAdvancedOpen((v) => !v)}
                       >
-                        {advancedOpen ? '收起来源与对标 ▴' : `来源 ${q.platforms.length} 项${q.account ? ' · 已设对标' : ''} ▾`}
+                        {advancedOpen
+                          ? '收起来源与对标 ▴'
+                          : `来源 ${q.platforms.length} 项${q.account ? ' · 已设对标' : ''}${composerYtHint ? ' · 需填 YouTube ID' : ''} ▾`}
                       </button>
                     </div>
 
@@ -805,44 +1005,39 @@ export function Intelligence() {
 
                   {advancedOpen && (
                     <div className="intelAdvanced">
-                      <div className="stack tight">
-                        <span className="field-label">公开来源（至少选 1 项）</span>
-                        <div className="intelPillGroup">
-                          {platforms.map((p) => (
-                            <button
-                              type="button"
-                              key={p}
-                              aria-pressed={q.platforms.includes(p)}
-                              className="intelPill"
-                              onClick={() =>
-                                edit({
-                                  ...q,
-                                  platforms: q.platforms.includes(p)
-                                    ? q.platforms.filter((x) => x !== p)
-                                    : [...q.platforms, p],
-                                })
-                              }
-                            >
-                              {p}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
+                      <PlatformSourceGroups
+                        selected={q.platforms}
+                        account={q.account}
+                        onTogglePlatform={(p) =>
+                          edit({
+                            ...q,
+                            platforms: q.platforms.includes(p)
+                              ? q.platforms.filter((x) => x !== p)
+                              : [...q.platforms, p],
+                          })
+                        }
+                        onClearYoutube={() =>
+                          edit({
+                            ...q,
+                            platforms: q.platforms.filter((x) => x !== 'YouTube'),
+                          })
+                        }
+                      />
                       <div className="form-row">
                         <Field
                           size="md"
                           label={q.mode === 'competitor_watch' ? '对标账号或频道（建议填写）' : '对标账号或媒体（可选）'}
+                          className={composerYtHint ? 'intelFieldWarn' : undefined}
                         >
                           <input
                             maxLength={100}
-                            placeholder="用户名或 YouTube 频道 ID（UC 开头）"
+                            placeholder="用户名或 YouTube 频道 ID（UC 开头 24 位）"
                             value={q.account}
                             onChange={(e) => edit({ ...q, account: e.target.value })}
                           />
                         </Field>
                         <span className="muted small" style={{ flex: '1 1 260px' }}>
-                          分析模型跟随 <a href={href('models')}>模型管理</a> 当前文字模型；未配置时自动降级保留检索结果。
-                          抖音 / TikTok / Instagram / X 仅检索 Google 新闻站内收录。
+                          原生公开源支持直连检索；抖音 / TikTok / Instagram / X 通过 Google 新闻 site: 检索站内新闻收录。
                         </span>
                       </div>
                     </div>
@@ -1284,64 +1479,274 @@ export function Intelligence() {
 
           {tab === 2 && (
             <section className="card stack">
-              <p className="muted small">监控按需运行，暂停后不可运行，移除不影响历史报告。</p>
+              <div className="intelSectionHead">
+                <div>
+                  <h2 style={{ marginBottom: 2 }}>监控任务</h2>
+                  <span className="muted small">
+                    支持按需运行或开启自动定时巡检；暂停后不运行，移除不影响历史报告。
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn primary small"
+                  onClick={() => {
+                    if (watchFormOpen && !editingWatchId) {
+                      setWatchFormOpen(false);
+                    } else {
+                      openNewWatchForm();
+                    }
+                  }}
+                >
+                  {watchFormOpen && !editingWatchId ? '收起新建表单' : '+ 新建监控'}
+                </button>
+              </div>
+
+              {watchFormOpen && (
+                <form className="sub-panel stack" onSubmit={(e) => void submitWatchForm(e)}>
+                  <div className="intelSectionHead">
+                    <h3>{editingWatchId ? '编辑监控任务' : '新建监控任务'}</h3>
+                    <button
+                      type="button"
+                      className="btn small ghost"
+                      onClick={() => {
+                        setWatchFormOpen(false);
+                        setEditingWatchId(null);
+                      }}
+                    >
+                      取消
+                    </button>
+                  </div>
+
+                  <Field size="full" label="监控主题 / 问题" hint="最多 240 字">
+                    <textarea
+                      rows={2}
+                      required
+                      maxLength={240}
+                      placeholder="例如：具身智能商业化进展、某行业政策变化或对标账号近期选题"
+                      value={watchDraft.topic}
+                      onChange={(e) => setWatchDraft({ ...watchDraft, topic: e.target.value })}
+                    />
+                  </Field>
+
+                  <div className="form-row">
+                    <Field size="sm" label="研究模式">
+                      <select
+                        aria-label="监控研究模式"
+                        value={watchDraft.mode}
+                        onChange={(e) =>
+                          setWatchDraft({ ...watchDraft, mode: e.target.value as ResearchMode })
+                        }
+                      >
+                        {MODE_OPTIONS.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+                    <Field size="xs" label="时间范围">
+                      <select
+                        aria-label="监控时间范围"
+                        value={watchDraft.days}
+                        onChange={(e) =>
+                          setWatchDraft({ ...watchDraft, days: Number(e.target.value) })
+                        }
+                      >
+                        {[1, 7, 30, 90].map((n) => (
+                          <option key={n} value={n}>
+                            近 {n} 天
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+                    <Field size="sm" label="研究深度">
+                      <select
+                        aria-label="监控研究深度"
+                        value={Number(watchDraft.deep)}
+                        onChange={(e) =>
+                          setWatchDraft({ ...watchDraft, deep: !!Number(e.target.value) })
+                        }
+                      >
+                        <option value="0">速览（精读 4 篇）</option>
+                        <option value="1">标准（精读 10 篇）</option>
+                      </select>
+                    </Field>
+                    <Field
+                      size="md"
+                      label="对标账号或频道（可选）"
+                      className={watchYtHint ? 'intelFieldWarn' : undefined}
+                    >
+                      <input
+                        maxLength={100}
+                        placeholder="用户名或 YouTube 频道 ID（UC 开头 24 位）"
+                        value={watchDraft.account}
+                        onChange={(e) => setWatchDraft({ ...watchDraft, account: e.target.value })}
+                      />
+                    </Field>
+                  </div>
+
+                  <PlatformSourceGroups
+                    selected={watchDraft.platforms}
+                    account={watchDraft.account}
+                    onTogglePlatform={(p) =>
+                      setWatchDraft({
+                        ...watchDraft,
+                        platforms: watchDraft.platforms.includes(p)
+                          ? watchDraft.platforms.filter((x) => x !== p)
+                          : [...watchDraft.platforms, p],
+                      })
+                    }
+                    onClearYoutube={() =>
+                      setWatchDraft({
+                        ...watchDraft,
+                        platforms: watchDraft.platforms.filter((x) => x !== 'YouTube'),
+                      })
+                    }
+                  />
+
+                  <div className="form-row">
+                    <label className="check-opt">
+                      <input
+                        type="checkbox"
+                        checked={watchAutoEnabled}
+                        onChange={(e) => setWatchAutoEnabled(e.target.checked)}
+                      />
+                      <span>开启自动定时巡检</span>
+                    </label>
+                    <Field size="sm" label="巡检频率">
+                      <select
+                        aria-label="监控定时巡检频率"
+                        disabled={!watchAutoEnabled}
+                        value={watchIntervalHours}
+                        onChange={(e) =>
+                          setWatchIntervalHours(Number(e.target.value) as 6 | 12 | 24)
+                        }
+                      >
+                        <option value={6}>每 6 小时</option>
+                        <option value={12}>每 12 小时</option>
+                        <option value={24}>每 24 小时</option>
+                      </select>
+                    </Field>
+                  </div>
+
+                  <div className="row wrap">
+                    <button
+                      type="submit"
+                      className="btn primary small"
+                      disabled={!watchDraft.topic.trim() || !watchDraft.platforms.length}
+                    >
+                      {editingWatchId ? '保存修改' : '创建监控'}
+                    </button>
+                  </div>
+                </form>
+              )}
+
               {!s.tasks.length ? (
-                <p className="muted">暂无监控任务。在研究报告页设置条件后点「保存为监控」。</p>
+                <p className="muted">
+                  暂无监控任务。点击上方「+ 新建监控」直接创建，或在「AI 深度研究」页设置条件后点「保存为监控」。
+                </p>
               ) : (
                 <div className="intelDivideList">
-                  {s.tasks.map((t) => (
-                    <div key={t.id} className="intelDivideItem">
-                      <div className="intelFindingBody">
-                        <div className="row wrap" style={{ gap: 8 }}>
-                          <strong>{t.topic}</strong>
-                          <span className={`badge ${t.paused ? 'warn' : 'ok'}`}>
-                            {t.paused ? '已暂停' : '可运行'}
+                  {s.tasks.map((t) => {
+                    const schedLabel = formatScheduleLabel(t.schedule);
+                    return (
+                      <div key={t.id} className="intelDivideItem">
+                        <div className="intelFindingBody">
+                          <div className="row wrap" style={{ gap: 8 }}>
+                            <strong>{t.topic}</strong>
+                            <span className={`badge ${t.paused ? 'warn' : 'ok'}`}>
+                              {t.paused ? '– 已暂停' : '✓ 可运行'}
+                            </span>
+                            {schedLabel && (
+                              <span className="badge ok">⏱ {schedLabel}</span>
+                            )}
+                            {t.schedule?.lastAutoError && (
+                              <span className="badge fail">⚠ 定时巡检异常</span>
+                            )}
+                          </div>
+                          <span className="muted small">
+                            {modeLabel(t.mode)} · {t.account || '全部账号'} · {t.platforms.join(' / ')} · 近 {t.days} 天 ·{' '}
+                            {t.deep ? '标准精读' : '速览'}
                           </span>
+                          {(t.schedule?.lastAutoRunAt || t.schedule?.lastAutoError) && (
+                            <div className="stack tight small">
+                              {t.schedule.lastAutoRunAt && (
+                                <span className="muted">
+                                  上次自动运行：{stamp(t.schedule.lastAutoRunAt)}
+                                </span>
+                              )}
+                              {t.schedule.lastAutoError && (
+                                <span className="error-inline" role="alert">
+                                  ⚠ 自动巡检失败：{t.schedule.lastAutoError}
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </div>
-                        <span className="muted small">
-                          {modeLabel(t.mode)} · {t.account || '全部账号'} · {t.platforms.join(' / ')} · 近 {t.days} 天 ·{' '}
-                          {t.deep ? '标准精读' : '速览'}
-                        </span>
+                        <div className="row wrap" style={{ flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className="btn primary small"
+                            disabled={t.paused}
+                            onClick={() => void startStream({ action: 'run', id: t.id })}
+                          >
+                            立即运行
+                          </button>
+                          <button
+                            type="button"
+                            className="btn small"
+                            onClick={() => openEditWatchForm(t)}
+                          >
+                            编辑
+                          </button>
+                          <button
+                            type="button"
+                            className="btn small"
+                            onClick={() => {
+                              const nextQuery: Query = {
+                                topic: t.topic,
+                                account: t.account,
+                                days: t.days,
+                                deep: t.deep,
+                                platforms: t.platforms,
+                                mode: t.mode ?? 'video_topics',
+                              };
+                              edit(nextQuery);
+                              setComposerOpen(true);
+                              if (needsYoutubeChannelIdHint(nextQuery.platforms, nextQuery.account)) {
+                                setAdvancedOpen(true);
+                              }
+                              show(1);
+                            }}
+                          >
+                            复用条件
+                          </button>
+                          <button
+                            type="button"
+                            className="btn small"
+                            onClick={() => void act({ action: 'toggle', id: t.id })}
+                          >
+                            {t.paused ? '恢复' : '暂停'}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn small ghost"
+                            onClick={() => {
+                              if (window.confirm('移除该监控？')) {
+                                if (editingWatchId === t.id) {
+                                  setWatchFormOpen(false);
+                                  setEditingWatchId(null);
+                                }
+                                void act({ action: 'remove', id: t.id });
+                              }
+                            }}
+                          >
+                            移除
+                          </button>
+                        </div>
                       </div>
-                      <div className="row wrap" style={{ flexShrink: 0 }}>
-                        <button
-                          className="btn primary small"
-                          disabled={t.paused}
-                          onClick={() => void startStream({ action: 'run', id: t.id })}
-                        >
-                          立即运行
-                        </button>
-                        <button
-                          className="btn small"
-                          onClick={() => {
-                            edit({
-                              topic: t.topic,
-                              account: t.account,
-                              days: t.days,
-                              deep: t.deep,
-                              platforms: t.platforms,
-                              mode: t.mode ?? 'video_topics',
-                            });
-                            setComposerOpen(true);
-                            show(1);
-                          }}
-                        >
-                          复用条件
-                        </button>
-                        <button className="btn small" onClick={() => void act({ action: 'toggle', id: t.id })}>
-                          {t.paused ? '恢复' : '暂停'}
-                        </button>
-                        <button
-                          className="btn small ghost"
-                          onClick={() => {
-                            if (window.confirm('移除该监控？')) void act({ action: 'remove', id: t.id });
-                          }}
-                        >
-                          移除
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </section>
@@ -1372,15 +1777,19 @@ export function Intelligence() {
                         className="btn small"
                         style={{ flexShrink: 0 }}
                         onClick={() => {
-                          select(x.id);
-                          edit({
+                          const nextQuery: Query = {
                             topic: x.topic,
                             account: x.account,
                             days: x.days,
                             deep: x.deep,
                             platforms: x.platforms,
                             mode: x.mode ?? 'video_topics',
-                          });
+                          };
+                          select(x.id);
+                          edit(nextQuery);
+                          if (needsYoutubeChannelIdHint(nextQuery.platforms, nextQuery.account)) {
+                            setAdvancedOpen(true);
+                          }
                           focus('');
                           show(1);
                         }}
@@ -1438,16 +1847,17 @@ export function Intelligence() {
                 </Field>
                 <div>
                   <button
+                    type="button"
                     className="btn small"
                     disabled={!raw.trim()}
-                    onClick={() =>
-                      feedback(
-                        raw
-                          .trim()
-                          .split(/\r?\n/)
-                          .map((x) => x.split('\t')),
-                      )
-                    }
+                    onClick={() => {
+                      const parsed = parseFeedbackBulkLines(raw);
+                      if (!parsed.ok) {
+                        fail(parsed.error);
+                        return;
+                      }
+                      void act({ action: 'feedback', rows: parsed.rows });
+                    }}
                   >
                     导入
                   </button>

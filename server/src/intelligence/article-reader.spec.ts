@@ -1,4 +1,4 @@
-import { extractReadableText, isPublicIp, readArticles, readSingleArticle } from './article-reader';
+import { extractReadableText, isPublicIp, readArticles, readSingleArticle, shouldFetchArticle } from './article-reader';
 import type { Hit } from './research';
 
 describe('article-reader 安全抓取与正文提取', () => {
@@ -144,5 +144,141 @@ describe('article-reader 安全抓取与正文提取', () => {
     expect(map.get('https://example.com/ok.txt')?.fullText).toContain('纯文本研究简报');
     expect(progressCalls).toHaveLength(3);
     expect(progressCalls[2][1]).toBe(3);
+  });
+
+  test('编码兼容（GBK header / meta charset=gb2312 / 未知编码回退）与 Accept-Language 请求头', async () => {
+    const publicLookup = async () => [{ address: '93.184.216.34', family: 4 }];
+    // GBK 编码 "中文新闻" + 足够长内容 (>=80 字)
+    const gbkWord = Buffer.from([0xd6, 0xd0, 0xce, 0xc4, 0xd0, 0xc2, 0xce, 0xc5]); // 中文新闻
+    const gbkBody = Buffer.concat([
+      Buffer.from('<html><body><article><p>'),
+      ...Array.from({ length: 35 }, () => gbkWord),
+      Buffer.from('</p></article></body></html>'),
+    ]);
+
+    let seenAcceptLang = '';
+    const gbkRes = await readSingleArticle('https://example.com/gbk', {
+      lookupFn: publicLookup,
+      fetchFn: async (_url, init) => {
+        seenAcceptLang = new Headers(init?.headers).get('accept-language') || '';
+        return new Response(gbkBody, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=gbk' },
+        });
+      },
+    });
+    expect(seenAcceptLang).toBe('zh-CN,zh;q=0.9,en;q=0.8');
+    expect(gbkRes?.fullText).toContain('中文新闻');
+
+    // 无 header charset，依靠 HTML 前 2KB <meta charset="gb2312"> 识别
+    const metaGbkBody = Buffer.concat([
+      Buffer.from('<html><head><meta http-equiv="Content-Type" content="text/html; charset=gb2312"></head><body><main><p>'),
+      ...Array.from({ length: 35 }, () => gbkWord),
+      Buffer.from('</p></main></body></html>'),
+    ]);
+    const metaRes = await readSingleArticle('https://example.com/meta-gb2312', {
+      lookupFn: publicLookup,
+      fetchFn: async () => new Response(metaGbkBody, { status: 200, headers: { 'content-type': 'text/html' } }),
+    });
+    expect(metaRes?.fullText).toContain('中文新闻');
+
+    // 未知编码时安全回退 UTF-8
+    const utf8Fallback = await readSingleArticle('https://example.com/bad-charset', {
+      lookupFn: publicLookup,
+      fetchFn: async () =>
+        new Response('<html><body><article><p>' + 'UTF8正文内容展示测试。'.repeat(10) + '</p></article></body></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=x-unknown-fake' },
+        }),
+    });
+    expect(utf8Fallback?.fullText).toContain('UTF8正文内容展示测试');
+  });
+
+  test('extractReadableText 支持 role="main" 与 meta description 兜底', () => {
+    const roleMainHtml = `
+      <html><body>
+        <div role="main"><div class="inner"><p>${'具身智能机器人在工厂装配线完成连续测试。'.repeat(8)}</p></div></div>
+      </body></html>
+    `;
+    expect(extractReadableText(roleMainHtml, 'https://example.com/role-main')).toContain('具身智能机器人');
+
+    const metaFallbackHtml = `
+      <html>
+        <head>
+          <meta name="description" content="${'这是一段来自页面摘要的完整报道说明，包含足够多的信息量用于研究参考。'.repeat(3)}">
+        </head>
+        <body><div id="app">Loading...</div></body>
+      </html>
+    `;
+    expect(extractReadableText(metaFallbackHtml, 'https://example.com/spa')).toContain('来自页面摘要的完整报道');
+
+    const ogFallbackHtml = `
+      <html>
+        <head>
+          <meta property="og:description" content="${'OG 描述提供了足够长度的新闻核心摘要供研究助手提取分析。'.repeat(3)}">
+        </head>
+        <body><script>enable javascript</script><p>Enable JavaScript</p></body>
+      </html>
+    `;
+    expect(extractReadableText(ogFallbackHtml, 'https://example.com/og')).toContain('OG 描述提供了足够长度');
+
+    // 不足 80 字的 meta description 仍返回空；news.google.com 仍拦截
+    expect(
+      extractReadableText('<html><head><meta name="description" content="太短了"></head><body></body></html>', 'https://example.com/short'),
+    ).toBe('');
+    expect(extractReadableText(ogFallbackHtml, 'https://news.google.com/rss/articles/abc')).toBe('');
+  });
+
+  test('shouldFetchArticle 跳过 news.google.com 与 Bluesky，readArticles 回调精确传出 succeeded', async () => {
+    const hits: Hit[] = [
+      { title: 'bsky', url: 'https://bsky.app/profile/u/post/1', date: '2026-12-10', platform: 'Bluesky', author: 'u' },
+      { title: 'gnews shell', url: 'https://news.google.com/rss/articles/AU_yqL123', date: '2026-12-10', platform: 'Google 新闻', author: 'g' },
+      { title: 'ok', url: 'https://example.com/good', date: '2026-12-10', platform: 'Bing 新闻', author: 'b' },
+      { title: '404', url: 'https://example.com/missing', date: '2026-12-10', platform: 'Bing 新闻', author: 'b' },
+    ];
+    expect(shouldFetchArticle(hits[0])).toBe(false);
+    expect(shouldFetchArticle(hits[1])).toBe(false);
+    expect(shouldFetchArticle(hits[2])).toBe(true);
+
+    const progress: Array<[number, number, number]> = [];
+    const map = await readArticles(hits, {
+      maxArticles: 10,
+      concurrency: 1,
+      lookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+      fetchFn: async (url) => {
+        if (String(url).includes('missing')) return new Response('', { status: 404 });
+        return new Response(`<article><p>${'真实新闻正文段落内容。'.repeat(12)}</p></article>`, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      },
+      onProgress: (done, total, succeeded) => progress.push([done, total, succeeded]),
+    });
+
+    expect(map.size).toBe(1);
+    expect(progress).toEqual([
+      [1, 2, 1],
+      [2, 2, 1],
+    ]);
+  });
+
+  test('大体积响应在 512KB 处安全截断，role="main" 支持自闭合标签与实体解码', async () => {
+    const roleHtml = `<html><body><div role="main"><img src="x"/><p>正文&#38;&#x26;测试：${'前沿智能计算平台加速研发迭代。'.repeat(8)}</p></div></body></html>`;
+    expect(extractReadableText(roleHtml, 'https://example.com/r2')).toContain('正文&&测试');
+
+    const chunk = Buffer.from(`<article><p>${'A'.repeat(200_000)}</p></article>`);
+    const hugeBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(chunk);
+        controller.enqueue(chunk);
+        controller.enqueue(chunk);
+        controller.close();
+      },
+    });
+    const res = await readSingleArticle('https://example.com/huge', {
+      lookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+      fetchFn: async () => new Response(hugeBody, { status: 200, headers: { 'content-type': 'text/html' } }),
+    });
+    expect(res?.fullText.length).toBe(1800);
   });
 });

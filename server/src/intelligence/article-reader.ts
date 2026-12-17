@@ -21,7 +21,7 @@ export interface ReadArticlesOptions {
   maxArticles: number;
   concurrency?: number;
   signal?: AbortSignal;
-  onProgress?: (done: number, total: number) => void;
+  onProgress?: (done: number, total: number, succeeded: number) => void;
   lookupFn?: LookupFn;
   fetchFn?: FetchFn;
 }
@@ -180,6 +180,43 @@ function isShellContent(text: string, finalUrl: string): boolean {
   return false;
 }
 
+function extractRoleMain(html: string): string | null {
+  const openMatch = /<([a-z][a-z0-9]*)\b[^>]*\brole\s*=\s*(?:"main"|'main'|main\b)[^>]*>/i.exec(html);
+  if (!openMatch) return null;
+  const tagName = openMatch[1].toLowerCase();
+  const start = openMatch.index + openMatch[0].length;
+  const scanner = new RegExp(`<(/?)${tagName}\\b[^>]*>`, 'gi');
+  scanner.lastIndex = start;
+  let depth = 1;
+  let match: RegExpExecArray | null;
+  while ((match = scanner.exec(html)) !== null) {
+    const isClose = match[1] === '/';
+    const isSelfClose = !isClose && match[0].endsWith('/>');
+    if (isClose) {
+      depth--;
+      if (depth === 0) return html.slice(start, match.index);
+    } else if (!isSelfClose) {
+      depth++;
+    }
+  }
+  return html.slice(start);
+}
+
+function extractMetaDescription(html: string): string {
+  const metaTags = html.match(/<meta\b[^>]{0,1000}>/gi);
+  if (!metaTags) return '';
+  for (const tagStr of metaTags) {
+    if (!/\b(?:name|property)\s*=\s*(?:"(?:description|og:description)"|'(?:description|og:description)')/i.test(tagStr)) {
+      continue;
+    }
+    const contentMatch = /\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tagStr);
+    const raw = contentMatch?.[1] ?? contentMatch?.[2] ?? '';
+    const text = stripTagsToText(raw);
+    if (text.length >= 80) return text;
+  }
+  return '';
+}
+
 export function extractReadableText(html: string, finalUrl = ''): string {
   const articleMatch = /<article\b[^>]*>([\s\S]*?)<\/article>/i.exec(html);
   if (articleMatch) {
@@ -191,12 +228,39 @@ export function extractReadableText(html: string, finalUrl = ''): string {
     const text = stripTagsToText(mainMatch[1]);
     if (!isShellContent(text, finalUrl) && text.length >= 120) return text;
   }
+  const roleMainHtml = extractRoleMain(html);
+  if (roleMainHtml !== null) {
+    const text = stripTagsToText(roleMainHtml);
+    if (!isShellContent(text, finalUrl) && text.length >= 120) return text;
+  }
   const bodyMatch = /<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(html);
-  const text = stripTagsToText(bodyMatch ? bodyMatch[1] : html);
-  return isShellContent(text, finalUrl) ? '' : text;
+  const bodyText = stripTagsToText(bodyMatch ? bodyMatch[1] : html);
+  if (!isShellContent(bodyText, finalUrl)) return bodyText;
+
+  const metaText = extractMetaDescription(html);
+  return metaText && !isShellContent(metaText, finalUrl) ? metaText : '';
 }
 
-async function readBodyLimited(body: ReadableStream<Uint8Array>, maxBytes: number): Promise<string> {
+function detectCharset(buf: Buffer, contentType: string): string | undefined {
+  const headerCharset = /charset\s*=\s*["']?([a-zA-Z0-9._-]+)/i.exec(contentType)?.[1]?.trim();
+  if (headerCharset) return headerCharset;
+  const head = buf.subarray(0, 2048).toString('latin1');
+  return /<meta\b[^>]*?\bcharset\s*=\s*["']?\s*([a-zA-Z0-9._-]+)/i.exec(head)?.[1]?.trim();
+}
+
+function decodeBodyBuffer(buf: Buffer, contentType: string): string {
+  const charset = detectCharset(buf, contentType);
+  if (charset && !/^utf-?8$/i.test(charset)) {
+    try {
+      return new TextDecoder(charset, { fatal: false }).decode(buf);
+    } catch {
+      // 未知或不支持的编码回退 UTF-8
+    }
+  }
+  return new TextDecoder('utf-8', { fatal: false }).decode(buf);
+}
+
+async function readBodyLimited(body: ReadableStream<Uint8Array>, maxBytes: number): Promise<Buffer> {
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -217,7 +281,7 @@ async function readBodyLimited(body: ReadableStream<Uint8Array>, maxBytes: numbe
   } finally {
     reader.releaseLock();
   }
-  return Buffer.concat(chunks).toString('utf8');
+  return Buffer.concat(chunks);
 }
 
 export async function readSingleArticle(
@@ -240,6 +304,7 @@ export async function readSingleArticle(
       headers: {
         'User-Agent': 'ai-studio-research/1.0',
         Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1',
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
       },
     });
 
@@ -264,7 +329,8 @@ export async function readSingleArticle(
     return null;
   }
 
-  const rawBody = await readBodyLimited(response.body, MAX_BODY_BYTES);
+  const rawBuffer = await readBodyLimited(response.body, MAX_BODY_BYTES);
+  const rawBody = decodeBodyBuffer(rawBuffer, contentType);
   const text = contentType.startsWith('text/plain')
     ? rawBody.replace(/\r/g, '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim()
     : extractReadableText(rawBody, currentUrl);
@@ -276,8 +342,10 @@ export async function readSingleArticle(
   return { fullText, excerpt };
 }
 
-function shouldFetchArticle(hit: Hit): boolean {
+export function shouldFetchArticle(hit: Hit): boolean {
   if (hit.platform === 'Bluesky' || /^https?:\/\/bsky\.app\//i.test(hit.url)) return false;
+  const parsed = URL.parse(hit.url);
+  if (parsed && /news\.google\.com$/i.test(parsed.hostname)) return false;
   return true;
 }
 
@@ -293,6 +361,7 @@ export async function readArticles(
   const concurrency = Math.max(1, Math.min(options.concurrency ?? 4, total));
   let cursor = 0;
   let done = 0;
+  let succeeded = 0;
 
   const worker = async () => {
     while (true) {
@@ -306,12 +375,15 @@ export async function readArticles(
           lookupFn: options.lookupFn,
           fetchFn: options.fetchFn,
         });
-        if (res) results.set(hit.url, res);
+        if (res) {
+          results.set(hit.url, res);
+          succeeded++;
+        }
       } catch (e) {
         if (options.signal?.aborted) throw e;
       } finally {
         done++;
-        options.onProgress?.(done, total);
+        options.onProgress?.(done, total, succeeded);
       }
     }
   };
