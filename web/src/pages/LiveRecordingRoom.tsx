@@ -6,7 +6,8 @@ import {
   explainerApi, type ExplainerProject, type ExplainerSegment, type LiveLayout, type LiveOptions,
   type LiveResult, type LiveSession, type LiveTake, type ProductionMode,
 } from '../explainer-api';
-import { LIVE_EFFECTS, WHOLE_SLOT, cueDurations, liveKeywords, liveOptions, liveProgress, liveVideoIssue, mmss, waitForLivePhone } from '../explainer-live';
+import { LIVE_EFFECTS, WHOLE_SLOT, cueDurations, liveKeywords, liveOptions, liveProgress, liveStudioState, liveVideoIssue, mmss, waitForLivePhone } from '../explainer-live';
+import { MANAGED } from '../session';
 import { LiveCamera } from './LiveCamera';
 import './live-recording.css';
 
@@ -45,6 +46,28 @@ const effects = Object.keys(LIVE_EFFECTS) as (keyof LiveOptions)[];
 const layoutName = (layout: LiveLayout) => layout === 'whole' ? '整条' : '分段';
 const assetUrl = (project: ExplainerProject, asset: string) =>
   `${explainerApi.mediaUrl(project.id, asset)}?v=${encodeURIComponent(project.updatedAt)}`;
+
+function StudioOption({ checked, disabled, unavailable, onChange }: {
+  checked: boolean;
+  disabled: boolean;
+  unavailable: string;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <div className="live-studio stack tight">
+      <div className="row wrap">
+        <label className="check-opt">
+          <input type="checkbox" checked={checked} disabled={disabled || !!unavailable}
+            onChange={event => onChange(event.currentTarget.checked)} />
+          <strong>虚拟演播室</strong>
+        </label>
+        <span className="small muted">{unavailable || '暖木书房 · 深蓝上衣'}</span>
+      </div>
+      {!unavailable && <p className="small muted">自动换装、换背景和补光，肩颈跟随动作，保留实拍表情与原声。
+        {checked && '请单人正面出镜，保持下巴无遮挡。试录和处理片保留原景，合成后可见棚景。'}</p>}
+    </div>
+  );
+}
 
 function CueSheet({ project, segments, recording }: {
   project: ExplainerProject; segments: ExplainerSegment[]; recording: boolean;
@@ -207,6 +230,9 @@ export function LiveRecordingRoom({ project, dirty, disabled, onLock, beforeStar
   const slot = whole ? WHOLE_SLOT : current?.id ?? '';
   const take = project.live?.takes[slot];
   const [options, setOptions] = useState<LiveOptions>(() => liveOptions(take));
+  const [studioChoice, setStudioChoice] = useState<boolean>();
+  const studio = liveStudioState(project, MANAGED, studioChoice);
+  const recordingOptions = { ...options, studio: studio.enabled };
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [step, setStep] = useState('');
@@ -252,6 +278,9 @@ export function LiveRecordingRoom({ project, dirty, disabled, onLock, beforeStar
   function complete({ project: next, warning }: LiveResult) {
     const updated = next.live?.takes[slot];
     onProject(next);
+    if (!warning && next.live?.filmAsset && studio.enabled && !next.live.studio) {
+      warning = '本次成片未应用虚拟演播室，请检查服务版本后重新合成。';
+    }
     const missing = !updated?.asset && !updated?.error && !warning;
     setError(missing ? '没有收到处理片，请检查原片后重试。' : '');
     setNotice(missing || updated?.error ? '' : warning ||
@@ -333,7 +362,7 @@ export function LiveRecordingRoom({ project, dirty, disabled, onLock, beforeStar
     try {
       const issue = liveVideoIssue(blob);
       if (issue) throw new Error(issue);
-      const result = await explainerApi.uploadLiveTake(id, slot, blob, options);
+      const result = await explainerApi.uploadLiveTake(id, slot, blob, recordingOptions);
       if (mounted.current) complete(result);
     } catch (err) {
       if (!mounted.current) return;
@@ -343,6 +372,18 @@ export function LiveRecordingRoom({ project, dirty, disabled, onLock, beforeStar
         setPending(blob);
       } else release();
     }
+  }
+
+  async function prepare(replace: boolean) {
+    if (replace && take?.sourceAsset &&
+        !await confirm('重新录制或导入会替换当前原片和处理结果。需要留存时请先下载原片。继续吗？')) return false;
+    if (!mounted.current) return false;
+    const saved = await beforeStart();
+    if (!saved || !mounted.current) return false;
+    if (saved.id !== id || saved.productionMode !== 'live' || (!whole && !saved.segments.some(seg => seg.id === slot))) {
+      throw new Error('项目或段落已变化，请重新选择录制内容。');
+    }
+    return true;
   }
 
   async function start(action: 'camera' | 'phone' | 'file' | 'reprocess' | 'render', file?: File) {
@@ -355,23 +396,21 @@ export function LiveRecordingRoom({ project, dirty, disabled, onLock, beforeStar
     setError('');
     setNotice('');
     onLock(true);
+    // 取景和试录只占用本机设备。保存分镜可能清除旧成片关联，留到正式录制前。
+    if (action === 'camera') {
+      setCamera(true);
+      return;
+    }
     setStep('准备录制素材…');
     try {
-      if (take?.sourceAsset && action !== 'reprocess' && action !== 'render' &&
-          !await confirm('重新录制或导入会替换当前原片和处理结果。需要留存时请先下载原片。继续吗？')) {
+      if (!await prepare(action === 'file' || action === 'phone')) {
         release();
         return;
       }
-      const saved = await beforeStart();
-      if (!saved || !mounted.current) { release(); return; }
-      if (saved.productionMode !== 'live' || (!whole && !saved.segments.some(seg => seg.id === slot))) {
-        throw new Error('项目或段落已变化，请重新选择录制内容。');
-      }
       setStep('');
-      if (action === 'camera') setCamera(true);
-      else if (action === 'phone') {
+      if (action === 'phone') {
         setStep('正在创建本次录制二维码…');
-        const session = await explainerApi.startLivePhone(id, slot, options);
+        const session = await explainerApi.startLivePhone(id, slot, recordingOptions);
         if (!mounted.current) {
           void explainerApi.closeLivePhone(id, session.sessionId).catch(() => {});
           return;
@@ -385,11 +424,11 @@ export function LiveRecordingRoom({ project, dirty, disabled, onLock, beforeStar
         await submit(file, false);
       } else if (action === 'reprocess') {
         setStep('从保留的原片重新处理…');
-        const result = await explainerApi.reprocessLiveTake(id, slot, options);
+        const result = await explainerApi.reprocessLiveTake(id, slot, recordingOptions);
         if (mounted.current) complete(result);
       } else {
-        setStep('正在按最新分镜匹配画面并合成…');
-        const result = await explainerApi.renderLiveFilm(id, layout);
+        setStep(studio.enabled ? '正在匹配分镜并合成演播室出镜画面…' : '正在按最新分镜匹配画面并合成…');
+        const result = await explainerApi.renderLiveFilm(id, layout, studio.enabled);
         if (!result.project.live?.filmAsset && !result.warning) result.warning = '合成未返回成片，请检查各段处理结果后重试。';
         if (mounted.current) complete(result);
       }
@@ -448,15 +487,23 @@ export function LiveRecordingRoom({ project, dirty, disabled, onLock, beforeStar
         <div className="live-input stack">
           {!camera && !pending && !phone && <div className="stack tight">
             <h3>{whole ? '一次讲完整条' : `录制第 ${index + 1} 段`}</h3>
+            {whole && <p className="small muted">
+              {progress.segments.length} 张提示卡帮你串起讲解。连续录一次，整条用你的原声，出镜次数由剪辑决定。
+            </p>}
             <div className="row wrap">
-              <button type="button" className="btn primary" disabled={!canRecord} onClick={() => void start('camera')}>打开摄像头</button>
-              <button type="button" className="btn" disabled={!canRecord} onClick={() => void start('phone')}>手机扫码录制</button>
+              <button type="button" className="btn primary" disabled={!canRecord} onClick={() => void start('camera')}>打开电脑摄像头</button>
               <FilePickerButton className="btn" disabled={!canRecord} accept="video/mp4,video/quicktime,video/webm"
                 onFile={file => void start('file', file)}>导入视频</FilePickerButton>
             </div>
-            <p className="muted small">支持带声 MP4、MOV、WebM。每条最长 10 分钟，最大 256 MB。录制前会保存当前编辑。</p>
+            <p className="muted small">可先试录 3 秒，回放检查画面和声音。正式录制或导入前会保存当前编辑。</p>
+            <p className="muted small">支持带声 MP4、MOV、WebM。每条最长 10 分钟，最大 256 MB。</p>
+            <details className="small">
+              <summary className="muted">其他录制方式</summary>
+              <button type="button" className="btn small" disabled={!canRecord} onClick={() => void start('phone')}>手机扫码录制</button>
+            </details>
           </div>}
           {camera && <LiveCamera wide={project.aspectRatio === '16:9' || project.formatPreset === 'tutorial_16_9'}
+            beforeRecord={() => prepare(true)}
             onRecording={setRecording} onUpload={blob => void submit(blob, true)} onClose={release} />}
           {pending && <PendingVideo blob={pending} onRetry={async () => {
             if (!take?.sourceAsset || await confirm('已存在原片。重试会替换这条录像和处理结果，确认重试吗？')) {
@@ -479,6 +526,8 @@ export function LiveRecordingRoom({ project, dirty, disabled, onLock, beforeStar
               {connectionIssue && <span className="small" role="status">{connectionIssue}</span>}
             </div>
           </div>}
+          <StudioOption checked={studio.enabled} disabled={blocked} unavailable={studio.unavailable}
+            onChange={value => { setStudioChoice(value); setNotice(''); }} />
           <div className="stack tight">
             <strong>自动后期</strong>
             <div className="row wrap">
@@ -489,7 +538,9 @@ export function LiveRecordingRoom({ project, dirty, disabled, onLock, beforeStar
               </label>)}
             </div>
             {options.cleanup && <span className="small muted">说错时停一下，单独说「重来」，停一下再从同一句开头讲。只剪有把握的重录。</span>}
-            <span className="small muted">先在下方分镜里加关键词和录屏或截图。工坊按实际讲话生成字幕，匹配不到画面时保留真人镜头。{whole ? '整条处理完成后自动出片。' : '全部段落处理完后自动出片。'}</span>
+            <span className="small muted">先在下方分镜里加关键词和录屏或截图。{studio.enabled
+              ? '根据口述内容安排演示与演播室出镜。'
+              : '工坊按实际讲话生成字幕，匹配不到画面时保留真人镜头。'}{whole ? '整条处理完成后自动出片。' : '全部段落处理完后自动出片。'}</span>
             {take?.sourceAsset && <div><button type="button" className="btn small" disabled={blocked}
               onClick={() => void start('reprocess')}>从原片重新处理</button></div>}
           </div>
@@ -502,11 +553,14 @@ export function LiveRecordingRoom({ project, dirty, disabled, onLock, beforeStar
       <div className="live-review stack tight">
         <div className="row wrap">
           <h3 className="grow">{film ? `最近合成 · ${layoutName(project.live!.layout)} ${mmss(project.live!.filmDurationSec ?? 0)}` : '真人口播成片'}</h3>
+          {studio.filmLabel && <span className="chip">{studio.filmLabel}</span>}
           {film && <a className="btn small" href={explainerApi.mediaUrl(id, film, true)}>下载成片</a>}
-          <button type="button" className="btn" disabled={blocked || !progress.ready}
-            onClick={() => void start('render')}>{film ? '重新合成' : '手动合成'}{layoutName(layout)}成片</button>
+          <button type="button" className={studio.pending ? 'btn primary' : 'btn'} disabled={blocked || !progress.ready}
+            onClick={() => void start('render')}>{film ? '重新合成' : '手动合成'}{layoutName(layout)}成片{studio.enabled && ' · 演播室'}</button>
         </div>
-        <p className="muted small">{dirty && '当前有未保存的修改。'}更改分镜、关键词或录屏后，请重新合成以更新画面。</p>
+        <p className="muted small">{dirty && '当前有未保存的修改。'}{studio.pending
+          ? `下次合成将使用${studio.enabled ? '虚拟演播室' : '实拍原景'}。下方仍为上次成片。`
+          : '更改分镜、关键词或录屏后，请重新合成以更新画面。'}</p>
         {film && (!locked || !!pending) && <video className="live-film" key={film} playsInline controls preload="metadata" src={assetUrl(project, film)} />}
       </div>
     </section>

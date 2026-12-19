@@ -10,7 +10,7 @@ from unittest import mock
 from PIL import Image
 from starlette.testclient import TestClient
 
-from studio import config, explainer, live_film as film, live_take
+from studio import config, explainer, live_film as film, live_studio, live_take
 from studio.web import app as web_app
 
 
@@ -69,6 +69,53 @@ class LiveFilmTests(unittest.TestCase):
                       {"startSec": 4, "endSec": 5}]:
             with self.assertRaises((ValueError, KeyError)):
                 film._events([event], 3)
+
+    def test_studio_rejects_missing_frames_overlap_and_nonlocal_requests(self):
+        for spans in [[], [(0, .4), (.5, 1)], [(0, .6), (.5, 1)], [(0, .999), (.999, 1)], [(0, .8)]]:
+            with self.assertRaises(ValueError):
+                live_studio.validate_visuals([(a, b, "出镜", None) for a, b in spans], 30, 30)
+        with self.assertRaisesRegex(ValueError, "模板"):
+            live_studio.prepare(self.root)
+        body = {"takes": [{}], "aspectRatio": "16:9", "studio": True}
+        with mock.patch.object(film, "render") as renderer:
+            url = self.url.replace("/local/", "/" + "a"*64 + "/")
+            self.assertEqual(self.client.post(url + "/live/render", json=body).status_code, 400)
+            renderer.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "16:9"):
+            film.render(self.root, {**body, "aspectRatio": "9:16"})
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
+    def test_studio_uses_only_explicit_visuals_and_preserves_audio_across_batches(self):
+        camera = self.root / ("live_edit_" + "2"*32 + ".mp4")
+        stage = self.root / "stage.mp4"
+        for color, path in [("blue", camera), ("lime", stage)]:
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color={color}:s=160x90:r=30:d=1",
+                            "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:v", "libx264",
+                            "-c:a", "aac", str(path)], check=True)
+        demo = "seg_slide_broll.png"
+        Image.new("RGB", (80, 60), "red").save(self.root / demo)
+        shots = [dict(label="镜头", startSec=i/10, endSec=(i+1)/10,
+                      **({"brollAsset": demo} if i % 2 else {})) for i in range(10)]
+        body = {"aspectRatio": "16:9", "studio": True,
+                "takes": [{"asset": camera.name, "cues": [], "matches": shots}]}
+        with mock.patch.object(live_studio, "prepare") as prepare, \
+                mock.patch.object(live_studio, "render_shot", return_value=stage) as render:
+            result = film.render(self.root, body)
+            prepare.assert_called_once()
+            self.assertEqual(render.call_count, 5)
+            self.assertTrue(result["studio"])
+            self.assertEqual(result["studioShots"], 5)
+            output = self.root / result["filmAsset"]
+            self.assertTrue(explainer._probe_streams(output)[1])
+            rgb = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(output), "-vf",
+                                           "crop=8:8,scale=1:1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+            self.assertEqual(len(rgb), 30*3)
+            for i in range(30):
+                self.assertGreater(rgb[i*3 + (0 if i//3 % 2 else 1)], 170)
+            render.side_effect = ValueError("人像跟踪中断")
+            with self.assertRaisesRegex(ValueError, "跟踪中断"):
+                film.render(self.root, body)
+            self.assertEqual(list(self.root.glob("live_film_*.mp4")), [output])
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
     def test_end_to_end_first_subtitle_cutaway_and_return_to_camera(self):

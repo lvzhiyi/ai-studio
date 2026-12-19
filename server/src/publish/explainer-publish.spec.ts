@@ -62,6 +62,10 @@ describe('口播项目接入发布中心', () => {
   const engine = {
     generateExplainerCovers: jest.fn(),
     uploadExplainerCoverSource: jest.fn(),
+    uploadExplainerCoverAvatar: jest.fn(),
+    explainerMedia: jest.fn(),
+    listCoverAvatars: jest.fn(),
+    getCoverAvatar: jest.fn(),
     uploadPublishVideo: jest.fn(),
     deletePublishVideo: jest.fn(),
     adaptMediaCover: jest.fn(),
@@ -119,11 +123,13 @@ describe('口播项目接入发布中心', () => {
     expect(pack.masterAssets).toEqual([]);
     expect(pack.rawMeta).toMatchObject({ caption: '一个小工具能做什么？\n现在演示如何建模。', hashtags: ['建模', 'WebGL'] });
     expect(pack.explainer?.cover).toMatchObject({ coverTitle: project.coverTitle, themeAccent: 'lime' });
-    expect(pack.variants.map(v => v.platform)).toEqual(['channels_video', 'douyin', 'xiaohongshu', 'bilibili']);
+    expect(pack.variants.map(v => v.platform)).toEqual([
+      'channels_video', 'douyin', 'xiaohongshu', 'bilibili', 'youtube_shorts', 'tiktok',
+    ]);
     expect((await create()).id).toBe(pack.id);
     const more = await create({ platforms: ['douyin', 'kuaishou', 'kuaishou'] });
     expect(more.id).toBe(pack.id);
-    expect(more.variants).toHaveLength(5);
+    expect(more.variants).toHaveLength(7);
     expect(api.listPacks(req, 'explainer')).toHaveLength(1);
     expect(engine.generateExplainerCovers).not.toHaveBeenCalled();
     await expect(service.buildExportManifestAndStream(owner, pack.id)).rejects.toThrow('缺少可用视频');
@@ -212,10 +218,10 @@ describe('口播项目接入发布中心', () => {
     }
     const selected = candidates.find(c => c.template === 'metric')!.assets;
     expect(pack.variants.map(v => v.coverAssetId)).toEqual([
-      selected['6:7'], selected['9:16'], selected['3:4'], selected['16:9'],
+      selected['6:7'], selected['9:16'], selected['3:4'], selected['16:9'], selected['9:16'], selected['9:16'],
     ]);
-    const more = await api.addVariants(req, pack.id, { platforms: ['tiktok'] });
-    expect(more.variants.at(-1)?.coverAssetId).toBe(selected['9:16']);
+    const more = await api.addVariants(req, pack.id, { platforms: ['youtube'] });
+    expect(more.variants.at(-1)?.coverAssetId).toBe(selected['16:9']);
     const { coverAsset } = await api.adaptMedia(req, pack.id, { platform: 'douyin', ratio: '3:4' });
     expect(coverAsset?.id).toBe(selected['3:4']);
     for (const patch of [{ ratio: '4:3' }, { ratio: '16:9' }, { coverTitle: '叠字' }, { coverSubtitle: '叠字' }]) {
@@ -381,7 +387,7 @@ describe('口播项目接入发布中心', () => {
     const single = await service.buildExportManifestAndStream(owner, pack.id, 'douyin');
     expect(single.manifest.variants).toMatchObject([{
       platform: 'douyin', caption,
-      files: { copy: '02-抖音/发布文案.txt', cover: '02-抖音/封面_9x16_1080x1920.png', video: '02-抖音/视频_1080x1920.mp4' },
+      files: { copy: '02-抖音/发布文案.txt', cover: '02-抖音/竖封面_3x4_1080x1440.png', video: '02-抖音/视频_1080x1920.mp4' },
     }]);
     engine.publishFile.mockImplementation(async () => new Response('media'));
     const chunks: Buffer[] = [];
@@ -389,7 +395,7 @@ describe('口播项目接入发布中心', () => {
     expect(Buffer.concat(chunks).toString()).toContain(caption);
     expect(engine.publishFile).toHaveBeenCalledTimes(2);
     expect(engine.publishFile).toHaveBeenCalledWith(
-      `_publish/${pack.id}/covers/cover_${version}_metric_9_16.png`, expect.any(AbortSignal),
+      `_publish/${pack.id}/covers/cover_${version}_metric_3_4.png`, expect.any(AbortSignal),
     );
     const all = await service.buildExportManifestAndStream(owner, pack.id);
     expect(all.manifest).not.toHaveProperty('masterCover');
@@ -399,5 +405,133 @@ describe('口播项目接入发布中心', () => {
     await expect(render(completed)).rejects.toThrow('已有平台发布');
     await expect(api.uploadVideo(mp4Request(), pack.id)).rejects.toBeInstanceOf(ConflictException);
     expect((await create()).id).not.toBe(pack.id);
+  });
+
+  it('横屏口播自动带入成片、置顶评论与抖音双封面导出', async () => {
+    project.aspectRatio = '16:9';
+    project.previewAsset = 'flow_studio.mp4';
+    engine.explainerMedia.mockImplementation(async () => new Response(Buffer.from('mp4'), {
+      status: 200,
+      headers: { 'content-length': '3' },
+    }));
+    const pack = await create();
+    expect(pack.variants.map(v => v.platform)).toEqual([
+      'channels_video', 'douyin', 'xiaohongshu', 'bilibili', 'youtube',
+    ]);
+    expect(pack.masterAssets.some(a => a.role === 'master_video')).toBe(true);
+    expect(engine.explainerMedia).toHaveBeenCalledWith(owner, projectId, 'flow_studio.mp4', expect.any(AbortSignal));
+
+    // 模拟历史旧包未关联视频，getPack 自动回填
+    const stripped = structuredClone(pack);
+    stripped.masterAssets = stripped.masterAssets.filter(a => a.role !== 'master_video');
+    for (const v of stripped.variants) delete v.videoAssetId;
+    store.save(owner, stripped);
+    const reloaded = await api.getPack(req, pack.id);
+    expect(reloaded.masterAssets.some(a => a.role === 'master_video')).toBe(true);
+
+    // 置顶评论长度校验与保存
+    const douyin = reloaded.variants.find(v => v.platform === 'douyin')!;
+    await expect(api.updateVariant(req, pack.id, douyin.id, { pinnedComment: 'x'.repeat(501) }))
+      .rejects.toBeInstanceOf(BadRequestException);
+    const pinnedComment = '完整源码与配置见评论区回复 666';
+    const withComment = await api.updateVariant(req, pack.id, douyin.id, {
+      caption: '一分钟带你看完实测',
+      pinnedComment,
+    });
+    expect(withComment.variants.find(v => v.id === douyin.id)?.pinnedComment).toBe(pinnedComment);
+
+    // 渲染包含 4:3 与 3:4 的封面并导出抖音双封面
+    engine.generateExplainerCovers.mockImplementationOnce(async () => ({
+      version,
+      candidates: (['portrait', 'product', 'metric'] as const).map(template => ({
+        template,
+        source: 'auto',
+        assets: {
+          '16:9': `cover_${version}_${template}_16_9.png`,
+          '4:3': `cover_${version}_${template}_4_3.png`,
+          '6:7': `cover_${version}_${template}_6_7.png`,
+          '9:16': `cover_${version}_${template}_9_16.png`,
+          '3:4': `cover_${version}_${template}_3_4.png`,
+        },
+      })),
+    }));
+    const covered = await render(withComment);
+    engine.publishFile.mockImplementation(async () => new Response('media'));
+    const exported = await service.buildExportManifestAndStream(owner, covered.id, 'douyin');
+    const chunks: Buffer[] = [];
+    for await (const chunk of exported.createStream()) chunks.push(chunk);
+    const zipText = Buffer.concat(chunks).toString();
+    expect(zipText).toContain('【置顶评论】');
+    expect(zipText).toContain(pinnedComment);
+    expect(engine.publishFile).toHaveBeenCalledWith(
+      `_publish/${covered.id}/covers/cover_${version}_metric_4_3.png`, expect.any(AbortSignal),
+    );
+    expect(engine.publishFile).toHaveBeenCalledWith(
+      `_publish/${covered.id}/covers/cover_${version}_metric_3_4.png`, expect.any(AbortSignal),
+    );
+  });
+
+  it('中英双语封面（Kitemind Lab）、头像上传/预设与文字样式校验', async () => {
+    project.aspectRatio = '16:9';
+    const created = await create();
+    const yt = created.variants.find(v => v.platform === 'youtube')!;
+    const withYtTitle = await api.updateVariant(req, created.id, yt.id, { title: '1.2 MB 3D Engine Breakdown' });
+
+    engine.generateExplainerCovers.mockImplementation(async () => ({
+      version,
+      candidates: (['portrait', 'product', 'metric'] as const).map(template => ({
+        template,
+        source: 'auto',
+        assets: {
+          '16:9': `cover_${version}_${template}_16_9.png`,
+          '4:3': `cover_${version}_${template}_4_3.png`,
+          '6:7': `cover_${version}_${template}_6_7.png`,
+          '9:16': `cover_${version}_${template}_9_16.png`,
+          '3:4': `cover_${version}_${template}_3_4.png`,
+        },
+        assetsEn: {
+          '16:9': `cover_${version}_${template}_16_9_en.png`,
+          '4:3': `cover_${version}_${template}_4_3_en.png`,
+          '6:7': `cover_${version}_${template}_6_7_en.png`,
+          '9:16': `cover_${version}_${template}_9_16_en.png`,
+          '3:4': `cover_${version}_${template}_3_4_en.png`,
+        },
+      })),
+    }));
+    engine.uploadExplainerCoverAvatar.mockResolvedValueOnce({ asset: 'cover_avatar.png' });
+
+    // 上传自定义头像 + 自定义文字样式，并自动从 youtube 标题推断英文封面标题
+    const pngBase64 = 'data:image/png;base64,iVBORw0KGgo=';
+    const styled = await render(withYtTitle, {
+      avatarImage: pngBase64,
+      textStyle: { font: 'impact', fontScale: 1.3, textColor: '#ffffff', accentColor: '#d9ff3f' },
+    });
+    expect(engine.uploadExplainerCoverAvatar).toHaveBeenCalledTimes(1);
+    expect(styled.explainer?.hasAvatarSource).toBe(true);
+    expect(styled.explainer?.cover.brandNameEn).toBe('Kitemind Lab');
+    expect(styled.explainer?.cover.coverTitleEn).toBe('1.2 MB 3D Engine Breakdown');
+    expect(styled.explainer?.cover.textStyle).toEqual({
+      font: 'impact', fontScale: 1.3, textColor: '#ffffff', accentColor: '#d9ff3f',
+    });
+    const metricCand = styled.explainer?.covers?.candidates.find(c => c.template === 'metric');
+    expect(styled.variants.find(v => v.platform === 'youtube')?.coverAssetId).toBe(metricCand?.assetsEn?.['16:9']);
+
+    // 切换到预设头像后清除上传覆盖
+    const switched = await render(styled, { avatarPreset: 'thinking_angle' });
+    expect(switched.explainer?.hasAvatarSource).toBe(false);
+    expect(switched.explainer?.cover.avatarPreset).toBe('thinking_angle');
+
+    // 异常参数校验
+    await expect(render(switched, { avatarImage: 'bad' })).rejects.toBeInstanceOf(BadRequestException);
+    await expect(render(switched, { avatarPreset: '../bad' })).rejects.toBeInstanceOf(BadRequestException);
+    await expect(render(switched, { textStyle: { font: 'comic_sans' } })).rejects.toBeInstanceOf(BadRequestException);
+    await expect(render(switched, { textStyle: { fontScale: 0.3 } })).rejects.toBeInstanceOf(BadRequestException);
+    await expect(render(switched, { textStyle: { fontScale: 2.0 } })).rejects.toBeInstanceOf(BadRequestException);
+    await expect(render(switched, { textStyle: { textColor: 'red' } })).rejects.toBeInstanceOf(BadRequestException);
+
+    // 头像预设列表与路径安全校验
+    engine.listCoverAvatars.mockResolvedValueOnce([{ id: 'thinking_angle', label: '思考 · 侧角' }]);
+    expect(await api.coverAvatars()).toEqual({ items: [{ id: 'thinking_angle', label: '思考 · 侧角' }] });
+    await expect(service.getCoverAvatar('../x')).rejects.toBeInstanceOf(BadRequestException);
   });
 });

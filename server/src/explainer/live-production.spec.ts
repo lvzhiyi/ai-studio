@@ -120,6 +120,90 @@ describe('真人录制', () => {
     expect(mock.saveLiveSource).toHaveBeenCalledTimes(2);
   });
 
+  describe('虚拟演播室', () => {
+    const presenter = { ...segments[0], visualType: 'talking_full' };
+    const success = { filmAsset, filmDurationSec: 6.5, studio: true, studioShots: 1 };
+    beforeEach(() => {
+      service.update('local', id, { aspectRatio: '16:9', segments: [presenter] });
+    });
+
+    it('整条录制仅在合成时启用，重处理继承选项，分镜修改清除过期计数，手动关闭后恢复普通合成', async () => {
+      mock.renderLiveFilm.mockResolvedValueOnce(success).mockResolvedValueOnce(success);
+      const { project } = await controller.upload(req, id, WHOLE, { studio: '1' });
+      expect(project.live).toMatchObject(success);
+      expect(mock.processLiveTake.mock.calls[0][2]).not.toHaveProperty('studio');
+      expect(project.live?.takes[WHOLE]).not.toHaveProperty('studio');
+      expect(mock.renderLiveFilm.mock.calls[0][4]).toBe(true);
+      await controller.reprocess(req, id, WHOLE, {});
+      expect(read().live).toMatchObject(success);
+      service.update('local', id, { segments: [{ ...presenter, label: '新的开场' }] });
+      expect(read().live?.studio).toBe(true);
+      expect(read().live?.studioShots).toBeUndefined();
+      expect(read().live?.filmAsset).toBeUndefined();
+      await controller.render(req, id, 'whole', '0');
+      expect(mock.renderLiveFilm.mock.calls[2][4]).toBe(false);
+      expect(read().live?.studio).toBeFalsy();
+      expect(read().live?.studioShots).toBeUndefined();
+      expect(mock.saveLiveSource).toHaveBeenCalledTimes(1);
+    });
+
+    it('扫码开启后按段回传，单独的演示段不要求出镜', async () => {
+      service.update('local', id, { segments: [presenter, { ...segments[1], visualType: 'concept_visual' }] });
+      controller.open(req, id, { slot: 'disk', studio: true });
+      const input = phone.open.mock.calls[0][2] as Parameters<LivePhoneService['open']>[2];
+      await input.upload(body, 'video/mp4');
+      expect(read().live?.studio).toBe(true);
+      expect(mock.renderLiveFilm).not.toHaveBeenCalled();
+      mock.renderLiveFilm.mockResolvedValueOnce(success);
+      await controller.upload(req, id, 'run', {});
+      expect(read().live).toMatchObject(success);
+      const takes = mock.renderLiveFilm.mock.calls[0][3] as LiveTake[];
+      expect(takes[1].matches).toEqual([expect.objectContaining({ brollAsset: demo })]);
+    });
+
+    it('无出镜时保留处理片并给出提示，不误用实拍画面', async () => {
+      service.update('local', id, { segments: [{ ...segments[1], visualType: 'concept_visual' }] });
+      const result = await controller.upload(req, id, 'disk', { studio: 'true' });
+      expect(result).toMatchObject({ warning: expect.stringContaining('出镜') });
+      expect(read().live?.takes.disk.asset).toBe(asset);
+      expect(mock.renderLiveFilm).not.toHaveBeenCalled();
+    });
+
+    it('引擎未确认棚拍或返回异常出镜数时，手动重合成保留上次成片', async () => {
+      await controller.upload(req, id, WHOLE, { studio: 'false' });
+      const previous = read().live;
+      for (const flags of [{}, { studio: false, studioShots: 1 }, { studio: true, studioShots: 0 },
+        { studio: true, studioShots: 0.5 }, { studio: true, studioShots: 2 }, { studio: true },
+        { ...success, filmAsset: asset }, { ...success, filmDurationSec: 0 }]) {
+        mock.renderLiveFilm.mockResolvedValueOnce({ filmAsset, filmDurationSec: 6.5, ...flags });
+        await expect(controller.render(req, id, 'whole', true)).rejects.toThrow(/虚拟演播室/);
+        expect(read().live).toEqual(previous);
+      }
+    });
+
+    it('无效参数、非本机、托管和竖屏都在接收原片、创建二维码前拒绝', async () => {
+      for (const studio of [1, null, ['1']]) {
+        await expect(controller.upload(req, id, WHOLE, { studio })).rejects.toThrow(/开关无效/);
+      }
+      const managed = process.env.STUDIO_MANAGED;
+      try {
+        process.env.STUDIO_MANAGED = '1';
+        await expect(live.record('local', id, WHOLE, { studio: true })).rejects.toThrow(/本机/);
+      } finally {
+        if (managed === undefined) delete process.env.STUDIO_MANAGED;
+        else process.env.STUDIO_MANAGED = managed;
+      }
+      const owner = 'c'.repeat(64);
+      store.save(owner, read());
+      await expect(live.render(owner, id, 'whole', true)).rejects.toThrow(/本机/);
+      service.update('local', id, { aspectRatio: '9:16' });
+      expect(() => controller.open(req, id, { slot: WHOLE, studio: true })).toThrow(/横屏/);
+      await expect(controller.upload(req, id, WHOLE, { studio: '1' })).rejects.toThrow(/横屏/);
+      expect(mock.saveLiveSource).not.toHaveBeenCalled();
+      expect(phone.open).not.toHaveBeenCalled();
+    });
+  });
+
   it('首次转写失败保存原片，合成失败可重试，重录失败不覆盖', async () => {
     mock.processLiveTake.mockRejectedValueOnce(new BadRequestException('无声'));
     const first = await controller.upload(req, id, WHOLE, {});

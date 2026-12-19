@@ -15,7 +15,7 @@ export function invalidateFilm(live: LiveProduction): LiveProduction {
     delete clean.matches;
     return [slot, clean];
   }));
-  return { layout: live.layout, takes };
+  return { layout: live.layout, takes, ...(live.studio && { studio: true }) };
 }
 
 export const livePrompt = '真人轻录制。开头先用一句话交代产品是什么、为什么要试，再引出问题。' +

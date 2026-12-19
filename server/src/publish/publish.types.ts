@@ -1,8 +1,24 @@
 import type { ExplainerCoverDesign, ExplainerCovers, ExplainerThemeAccent } from '../explainer/explainer.types';
 
+export type CoverFontStyle = 'default' | 'impact' | 'serif' | 'mono' | 'rounded';
+
+export interface CoverTextStyle {
+  font?: CoverFontStyle;
+  fontScale?: number;
+  textColor?: string;
+  accentColor?: string;
+}
+
 export interface CoverDraft {
   coverTitle: string;
   coverSubtitle: string;
+  coverTitleEn?: string;
+  coverSubtitleEn?: string;
+  highlightEn?: string;
+  brandName?: string;
+  brandNameEn?: string;
+  avatarPreset?: string;
+  textStyle?: CoverTextStyle;
   themeAccent: ExplainerThemeAccent;
   coverDesign: ExplainerCoverDesign;
 }
@@ -13,6 +29,7 @@ export const PUBLISH_PLATFORMS = [
   'xiaohongshu',
   'kuaishou',
   'bilibili',
+  'youtube',
   'youtube_shorts',
   'tiktok',
 ] as const;
@@ -92,6 +109,7 @@ export interface PublishPlatformVariant {
   title: string;
   caption: string;
   hashtags: string[];
+  pinnedComment?: string;
   coverTitle?: string;
   coverSubtitle?: string;
   expectedCoverRatio: PublishCoverRatio;
@@ -116,7 +134,9 @@ export interface PublishPack {
     cover: CoverDraft;
     covers?: ExplainerCovers;
     hasCoverSource?: boolean;
+    hasAvatarSource?: boolean;
     uploadId?: string;
+    avatarUploadId?: string;
   };
   id: string;
   owner: string;
@@ -201,6 +221,7 @@ export interface UpdateVariantRequest {
   title?: string;
   caption?: string;
   hashtags?: string[];
+  pinnedComment?: string;
   coverTitle?: string;
   coverSubtitle?: string;
   language?: 'zh' | 'en';

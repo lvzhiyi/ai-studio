@@ -1,12 +1,17 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { editInputs, invalidateFilm } from './live-edit';
+import { FLOW_STUDIO_PREVIEW_ASSET } from './flow-studio';
+import { longFormScriptIssue } from './long-form';
 import type { ExplainerProject } from './explainer.types';
 
-const SAFE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const EXPLAINER_PROJECT_LIMIT = 120;
+export const SAFE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const LOCAL_VOICE_ID = /^[0-9a-f]{32}$/;
+type FlowVoiceBinding = { voiceId: string; version: string };
 
 @Injectable()
 export class ExplainerStore {
@@ -29,12 +34,27 @@ export class ExplainerStore {
     }
   }
 
-  private persist(owner: string, list: ExplainerProject[]) {
-    const file = this.fileOf(owner);
+  private write(file: string, data: unknown) {
     mkdirSync(join(file, '..'), { recursive: true, mode: 0o700 });
     const tmp = `${file}.${randomUUID()}.tmp`;
-    writeFileSync(tmp, JSON.stringify(list), { mode: 0o600, flag: 'wx' });
+    writeFileSync(tmp, JSON.stringify(data), { mode: 0o600, flag: 'wx' });
     renameSync(tmp, file);
+  }
+
+  localFlowVoice(): FlowVoiceBinding | null {
+    try {
+      const binding = JSON.parse(readFileSync(join(this.dir, 'flow-voice-default.json'), 'utf8'));
+      if (binding === null) return null;
+      if (typeof binding.voiceId === 'string' && LOCAL_VOICE_ID.test(binding.voiceId) &&
+          typeof binding.version === 'string' && /^[0-9a-f]{64}$/.test(binding.version)) return binding;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    }
+    throw new BadRequestException('本机 Flow 默认音色设置无法读取，请重新固定或清除默认音色');
+  }
+
+  saveLocalFlowVoice(binding: FlowVoiceBinding | null) {
+    this.write(join(this.dir, 'flow-voice-default.json'), binding);
   }
 
   list(owner: string): ExplainerProject[] {
@@ -52,12 +72,19 @@ export class ExplainerStore {
     if (!SAFE_ID.test(project.id)) throw new NotFoundException('无效的口播项目 ID');
     const all = this.load(owner);
     const updated: ExplainerProject = { ...project, owner, updatedAt: new Date().toISOString() };
+    if (updated.previewAsset !== FLOW_STUDIO_PREVIEW_ASSET) {
+      delete updated.flowTimeline;
+      delete updated.presenterDurationSec;
+    }
+    const issue = longFormScriptIssue(updated);
+    if (issue) updated.longFormIssue = issue;
+    else delete updated.longFormIssue;
     const previous = all.find(p => p.id === project.id);
     if (updated.live && previous?.live && !isDeepStrictEqual(editInputs(previous), editInputs(updated))) {
       updated.live = invalidateFilm(updated.live);
     }
-    const next = [updated, ...all.filter((p) => p.id !== project.id)].slice(0, 120);
-    this.persist(owner, next);
+    const next = [updated, ...all.filter((p) => p.id !== project.id)].slice(0, EXPLAINER_PROJECT_LIMIT);
+    this.write(this.fileOf(owner), next);
     return updated;
   }
 
@@ -65,7 +92,7 @@ export class ExplainerStore {
     if (!SAFE_ID.test(id)) throw new NotFoundException('找不到该口播项目');
     const all = this.load(owner);
     if (!all.some((p) => p.id === id)) return false;
-    this.persist(owner, all.filter((p) => p.id !== id));
+    this.write(this.fileOf(owner), all.filter((p) => p.id !== id));
     return true;
   }
 }

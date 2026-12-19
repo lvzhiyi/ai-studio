@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  WHOLE_SLOT, LIVE_MAX_BYTES, LIVE_PROCESS_TIMEOUT_MS, cueDurations, liveDraftIssue, liveKeywords, liveOptions, liveProgress, liveVideoIssue, mmss, waitForLivePhone,
+  WHOLE_SLOT, LIVE_MAX_BYTES, LIVE_PROCESS_TIMEOUT_MS, captureClip, cueDurations, liveDraftIssue, liveKeywords, liveOptions, liveProgress, liveStudioState, liveVideoIssue, mmss, waitForLivePhone,
 } from '../src/explainer-live.ts';
 import { produceExplainer } from '../src/explainer-production.ts';
 
@@ -11,6 +11,61 @@ const segments = [
   { id: 'demo', label: '生成', narration: '打开默认配置，选择第二张图片，再点击生成，稍等几秒钟。' },
   { id: 'empty', label: '无台词', narration: '   ' },
 ];
+
+test('试录 3 秒自动停止，最后一块数据进入回放，迟到的事件不会结束下一条正式录制', async () => {
+  const timers = new Map();
+  const schedule = (fn, ms) => { timers.set(fn, ms); return fn; };
+  const cancel = fn => timers.delete(fn);
+  const previous = globalThis.window;
+  globalThis.window = { setTimeout: schedule, setInterval: schedule, clearTimeout: cancel, clearInterval: cancel };
+  try {
+    const finished = [];
+    function record(mode) {
+      const recorder = {
+        state: 'inactive', stops: 0, mimeType: 'video/webm',
+        start() { this.state = 'recording'; },
+        stop() { this.state = 'inactive'; this.stops++; },
+      };
+      const control = captureClip(recorder, mode, {
+        onElapsed() {}, onStopping() {}, onFinish: blob => finished.push(blob),
+      });
+      return { recorder, ...control };
+    }
+    const trial = record('trial');
+    const timeout = [...timers].find(([, ms]) => ms === 3000)[0];
+    const done = trial.recorder.onstop;
+    trial.recorder.ondataavailable({ data: new Blob(['a']) });
+    timeout();
+    trial.stop();
+    assert.equal(trial.recorder.stops, 1);
+    trial.recorder.ondataavailable({ data: new Blob(['b']) });
+    done();
+    assert.equal(await finished[0].text(), 'ab');
+    assert.equal(timers.size, 0);
+
+    const take = record('take');
+    timeout();
+    done();
+    assert.equal(take.recorder.state, 'recording');
+    assert.equal(finished.length, 1);
+    const stale = take.recorder.onstop;
+    take.dispose();
+    stale();
+    assert.equal(finished.length, 1);
+    assert.equal(timers.size, 0);
+
+    const failed = record('trial');
+    const lateStop = failed.recorder.onstop;
+    failed.recorder.onerror();
+    lateStop();
+    assert.equal(finished.length, 2);
+    assert.equal(finished[1], null);
+    assert.equal(timers.size, 0);
+  } finally {
+    if (previous === undefined) delete globalThis.window;
+    else globalThis.window = previous;
+  }
+});
 
 test('真人轻录制拒绝数字分身自动制作，旧项目仍由原流程处理', async () => {
   await assert.rejects(produceExplainer({}, { productionMode: 'live', segments }, {}), /现场原声/);
@@ -67,6 +122,38 @@ test('后期参数仅提交开关，关闭的开关不会被默认值重置', ()
   assert.deepEqual(liveOptions(), { cleanup: true, denoise: true, beauty: true });
   const flags = { cleanup: false, denoise: true, beauty: false };
   assert.deepEqual(liveOptions({ ...flags, sourceAsset: 'raw.mp4', cues: [] }), flags);
+});
+
+test('演播室按项目启用，旧片保持原景标记，切换设置不改变上次成片', () => {
+  const project = { owner: 'local', aspectRatio: '16:9' };
+  assert.deepEqual(liveStudioState(project, false), {
+    enabled: false, unavailable: '', pending: false, filmLabel: '',
+  });
+  project.live = { layout: 'whole', takes: {}, filmAsset: 'previous.mp4' };
+  assert.deepEqual(liveStudioState(project, false, true), {
+    enabled: true, unavailable: '', pending: true, filmLabel: '实拍原景',
+  });
+  Object.assign(project.live, { studio: true, studioShots: 3, filmAsset: 'studio.mp4' });
+  const saved = liveStudioState(project, false);
+  assert.equal(saved.enabled, true);
+  assert.equal(saved.pending, false);
+  assert.match(saved.filmLabel, /虚拟演播室.*3 次出镜/);
+  assert.deepEqual(liveStudioState(project, false, false), { ...saved, enabled: false, pending: true });
+  delete project.live.filmAsset;
+  assert.equal(liveStudioState(project, false, false).pending, false);
+  assert.equal(liveStudioState(project, false).filmLabel, '');
+  assert.equal(liveStudioState(project, false).enabled, true);
+});
+
+test('托管模式、非本机用户和非横屏项目不能沿用演播室设置', () => {
+  const local = { owner: 'local', aspectRatio: '16:9', live: { studio: true } };
+  for (const [project, managed] of [[local, true], [{ ...local, owner: 'other' }, false],
+    [{ ...local, aspectRatio: '9:16' }, false], [{ ...local, aspectRatio: undefined }, false]]) {
+    assert.equal(liveStudioState(project, managed).enabled, false);
+    assert.equal(liveStudioState(project, managed, true).enabled, false);
+    assert.ok(liveStudioState(project, managed).unavailable);
+  }
+  assert.deepEqual(liveOptions({ studio: true }), { denoise: true, cleanup: true, beauty: true });
 });
 
 test('视频导入拒绝空文件、超限和音频，支持无 MIME 的 MOV', () => {

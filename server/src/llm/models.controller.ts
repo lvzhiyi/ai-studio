@@ -1,3 +1,4 @@
+import { Antigravity } from './antigravity';
 import { LlmService } from './llm.service';
 import { ChatGPT } from './chatgpt';
 import {
@@ -26,12 +27,23 @@ export class ModelsController {
     private readonly models: ModelSettings,
     private readonly plans: ChatGPT,
     private readonly llm: LlmService,
+    private readonly antigravity: Antigravity,
   ) {}
 
   @Post('login')
   @Header('Cache-Control', 'no-store')
   login(@Body() body: { id?: string }) {
     return this.plans.login(body?.id);
+  }
+
+  @Post('antigravity')
+  @Header('Cache-Control', 'no-store')
+  async connectAntigravity(@Req() req: StudioRequest, @Body() body: { id?: string }) {
+    if (managedMode()) throw new BadRequestException('仅支持本机账号');
+    const owner = modelOwner(req.studioUser);
+    const catalog = await this.antigravity.catalog();
+    this.models.saveAntigravity(catalog, body?.id);
+    return this.models.view(owner);
   }
 
   @Post(':id/:action')
@@ -45,11 +57,15 @@ export class ModelsController {
     if (action === 'test') await this.llm.testProfile(owner, id);
     else {
       if (managedMode()) throw new BadRequestException('仅支持本机账号');
-      if (action === 'logout') await this.plans.logout(id);
-      else if (action === 'refresh') await this.plans.session(id, true);
-      else if (action === 'model' && body?.model)
-        this.models.savePlan(this.models.registration(id), id, undefined, body.model);
-      else throw new BadRequestException();
+      const isAntigravity = this.models.providerOf(owner, id) === 'antigravity';
+      if (action === 'logout' && !isAntigravity) await this.plans.logout(id);
+      else if (action === 'refresh') {
+        if (isAntigravity) this.models.saveAntigravity(await this.antigravity.catalog(), id);
+        else await this.plans.session(id, true);
+      } else if (action === 'model' && body?.model) {
+        if (isAntigravity) this.models.saveAntigravity(undefined, id, body.model);
+        else this.models.savePlan(this.models.registration(id), id, undefined, body.model);
+      } else throw new BadRequestException();
     }
     return this.models.view(owner);
   }

@@ -4,8 +4,30 @@ import { api } from '../api';
 import { planAvatarBatch } from '../avatar-batch';
 import { FilePickerButton } from '../components/FilePickerButton';
 import { THEME_ACCENTS } from '../explainer-cover';
-import { avatarTiming, isKeyPresenterVisual, produceExplainer, voiceSpeed, type Delivery } from '../explainer-production';
-import { BeatSheet, FlowSection, PresentationField } from './ExplainerGuidance';
+import { avatarTiming, isKeyPresenterVisual, prepareExplainerVoice, produceExplainer, voiceSpeed, type Delivery } from '../explainer-production';
+import { flowLayoutHint, flowShotFileIssue, summarizeFlowStudio, type FlowStudioPlannedShot } from '../explainer-flow';
+import {
+  FLOW_AUTO_CREDIT_NOTICE,
+  FLOW_AUTO_MAX_SHOTS,
+  FLOW_AUTO_MIN_SHOTS,
+  FLOW_AUTO_REF_MAX_LEN,
+  FLOW_AUTO_URL_PLACEHOLDER,
+  changeFlowProject,
+  createDefaultFlowAutoForm,
+  planFlowCreate,
+  runFlowPostCreate,
+  saveFlowAutoDefaults,
+  validateFlowAutoConfig,
+  type FlowAutoConfigForm,
+  type FlowCreateTarget,
+} from '../explainer-flow-auto';
+import { BeatSheet, FlowLayoutField, FlowSection, PresentationField } from './ExplainerGuidance';
+import { FlowVoiceSettings, useFlowVoice } from './ExplainerFlowVoice';
+import { cloneVoiceIssue, flowMixLocked, flowVoiceMatches } from '../explainer-flow-voice';
+import { ExplainerFlowStudio, SegmentFlowShots } from './ExplainerFlowStudio';
+import { ExplainerDelivery, SubtitleEditor } from './ExplainerDelivery';
+import { ExplainerOpening } from './ExplainerOpening';
+import { filmDuration } from '../explainer-subtitles';
 import { LiveRecordingRoom, ProductionModePicker } from './LiveRecordingRoom';
 import { liveDraftIssue, liveProgress, pickRecorderMime } from '../explainer-live';
 import { publishApi } from '../publish-api';
@@ -32,6 +54,8 @@ import {
   type ExplainerSegment,
   type ExplainerThemeAccent,
   type ExplainerVisualType,
+  type FlowLayout,
+  type FlowShotClip,
   type GenerateAvatarItemResult,
   type LocalAvatarOptions,
   type PresentationStyle,
@@ -42,6 +66,7 @@ import {
 import { go, href, useAsync, useJobs, useToast } from '../hooks';
 import { readIntelDraft } from '../intelligence-handoff';
 import { modelApi, type ModelSettingsView } from '../model-api';
+import { MANAGED } from '../session';
 import './explainer.css';
 
 const VISUAL_PRIMITIVES: Array<{ value: ExplainerVisualType; label: string }> = [
@@ -1194,12 +1219,39 @@ function ExplainerList({ draftId }: { draftId?: string }) {
   const [targetDuration, setTargetDuration] = useState<ExplainerDuration>(180);
   const [creating, setCreating] = useState(false);
   const [style, setStyle] = useState<PresentationStyle>('guided');
+  // 本机新建横屏默认按长篇出镜标准审稿，只有主动选择全自动成片才会提交 Flow。
+  const [flowStudio, setFlowStudio] = useState(!MANAGED);
   const [delivery, setDelivery] = useState<'script' | Delivery>('script');
   const [defaultPresenter, setDefaultPresenter] = useState<ExplainerAvatarModel | ''>('');
   const [progress, setProgress] = useState('');
   const production = useProductionRun();
   const wide = formatPreset === 'tutorial_16_9';
-  const automatic = !live && mode === 'voice_clone' && wide && delivery !== 'script';
+  const flowStudioActive = !live && wide && flowStudio;
+  const flowVoice = useFlowVoice(flowStudioActive);
+  const [flowCreateTarget, setFlowCreateTarget] = useState<FlowCreateTarget>('script');
+  const [flowAutoForm, setFlowAutoForm] = useState<FlowAutoConfigForm>(() => createDefaultFlowAutoForm(undefined, true));
+  const [flowAutoTouched, setFlowAutoTouched] = useState(false);
+  const [openingFlowChrome, setOpeningFlowChrome] = useState(false);
+  const [flowChromeNotice, setFlowChromeNotice] = useState('');
+  const canAutoVoice = flowVoice.ready && !flowVoice.blockingReason;
+  const flowConfigCheck = useMemo(() => validateFlowAutoConfig(flowAutoForm), [flowAutoForm]);
+  const flowCreatePlan = useMemo(
+    () =>
+      planFlowCreate({
+        flowStudioActive,
+        target: flowCreateTarget,
+        topic,
+        canAutoVoice,
+        voiceLoading: flowVoice.loading,
+        managed: MANAGED,
+        config: flowAutoForm,
+      }),
+    [flowStudioActive, flowCreateTarget, topic, canAutoVoice, flowVoice.loading, flowAutoForm],
+  );
+  const flowCreateIssue = flowVoice.blockingReason || flowCreatePlan.blockingReason;
+  const flowCreateBlocked = flowStudioActive && (!flowCreatePlan.canSubmit || Boolean(flowVoice.blockingReason));
+  const showFlowAutoConfig = flowStudioActive && flowCreateTarget === 'auto_film';
+  const automatic = !live && !flowStudioActive && mode === 'voice_clone' && wide && delivery !== 'script';
   const { data: defaults, loading: checkingDefaults } = useAsync(
     () => automatic ? explainerApi.avatarStatus() : Promise.resolve(null), [automatic],
   );
@@ -1217,13 +1269,45 @@ function ExplainerList({ draftId }: { draftId?: string }) {
     if (next === 'tutorial_16_9') {
       if (targetDuration === 60) setTargetDuration(180);
     } else {
+      setFlowStudio(false);
+      setFlowCreateTarget('script');
       if (targetDuration === 180 || targetDuration === 300) setTargetDuration(60);
     }
   }
 
+  async function handleOpenFlowChromeBeforeCreate() {
+    if (openingFlowChrome || creating || MANAGED) return;
+    setOpeningFlowChrome(true);
+    setFlowChromeNotice('');
+    try {
+      const status = await explainerApi.openFlowAuto();
+      const msg = status.message?.trim()
+        || '已打开专用 Chrome。请在其中登录 Google 账号、打开目标 Flow 项目并核对项目内参考图素材名。';
+      setFlowChromeNotice(msg);
+      toast(msg, 'ok');
+    } catch (err) {
+      const msg = (err as Error).message || '打开专用 Chrome 失败，请确认本机服务正常运行';
+      setFlowChromeNotice(msg);
+      toast(msg, 'fail');
+    } finally {
+      setOpeningFlowChrome(false);
+    }
+  }
+
+  function handleSaveFlowDefaultsBeforeCreate() {
+    setFlowAutoTouched(true);
+    if (!flowConfigCheck.valid || !flowConfigCheck.payload) {
+      toast(flowConfigCheck.firstIssue || '请先填好有效的 Flow 网址、参考图素材名与最大生成次数', 'fail');
+      return;
+    }
+    saveFlowAutoDefaults(flowConfigCheck.payload, undefined, true);
+    toast('已在本机保存该 Flow 工程的本人首帧名称和生成次数上限', 'ok');
+  }
+
   async function handleCreate(e: FormEvent) {
     e.preventDefault();
-    if (!topic.trim() || creating || production.current || (automatic && defaultIssue)) return;
+    if (showFlowAutoConfig) setFlowAutoTouched(true);
+    if (!topic.trim() || creating || production.current || (automatic && defaultIssue) || flowCreateBlocked) return;
     setCreating(true);
     setProgress('正在生成口播稿与画面安排…');
     const controller = new AbortController();
@@ -1237,16 +1321,34 @@ function ExplainerList({ draftId }: { draftId?: string }) {
         personalTake: personalTake.trim() || undefined,
         sourceUrls: draft?.sourceUrls,
         productionMode,
-        mode: live ? 'talking_head' : mode,
+        mode: live ? 'talking_head' : flowStudioActive ? 'voice_clone' : mode,
         formatPreset,
-        presentationStyle: wide ? style : 'classic',
+        presentationStyle: wide ? (flowStudioActive ? 'guided' : style) : 'classic',
+        ...(flowStudioActive ? { flowStudio: true } : {}),
+        ...(flowStudioActive && flowVoice.voiceId && { voiceId: flowVoice.voiceId }),
         aspectRatio,
         themeAccent,
         targetDuration,
         autoGenerate: true,
       });
       createdId = created.id;
-      if (automatic) {
+      if (flowStudioActive) {
+        if (!MANAGED && !flowVoiceMatches(flowVoice, created)) {
+          throw new Error('口播稿已保存。创建期间本机默认音色发生变化，请在项目中核对讲解音色后继续。');
+        }
+        if (flowCreatePlan.runStartFlowAuto) {
+          setProgress('口播稿已生成，正在启动 16:9 Flow 全自动后台制作…');
+        }
+        const post = await runFlowPostCreate(flowCreatePlan, created, {
+          prepareVoice: () => prepareExplainerVoice(explainerApi, created, { signal: controller.signal, progress: setProgress }),
+          startFlowAuto: (projectId, payload) => explainerApi.startFlowAuto(projectId, payload),
+          onSaveDefaults: (payload) => {
+            saveFlowAutoDefaults(payload, undefined, true);
+          },
+        });
+        if (controller.signal.aborted) return;
+        toast(post.notice, post.tone);
+      } else if (automatic) {
         if (created.scriptSource !== 'ai') throw new Error('文字模型未返回有效脚本，已保留模板。请核对稿件后继续制作。');
         const result = await produceExplainer(explainerApi, created, {
           destination: delivery, signal: controller.signal, progress: setProgress, confirm: confirmAction,
@@ -1295,6 +1397,10 @@ function ExplainerList({ draftId }: { draftId?: string }) {
         <ProductionModePicker value={productionMode} disabled={creating} onChange={next => {
           setProductionMode(next);
           setDelivery('script');
+          if (next === 'live') {
+            setFlowStudio(false);
+            setFlowCreateTarget('script');
+          }
         }} />
 
         <div className="stack tight">
@@ -1385,10 +1491,59 @@ function ExplainerList({ draftId }: { draftId?: string }) {
           </div>
         </div>
 
+        {!live && wide && (
+          <div className="explainer-flow-toggle stack tight">
+            <div className="row wrap">
+              <label className="check-opt">
+                <input
+                  type="checkbox"
+                  checked={flowStudio}
+                  disabled={creating}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setFlowStudio(checked);
+                    if (checked) {
+                      if (targetDuration < 180) setTargetDuration(180);
+                      setStyle('guided');
+                      setMode('voice_clone');
+                      setDelivery('script');
+                    } else {
+                      setFlowCreateTarget('script');
+                    }
+                  }}
+                />
+                <strong>Flow 数字人（边操作边讲解）</strong>
+              </label>
+              <span className={`badge ${flowStudio ? 'ok' : ''}`}>
+                {flowStudio ? '已开启 · 自动切换边操作边讲解' : '可选 · 16:9 专属'}
+              </span>
+            </div>
+            <p className="muted small">
+              {flowStudio
+                ? '第一镜本人出镜，点明主题并提出问题。结尾用实测结果回应，再邀请观众尝试。成片至少 3 分钟，本人动态出镜累计至少 40 秒。'
+                : '用 Google Flow 生成出镜镜头，穿插录屏或讲解图卡。'}
+            </p>
+            {flowStudioActive && !MANAGED && <FlowVoiceSettings voice={flowVoice} disabled={creating} />}
+          </div>
+        )}
+
         <div className="form-row">
-          {wide && <PresentationField value={style} onChange={setStyle} disabled={creating} />}
+          {wide && (
+            <PresentationField
+              value={flowStudioActive ? 'guided' : style}
+              disabled={creating || flowStudioActive}
+              hint={flowStudioActive ? 'Flow 数字人固定使用边操作边讲解' : undefined}
+              onChange={(nextStyle) => {
+                setStyle(nextStyle);
+                if (nextStyle !== 'guided') {
+                  setFlowStudio(false);
+                  setFlowCreateTarget('script');
+                }
+              }}
+            />
+          )}
           {!live && <Field size="sm" label="出镜模式">
-            <select value={mode} disabled={creating} onChange={(e) => {
+            <select value={flowStudioActive ? 'voice_clone' : mode} disabled={creating || flowStudioActive} onChange={(e) => {
               setMode(e.target.value as ExplainerMode);
               if (e.target.value === 'talking_head') setDelivery('script');
             }}>
@@ -1404,8 +1559,8 @@ function ExplainerList({ draftId }: { draftId?: string }) {
             >
               {formatPreset === 'tutorial_16_9' ? (
                 <>
-                  <option value={90}>90 秒（精简实操）</option>
-                  <option value={180}>180 秒（3 分钟深度教程）</option>
+                  {!flowStudioActive && <option value={90}>90 秒（精简实操）</option>}
+                  <option value={180}>{flowStudioActive ? '3 分钟起（按 3 分 20 秒写稿）' : '180 秒（3 分钟深度教程）'}</option>
                   <option value={300}>300 秒（5 分钟完整实操）</option>
                 </>
               ) : (
@@ -1416,7 +1571,41 @@ function ExplainerList({ draftId }: { draftId?: string }) {
               )}
             </select>
           </Field>
-          {!live && wide && mode === 'voice_clone' && (
+          {flowStudioActive && <>
+            {MANAGED && <Field label="讲解声音" size="md">
+              {flowVoice.cloudName ? <span>{flowVoice.cloudName} · 火山配音</span> :
+                <select value={flowVoice.voiceId} disabled={creating || flowVoice.loading} onChange={e => flowVoice.select(e.target.value)}>
+                  <option value="">{flowVoice.loading ? '读取音色中…' : '选择本地克隆音色'}</option>
+                  {flowVoice.clones.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
+                </select>}
+            </Field>}
+            <Field
+              label="自动制作到"
+              size="md"
+              hint={
+                flowCreateTarget === 'auto_film'
+                  ? '后台自动补配音、提交 Google Flow 并合成成片'
+                  : flowCreateTarget === 'script' ? '只生成口播稿，不提交 Flow。长稿未达标时文字模型会自动补写一次。'
+                  : flowVoice.cloud
+                    ? '自动配音将发送台词并消耗火山配音额度'
+                    : flowVoice.isDefault ? '本地生成演示配音和出镜对时参考，不提交 Flow' : '选好克隆音色后可自动配音或全自动成片'
+              }
+            >
+              <select
+                value={flowCreateTarget}
+                disabled={creating}
+                onChange={(e) => {
+                  setFlowCreateTarget(e.target.value as FlowCreateTarget);
+                  setFlowAutoTouched(false);
+                }}
+              >
+                <option value="script">口播稿 · 先审稿</option>
+                <option value="voice" disabled={!canAutoVoice}>克隆配音和 Flow 镜头清单</option>
+                <option value="auto_film" disabled={MANAGED}>全自动到 16:9 成片（Google Flow）</option>
+              </select>
+            </Field>
+          </>}
+          {!live && !flowStudioActive && wide && mode === 'voice_clone' && (
             <Field label="自动制作到" size="md">
               <select value={delivery} disabled={creating} onChange={e => setDelivery(e.target.value as typeof delivery)}>
                 <option value="script">口播稿 · 先审稿或准备录屏</option>
@@ -1437,10 +1626,124 @@ function ExplainerList({ draftId }: { draftId?: string }) {
               </select>
             </Field>
           )}
-          <button className="btn primary" disabled={creating || !topic.trim() || Boolean(automatic && defaultIssue)}>
-            {creating ? '正在制作…' : live ? '生成脚本并进入录制间' : automatic ? '从主题一键制作' : '创建并生成口播脚本'}
+          <button
+            className="btn primary"
+            disabled={creating || !topic.trim() || Boolean(automatic && defaultIssue) || flowCreateBlocked}
+            title={flowStudioActive ? flowCreateIssue || undefined : undefined}
+          >
+            {creating
+              ? '正在制作…'
+              : live
+                ? '生成脚本并进入录制间'
+                : showFlowAutoConfig
+                  ? '生成讲稿并启动 Flow 全自动成片'
+                  : flowStudioActive && flowCreateTarget === 'voice'
+                    ? '生成讲稿、配音和镜头清单'
+                    : automatic
+                      ? '从主题一键制作'
+                      : '创建并生成口播脚本'}
           </button>
         </div>
+        {showFlowAutoConfig && (
+          <div className="sub-panel explainer-flow-auto-create stack tight">
+            <div className="row wrap" style={{ justifyContent: 'space-between' }}>
+              <div className="row wrap" style={{ gap: 8 }}>
+                <strong>Google Flow 设置</strong>
+                <span className="badge warn">消耗 Google Flow 点数</span>
+              </div>
+              <div className="row wrap" style={{ gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn small"
+                  disabled={creating || openingFlowChrome || MANAGED}
+                  title={MANAGED ? '仅限本机单用户模式' : '打开专用 Chrome 完成 Google Flow 登录与参考图核对'}
+                  onClick={() => void handleOpenFlowChromeBeforeCreate()}
+                >
+                  {openingFlowChrome ? '正在打开专用 Chrome…' : '打开专用 Chrome 登录'}
+                </button>
+                <button
+                  type="button"
+                  className="btn small ghost"
+                  disabled={creating || !flowConfigCheck.valid}
+                  onClick={handleSaveFlowDefaultsBeforeCreate}
+                >
+                  保存为常用默认
+                </button>
+              </div>
+            </div>
+            <div className="explainer-flow-credit-alert small" role="note">
+              <strong>首次设置</strong>{' '}
+              {FLOW_AUTO_CREDIT_NOTICE}
+              请在专用 Chrome 登录，确认项目中已上传本人正式首帧。使用同一张照片的等比例压缩版也可以。工坊会将出镜提示词和台词发送给 Google Flow。
+            </div>
+            {flowChromeNotice && (
+              <div className="small muted" role="status">
+                {flowChromeNotice}
+              </div>
+            )}
+            <div className="form-row">
+              <Field
+                size="lg"
+                label="Google Flow 项目网址"
+                hint={`优先 ${FLOW_AUTO_URL_PLACEHOLDER}（兼容 labs.google）`}
+              >
+                <input
+                  type="url"
+                  placeholder={FLOW_AUTO_URL_PLACEHOLDER}
+                  value={flowAutoForm.projectUrl}
+                  disabled={creating}
+                  onChange={(e) => {
+                    setFlowAutoTouched(true);
+                    setFlowAutoForm((curr) => changeFlowProject(curr, e.target.value, true));
+                  }}
+                />
+              </Field>
+              <Field
+                size="md"
+                label="本人首帧素材名"
+                hint={`1–${FLOW_AUTO_REF_MAX_LEN} 字，填写 Flow 工程内唯一的完整素材名`}
+              >
+                <input
+                  type="text"
+                  maxLength={FLOW_AUTO_REF_MAX_LEN}
+                  placeholder="例如：主讲人_科技工作室.png"
+                  value={flowAutoForm.referenceName}
+                  disabled={creating}
+                  onChange={(e) => {
+                    setFlowAutoTouched(true);
+                    setFlowAutoForm((curr) => ({ ...curr, referenceName: e.target.value }));
+                  }}
+                />
+              </Field>
+              <Field
+                size="xs"
+                label="最大生成次数"
+                hint={flowConfigCheck.payload ? `最多消耗 ${flowConfigCheck.payload.maxShots * 10} 点` : `${FLOW_AUTO_MIN_SHOTS}–${FLOW_AUTO_MAX_SHOTS} 次`}
+              >
+                <input
+                  type="number"
+                  min={FLOW_AUTO_MIN_SHOTS}
+                  max={FLOW_AUTO_MAX_SHOTS}
+                  step={1}
+                  value={flowAutoForm.maxShots}
+                  disabled={creating}
+                  onChange={(e) => {
+                    setFlowAutoTouched(true);
+                    setFlowAutoForm((curr) => ({ ...curr, maxShots: e.target.value }));
+                  }}
+                />
+              </Field>
+            </div>
+            {!flowCreatePlan.canSubmit && flowCreatePlan.blockingReason && (
+              <div
+                className={`small ${flowAutoTouched || !canAutoVoice || MANAGED ? 'explainer-flow-error-text' : 'muted'}`}
+                role="status"
+              >
+                提交前请先处理：{flowCreatePlan.blockingReason}
+              </div>
+            )}
+          </div>
+        )}
         {automatic && (
           <div className="stack tight small">
             {defaultIssue && <span role="status">{defaultIssue}</span>}
@@ -1453,7 +1756,7 @@ function ExplainerList({ draftId }: { draftId?: string }) {
         )}
         {progress && <div className="explainer-busy-banner" role="status">
           {progress}
-          {automatic && <button className="btn small" type="button" onClick={() => production.current?.abort()}>此步完成后停止</button>}
+          {(automatic || (flowStudioActive && flowCreatePlan.runPrepareVoice)) && <button className="btn small" type="button" onClick={() => production.current?.abort()}>此步完成后停止</button>}
         </div>}
       </form>
 
@@ -1476,11 +1779,13 @@ function ExplainerList({ draftId }: { draftId?: string }) {
                 <article className="explainer-project-card" key={item.id}>
                   <div className="row wrap" style={{ justifyContent: 'space-between' }}>
                     <div className="row wrap" style={{ gap: 6 }}>
-                      <span className={`badge ${(recording ? item.live?.filmAsset : item.chatcutSyncedAt || item.lastPackExportedAt) ? 'ok' : 'warn'}`}>
+                      <span className={`badge ${(recording ? item.live?.filmAsset : item.flowStudio ? item.previewAsset === 'flow_studio.mp4' : item.chatcutSyncedAt || item.lastPackExportedAt) ? 'ok' : 'warn'}`}>
                         {recording ? (item.live?.filmAsset ? '已出片' : '待录制或合成')
+                          : item.flowStudio ? (item.previewAsset === 'flow_studio.mp4' ? '已出 Flow 成片' : 'Flow 制作中')
                           : item.chatcutSyncedAt ? '已同步 ChatCut' : item.lastPackExportedAt ? '已导出素材包' : '编辑/录制中'}
                       </span>
                       <span className="chip">{aspect}</span>
+                      {item.flowStudio && <span className="chip">Flow 数字人</span>}
                       {accent && (
                         <span
                           className="explainer-accent-dot"
@@ -1490,14 +1795,14 @@ function ExplainerList({ draftId }: { draftId?: string }) {
                       )}
                     </div>
                     <span className="muted small explainer-num">
-                      {item.targetDuration}s · {recording ? `实录 ${recording.done}/${recording.total}` : `配音 ${recCount}/${item.segments.length} 段`}
+                      {item.delivery ? filmDuration(item.delivery.durationSec) : `${item.targetDuration}s`} · {recording ? `实录 ${recording.done}/${recording.total}` : `配音 ${recCount}/${item.segments.length} 段`}
                     </span>
                   </div>
                   <a href={href('explainer', item.id)} style={{ fontWeight: 600, fontSize: 15 }}>
                     {item.title}
                   </a>
                   <span className="muted small">
-                    {recording ? '真人轻录制' : item.mode === 'talking_head' ? '真人露脸' : '声音克隆'} · 更新于{' '}
+                    {recording ? '真人轻录制' : item.delivery ? '已同步 · 中英双语' : item.mode === 'talking_head' ? '真人露脸' : '声音克隆'} · 更新于{' '}
                     {new Date(item.updatedAt).toLocaleString('zh-CN', { hour12: false })}
                   </span>
                   <div className="row wrap" style={{ marginTop: 'auto', justifyContent: 'space-between' }}>
@@ -1548,7 +1853,11 @@ function ExplainerWorkspace({ id }: { id: string }) {
   }, []);
   const [loadError, setLoadError] = useState('');
   const [busy, setBusy] = useState('');
+  const [flowAutoRunning, setFlowAutoRunning] = useState(false);
   const [personalTakeInput, setPersonalTakeInput] = useState('');
+  const scriptDirtyRef = useRef(false);
+  const projectIdRef = useRef(id);
+  projectIdRef.current = id;
   const [recordingSegId, setRecordingSegId] = useState<string | null>(null);
   const [mediaVersion, setMediaVersion] = useState(0);
   const [dragOverSegId, setDragOverSegId] = useState<string | null>(null);
@@ -1629,8 +1938,24 @@ function ExplainerWorkspace({ id }: { id: string }) {
   }, [id, setProject]);
 
   useEffect(() => {
+    setFlowAutoRunning(false);
     void loadDetail();
-  }, [loadDetail]);
+  }, [id, loadDetail]);
+
+  const refreshFlowAutoProject = useCallback(async () => {
+    const targetId = projectIdRef.current;
+    if (scriptDirtyRef.current) return;
+    try {
+      const res = await explainerApi.detail(targetId);
+      if (projectIdRef.current !== targetId || scriptDirtyRef.current) return;
+      setProject(res.project);
+      setPersonalTakeInput(res.project.personalTake || '');
+      setMediaVersion((v) => v + 1);
+      refreshJobs();
+    } catch {
+      // 后台轮询静默刷新失败时不替换整个页面，避免打断状态面板展示
+    }
+  }, [setProject, refreshJobs]);
 
   useEffect(() => {
     if (!project?.id || live) return;
@@ -1638,8 +1963,12 @@ function ExplainerWorkspace({ id }: { id: string }) {
     void loadVoiceModel();
   }, [project?.id, live, loadChatCutStatus, loadVoiceModel]);
 
-  const actionDisabled = Boolean(busy);
-  const actionDisabledReason = busy ? '当前有正在执行的任务，请稍候' : undefined;
+  const actionDisabled = Boolean(busy || flowAutoRunning);
+  const actionDisabledReason = flowAutoRunning
+    ? 'Google Flow 全自动制作进行中，请先停止或等待完成后再操作'
+    : busy
+      ? '当前有正在执行的任务，请稍候'
+      : undefined;
 
   useEffect(() => {
     if (!previewMedia) return;
@@ -1704,7 +2033,15 @@ function ExplainerWorkspace({ id }: { id: string }) {
     });
   }, [project?.segments, avatarScope, avatarOverwrite]);
 
-  const activeVoiceProfile = modelView?.active.voice
+  const flowSummary = useMemo(() => {
+    if (!project || project.productionMode === 'live') return null;
+    const wide = project.aspectRatio === '16:9' || (!project.aspectRatio && project.formatPreset === 'tutorial_16_9');
+    if (!wide || !project.flowStudio) return null;
+    return summarizeFlowStudio(project);
+  }, [project]);
+
+  const localFlowVoice = Boolean(!MANAGED && (project?.flowNativeVoice || (project?.flowStudio && project.voiceId)));
+  const activeVoiceProfile = !localFlowVoice && modelView?.active.voice
     ? modelView.profiles.find((p) => p.id === modelView.active.voice && p.kind === 'voice')
     : undefined;
 
@@ -1713,8 +2050,10 @@ function ExplainerWorkspace({ id }: { id: string }) {
 
   const activeProject = project;
   const scriptDirty = activeProject !== savedProject.current || personalTakeInput.trim() !== (activeProject.personalTake ?? '');
+  scriptDirtyRef.current = scriptDirty;
   const isWide = activeProject.aspectRatio === '16:9' || (!activeProject.aspectRatio && activeProject.formatPreset === 'tutorial_16_9');
-  const guided = isWide && activeProject.presentationStyle === 'guided';
+  const flowStudio = Boolean(!live && isWide && activeProject.flowStudio);
+  const guided = isWide && (flowStudio || activeProject.presentationStyle === 'guided');
   const baseVoiceSpeed = voiceSpeed(activeVoiceProfile?.speedRatio, guided);
   const accent = activeProject.themeAccent ?? 'lime';
   const accentMeta = THEME_ACCENTS[accent];
@@ -1723,6 +2062,9 @@ function ExplainerWorkspace({ id }: { id: string }) {
   const selectedLocalVoice = activeProject.voiceId
     ? voices.data?.find((v) => v.id === activeProject.voiceId)
     : undefined;
+  const lockedMix = flowMixLocked(activeProject);
+  const voiceIssue = cloneVoiceIssue(selectedLocalVoice);
+  const flowVoiceReady = Boolean(activeVoiceProfile || !voiceIssue);
   const unrecordedCount = activeProject.segments.filter((s) => !s.recordingAsset).length;
   const staleVoiceSegs = activeProject.segments.filter(s => isSegmentVoiceSpeedStale(s, activeVoiceProfile, guided));
   const outdatedAudio = activeProject.segments.filter(s => s.voiceProvider && s.recordingAsset &&
@@ -1740,6 +2082,13 @@ function ExplainerWorkspace({ id }: { id: string }) {
     }
     if (manageBusy) setBusy('save');
     try {
+      const nextIsWide = next.aspectRatio === '16:9' || (!next.aspectRatio && next.formatPreset === 'tutorial_16_9');
+      const nextFlowStudio = Boolean(
+        next.flowStudio
+        && (next.productionMode ?? 'avatar') !== 'live'
+        && nextIsWide
+        && (next.presentationStyle ?? 'classic') === 'guided',
+      );
       const saved = await explainerApi.update(activeProject.id, {
         expectedUpdatedAt,
         productionMode: next.productionMode ?? 'avatar',
@@ -1747,7 +2096,8 @@ function ExplainerWorkspace({ id }: { id: string }) {
         topic: next.topic,
         mode: next.mode,
         formatPreset: next.formatPreset,
-        presentationStyle: next.presentationStyle ?? 'classic',
+        presentationStyle: nextFlowStudio ? 'guided' : (next.presentationStyle ?? 'classic'),
+        flowStudio: nextFlowStudio,
         aspectRatio: next.aspectRatio,
         targetDuration: next.targetDuration,
         voiceId: next.voiceId || '',
@@ -1755,14 +2105,14 @@ function ExplainerWorkspace({ id }: { id: string }) {
         avatarModel,
         avatarPrompt: avatarPrompt.trim(),
         ...(isLocalAvatarSelected && { localAvatarOptions }),
-        trimSilence: next.trimSilence,
+        trimSilence: nextFlowStudio ? false : next.trimSilence,
         themeAccent: next.themeAccent,
         personalTake: personalTakeInput.trim(),
         chapters: next.chapters,
         segments: next.segments,
       });
       setProject(saved);
-      if (!silent) toast('已保存设置与脚本', 'ok');
+      if (!silent) toast(next.delivery ? '已保存项目草稿' : '已保存设置与脚本', 'ok');
       return saved;
     } catch (err) {
       toast((err as Error).message, 'fail');
@@ -1792,12 +2142,15 @@ function ExplainerWorkspace({ id }: { id: string }) {
     }
   }
 
-  async function saveLiveDraft() {
-    return scriptDirty ? saveChanges(activeProject, true, false) : activeProject;
+  async function saveMediaDraft() {
+    if (!scriptDirty) return activeProject;
+    const saved = await saveChanges(activeProject, true, false);
+    if (saved) scriptDirtyRef.current = false;
+    return saved;
   }
 
   async function changeProductionMode(next: ProductionMode) {
-    if (busy || recordingSegId || avatarCameraOpen) return;
+    if (busy || flowAutoRunning || recordingSegId || avatarCameraOpen) return;
     setBusy('mode');
     try {
       const saved = await saveChanges({ ...activeProject, productionMode: next }, true, false);
@@ -1816,6 +2169,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
       curr
         ? {
             ...curr,
+            ...(curr.flowStudio && { previewAsset: undefined }),
             segments: curr.segments.map((s) => (s.id === segId ? { ...s, ...patch } : s)),
           }
         : curr,
@@ -1824,8 +2178,147 @@ function ExplainerWorkspace({ id }: { id: string }) {
 
   function changeStyle(style: PresentationStyle) {
     const nextGuided = style === 'guided';
-    setDraftProject({ ...activeProject, presentationStyle: style, trimSilence: nextGuided ? false : activeProject.trimSilence });
+    setDraftProject({
+      ...activeProject,
+      presentationStyle: style,
+      flowStudio: nextGuided ? activeProject.flowStudio : false,
+      trimSilence: nextGuided ? false : activeProject.trimSilence,
+    });
     setLocalAvatarOptions(avatarTiming(localAvatarOptions, nextGuided));
+  }
+
+  async function toggleFlowStudio(next: boolean) {
+    if (busy || flowAutoRunning || recordingSegId || avatarCameraOpen || live || !isWide) return;
+    setBusy('flow-mode');
+    try {
+      const patched: ExplainerProject = {
+        ...activeProject,
+        flowStudio: next,
+        ...(next ? { presentationStyle: 'guided', trimSilence: false } : {}),
+      };
+      if (next) setLocalAvatarOptions(avatarTiming(localAvatarOptions, true));
+      const saved = await saveChanges(patched, true, false);
+      if (!saved) return;
+      if (Boolean(saved.flowStudio) !== next) {
+        toast('切换 Flow 数字人模式失败，请更新服务端后重试。', 'fail');
+        return;
+      }
+      toast(
+        next
+          ? '已开启 Flow 数字人模式（已切换为边操作边讲解）'
+          : '已关闭 Flow 数字人模式，已恢复原有数字分身与原声导入',
+        'ok',
+      );
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function handleUploadFlowShot(
+    segId: string,
+    shotId: string,
+    file: File,
+  ): Promise<{ ok: boolean; shot?: FlowShotClip; error?: string }> {
+    const issue = flowShotFileIssue(file);
+    if (issue) {
+      toast(issue, 'fail');
+      return { ok: false, error: issue };
+    }
+    setBusy(`flow-shot:${segId}:${shotId}`);
+    setBusyNotice(`正在上传并对时短镜头 ${segId} · ${shotId}…`);
+    try {
+      if (scriptDirty) {
+        const saved = await saveChanges(activeProject, true, false, activeProject.updatedAt);
+        if (!saved) return { ok: false, error: '保存当前设置失败' };
+      }
+      const res = await explainerApi.uploadFlowShot(activeProject.id, segId, shotId, file);
+      setProject(res.project);
+      setMediaVersion((v) => v + 1);
+      const warn = res.shot.alignment?.status === 'warning';
+      toast(
+        warn
+          ? `已导入 ${shotId}（对时提醒：${res.shot.alignment?.message || `比例 ${res.shot.alignment?.ratio.toFixed(2)}×`}）`
+          : `已导入并对时短镜头 ${shotId}`,
+        warn ? 'info' : 'ok',
+      );
+      return { ok: true, shot: res.shot };
+    } catch (err) {
+      const message = (err as Error).message || '导入短镜头失败';
+      toast(message, 'fail');
+      return { ok: false, error: message };
+    } finally {
+      setBusy('');
+      setBusyNotice('');
+    }
+  }
+
+  async function handleBatchUploadFlowShots(
+    items: Array<{ file: File; shot: FlowStudioPlannedShot; voiceStatus: 'ready' | 'missing' | 'outdated'; voiceIssue?: string }>,
+    onProgress: (key: string, state: 'pending' | 'uploading' | 'aligned' | 'warning' | 'skipped' | 'error', detail?: string) => void,
+  ) {
+    setBusy('flow-batch');
+    let okCount = 0;
+    let warnCount = 0;
+    let failCount = 0;
+    try {
+      if (scriptDirty) {
+        setBusyNotice('正在保存当前设置…');
+        const saved = await saveChanges(activeProject, true, false, activeProject.updatedAt);
+        if (!saved) return;
+      }
+      const runnable = items.filter((item) => !flowShotFileIssue(item.file) && item.voiceStatus === 'ready');
+      for (let i = 0; i < runnable.length; i += 1) {
+        const { file, shot } = runnable[i];
+        const key = `${shot.segId}:${shot.shotId}`;
+        setBusyNotice(`正在批量回填并对时 ${i + 1}/${runnable.length}：${shot.fileName}…`);
+        onProgress(key, 'uploading', '上传并对时校验中…');
+        try {
+          const res = await explainerApi.uploadFlowShot(activeProject.id, shot.segId, shot.shotId, file);
+          setProject(res.project);
+          setMediaVersion((v) => v + 1);
+          const align = res.shot.alignment;
+          if (align?.status === 'warning') {
+            warnCount += 1;
+            onProgress(key, 'warning', `比例 ${align.ratio.toFixed(2)}× · ${align.message || '请核对停顿节奏'}`);
+          } else {
+            okCount += 1;
+            onProgress(
+              key,
+              'aligned',
+              align ? `比例 ${align.ratio.toFixed(2)}× · 匹配 ${align.matchedCues}/${align.totalCues} 句` : '已对时',
+            );
+          }
+        } catch (err) {
+          failCount += 1;
+          onProgress(key, 'error', (err as Error).message || '上传或对时失败');
+        }
+      }
+      toast(
+        `批量回填完成：已对时 ${okCount}${warnCount ? `，对时提醒 ${warnCount}` : ''}${failCount ? `，失败 ${failCount}` : ''}`,
+        failCount > 0 && okCount + warnCount === 0 ? 'fail' : warnCount > 0 || failCount > 0 ? 'info' : 'ok',
+      );
+    } finally {
+      setBusy('');
+      setBusyNotice('');
+    }
+  }
+
+  async function handleDeleteFlowShot(segId: string, shotId: string) {
+    setBusy(`flow-del:${segId}:${shotId}`);
+    try {
+      if (!await saveMediaDraft()) return;
+      const res = await explainerApi.deleteFlowShot(activeProject.id, segId, shotId);
+      setProject(res.project);
+      setMediaVersion((v) => v + 1);
+      setPreviewMedia((curr) =>
+        curr && curr.url.includes(`seg_${segId}_flow_${shotId}.mp4`) ? null : curr,
+      );
+      toast(`已删除短镜头 ${shotId}`, 'ok');
+    } catch (err) {
+      toast((err as Error).message, 'fail');
+    } finally {
+      setBusy('');
+    }
   }
 
   async function importFlow(seg: ExplainerSegment, file: File) {
@@ -1864,9 +2357,10 @@ function ExplainerWorkspace({ id }: { id: string }) {
         mode: activeProject.mode,
         targetDuration: activeProject.targetDuration,
         formatPreset: activeProject.formatPreset,
-      });
+      }, activeProject.longForm);
       setProject(updated);
-      toast(updated.scriptSource === 'ai' ? 'AI 已更新口播稿' : '文字模型未启用或调用失败，已按结构化模板更新', updated.scriptSource === 'ai' ? 'ok' : 'fail');
+      if (updated.longFormIssue) toast(updated.longFormIssue, 'info');
+      else toast(updated.scriptSource === 'ai' ? 'AI 已更新口播稿' : '文字模型未启用或调用失败，已按结构化模板更新', updated.scriptSource === 'ai' ? 'ok' : 'fail');
     } catch (err) {
       toast((err as Error).message, 'fail');
     } finally {
@@ -1895,6 +2389,14 @@ function ExplainerWorkspace({ id }: { id: string }) {
   }
 
   async function handleSynthesizeVoice(singleSegIds?: string[]) {
+    if (lockedMix) {
+      toast('已锁定回填音轨，保留原有混音。', 'info');
+      return;
+    }
+    if ((flowStudio || localFlowVoice) && !flowVoiceReady) {
+      toast(localFlowVoice ? voiceIssue : '请先选择本地克隆音色，或在模型管理中启用自己的火山音色。', 'info');
+      return;
+    }
     const single = Boolean(singleSegIds?.length);
     const overwritten = activeProject.segments.filter(s => s.recordingAsset &&
       (single ? singleSegIds!.includes(s.id) : synthOverwrite));
@@ -1935,6 +2437,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
           const res = await explainerApi.synthesizeVoice(activeProject.id, {
             segIds: [seg.id],
             overwrite: single || synthOverwrite,
+            ...(localFlowVoice && { strategy: 'local_only' }),
             expectedUpdatedAt: latestProj.updatedAt,
             ...(currentJobId && { jobId: currentJobId }),
             jobIndex: i + 1,
@@ -2014,7 +2517,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
   async function handleUploadBroll(segId: string, file: File) {
     setBusy(`broll:${segId}`);
     try {
-      if (live && !await saveLiveDraft()) return;
+      if ((live || flowStudio) && !await saveMediaDraft()) return;
       const res = await explainerApi.uploadBroll(activeProject.id, segId, file);
       setProject(res.project);
       const nextUrl = `${explainerApi.mediaUrl(activeProject.id, res.uploaded.asset)}?v=${mediaVersion + 1}&t=${Date.now()}`;
@@ -2035,7 +2538,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
   async function handleDeleteMedia(segId: string, slot: 'recording' | 'broll') {
     setBusy(`del:${segId}`);
     try {
-      if (live && !await saveLiveDraft()) return;
+      if ((live || flowStudio) && !await saveMediaDraft()) return;
       const res = await explainerApi.deleteMedia(activeProject.id, segId, slot);
       setProject(res.project);
       setMediaVersion((v) => v + 1);
@@ -2464,8 +2967,14 @@ function ExplainerWorkspace({ id }: { id: string }) {
 
   async function handleExportPack() {
     setBusy('pack');
-    setBusyNotice(isWide ? '正在本地渲染 16:9 知识图谱、章节条与卡点音效素材包…' : '正在导出标准化 ChatCut / 剪映素材包…');
-    toast('正在打包全部动效与音视频素材，请稍候…', 'info');
+    setBusyNotice(
+      flowStudio
+        ? '正在按分段配音对时并合成 16:9 Flow 数字人成片（flow_studio.mp4）…'
+        : isWide
+          ? '正在本地渲染 16:9 知识图谱、章节条与卡点音效素材包…'
+          : '正在导出标准化 ChatCut / 剪映素材包…',
+    );
+    toast(flowStudio ? '正在合成 Flow 数字人成片，请稍候…' : '正在打包全部动效与音视频素材，请稍候…', 'info');
     try {
       const saved = await saveChanges(activeProject, true, false);
       if (!saved) return;
@@ -2474,7 +2983,12 @@ function ExplainerWorkspace({ id }: { id: string }) {
       setProject(res.project);
       setPackSummary(res.pack);
       setMediaVersion((v) => v + 1);
-      toast(`素材包已生成（含 ${res.pack.recordedCount} 段干净口播与精剪提示词）`, 'ok');
+      toast(
+        flowStudio
+          ? 'Flow 数字人成片（flow_studio.mp4）与素材包已生成'
+          : `素材包已生成（含 ${res.pack.recordedCount} 段干净口播与精剪提示词）`,
+        'ok',
+      );
     } catch (err) {
       toast((err as Error).message, 'fail');
     } finally {
@@ -2563,23 +3077,27 @@ function ExplainerWorkspace({ id }: { id: string }) {
           </a>
           <h1>{activeProject.title}</h1>
           <div className="row wrap small muted" style={{ gap: 8 }}>
-            <span className={`badge ${activeProject.scriptSource === 'ai' ? 'ok' : 'warn'}`}>
-              {activeProject.scriptSource === 'ai' ? 'AI 口播稿' : '结构化模板'}
+            <span className={`badge ${activeProject.delivery || activeProject.scriptSource === 'ai' ? 'ok' : 'warn'}`}>
+              {activeProject.delivery ? '已同步' : activeProject.scriptSource === 'ai' ? 'AI 口播稿' : '结构化模板'}
             </span>
             <span className="chip">{isWide ? '16:9 横屏教程' : '9:16 竖屏口播'}</span>
+            {flowStudio && <span className="badge ok">Flow 数字人</span>}
             <span className="row" style={{ gap: 5 }}>
               <span className="explainer-accent-dot" style={{ background: accentMeta.hex }} />
               {accentMeta.label}
             </span>
-            <span>· {live ? '真人轻录制' : activeProject.mode === 'talking_head' ? '真人露脸模式' : '声音克隆/纯配音模式'}</span>
-            <span>· 目标 {activeProject.targetDuration}s</span>
+            {!activeProject.delivery && <>
+              <span>· {live ? '真人轻录制' : activeProject.mode === 'talking_head' ? '真人露脸模式' : '声音克隆/纯配音模式'}</span>
+              <span>· 目标 {activeProject.targetDuration}s</span>
+            </>}
           </div>
         </div>
         <div className="row wrap">
           <button
             type="button"
             className="btn small"
-            disabled={Boolean(busy)}
+            disabled={actionDisabled}
+            title={actionDisabledReason}
             onClick={() => void saveChanges(activeProject)}
           >
             {busy === 'save' ? '保存中…' : '保存草稿'}
@@ -2587,7 +3105,8 @@ function ExplainerWorkspace({ id }: { id: string }) {
           <button
             type="button"
             className="btn small"
-            disabled={Boolean(busy)}
+            disabled={actionDisabled}
+            title={actionDisabledReason}
             onClick={() => void handleRegenerateScript()}
           >
             {busy === 'script' ? '生成中…' : 'AI 重写口播稿'}
@@ -2596,7 +3115,8 @@ function ExplainerWorkspace({ id }: { id: string }) {
           <button
             type="button"
             className="btn small"
-            disabled={Boolean(busy)}
+            disabled={actionDisabled}
+            title={actionDisabledReason}
             onClick={() => void handleExportPack()}
           >
             {busy === 'pack' ? '打包中…' : '导出 ChatCut/剪映素材包'}
@@ -2604,7 +3124,8 @@ function ExplainerWorkspace({ id }: { id: string }) {
           <button
             type="button"
             className="btn small"
-            disabled={Boolean(busy)}
+            disabled={actionDisabled}
+            title={actionDisabledReason}
             onClick={() => void handleSendToChatCut()}
           >
             {busy === 'chatcut' ? '同步到 ChatCut…' : '发送到 ChatCut'}
@@ -2613,8 +3134,8 @@ function ExplainerWorkspace({ id }: { id: string }) {
           <button
             type="button"
             className="btn primary"
-            disabled={Boolean(busy || recordingSegId)}
-            title={recordingSegId ? '请先结束录制' : '保存当前编辑，前往发布中心设计封面和生成发布文案'}
+            disabled={Boolean(busy || flowAutoRunning || recordingSegId)}
+            title={flowAutoRunning ? actionDisabledReason : recordingSegId ? '请先结束录制' : '保存当前编辑，前往发布中心设计封面和生成发布文案'}
             onClick={() => void openPublishCenter()}
           >
             {busy === 'publish' ? '正在打开发布包…' : '前往发布中心 →'}
@@ -2622,10 +3143,51 @@ function ExplainerWorkspace({ id }: { id: string }) {
         </div>
       </div>
 
+      {flowStudio && activeProject.delivery && (
+        <ExplainerDelivery project={activeProject} dirty={scriptDirty} mediaVersion={mediaVersion} />
+      )}
+
+      {!live && (
+        <ExplainerOpening
+          key={activeProject.id + activeProject.segments.map(s => s.id).join(':')}
+          project={activeProject}
+          saved={savedProject.current}
+          disabled={Boolean(actionDisabled || recordingSegId || avatarCameraOpen)}
+          onDraft={next => { setDraftProject(next); setPackSummary(null); }}
+        />
+      )}
+
       {/* 全局设置 */}
       <ProductionModePicker value={activeProject.productionMode ?? 'avatar'}
-        disabled={Boolean(busy || recordingSegId || avatarCameraOpen)}
+        disabled={Boolean(busy || flowAutoRunning || recordingSegId || avatarCameraOpen)}
         onChange={next => void changeProductionMode(next)} />
+      {!live && isWide && (
+        <div className="card explainer-flow-mode-bar row wrap">
+          <label className="check-opt">
+            <input
+              type="checkbox"
+              checked={flowStudio}
+              disabled={Boolean(busy || flowAutoRunning || recordingSegId || avatarCameraOpen)}
+              onChange={(e) => void toggleFlowStudio(e.target.checked)}
+            />
+            <strong>Flow 数字人（16:9 边操作边讲解）</strong>
+          </label>
+          <span className={`badge ${flowStudio ? 'ok' : ''}`}>
+            {flowStudio ? activeProject.delivery ? '已开启 · 本地音轨 + Flow 出镜' : activeProject.flowNativeVoice ? '已开启 · Flow 原声 + 演示配音' : '已开启 · 克隆配音 + Flow 出镜' : '未开启 · 默认数字分身 / 原声导入'}
+          </span>
+          <span className="muted small">
+            {flowStudio
+              ? '关闭后恢复原有自动数字人与整段原声导入，已有音轨与演示素材均保留。'
+              : '开启后自动切换为「边操作边讲解」，支持短镜头提示词批量复制、确定文件名回填对时与合成 flow_studio.mp4。'}
+          </span>
+        </div>
+      )}
+      {flowAutoRunning && (
+        <div className="explainer-busy-banner" role="status" aria-live="polite">
+          <span className="badge job-running">Flow 全自动运行中</span>
+          <span>自动制作中。如需编辑脚本、配音或手动导入镜头，请先点击下方「停止 / 暂停」。</span>
+        </div>
+      )}
       {busyNotice && (
         <div className="explainer-busy-banner" role="status" aria-live="polite">
           <span className="badge job-running">处理中</span>
@@ -2641,14 +3203,64 @@ function ExplainerWorkspace({ id }: { id: string }) {
         <LiveRecordingRoom project={activeProject} dirty={scriptDirty}
           disabled={Boolean(busy && busy !== 'live')}
           onLock={locked => setBusy(locked ? 'live' : '')}
-          beforeStart={saveLiveDraft}
+          beforeStart={saveMediaDraft}
           onProject={next => {
             setProject(next);
             setMediaVersion(v => v + 1);
             refreshJobs();
           }} />
       )}
-      {!live && isWide && (
+      {flowStudio && <section className="card row wrap">
+        {lockedMix ? <>
+          <span className="badge ok">已锁定原音轨</span>
+          {activeProject.voiceId && <strong>演示音色 · {selectedLocalVoice?.name || (voices.loading ? '读取中…' : '音色资产不可用')}</strong>}
+          <span className="muted small">使用回填的分段混音。调整顺序、字幕和版式会保留原音轨。</span>
+        </> : activeProject.flowNativeVoice ? <>
+          <strong>演示音色 · {selectedLocalVoice?.name || (voices.loading ? '读取中…' : '音色资产不可用')}</strong>
+          <span className="muted small">出镜使用 Flow 原声，演示使用本地克隆配音。出镜段的合成音仅用于对时。</span>
+          {!voices.loading && voiceIssue && <span role="alert" className="small explainer-flow-warn-text">
+            {voiceIssue}，请在<a href={href('assets', 'voices')}>资产库</a>检查原音色后刷新。
+          </span>}
+        </> : activeProject.delivery && !unrecordedCount ?
+          <span>使用已回填的分段音轨。仅调整顺序和版式时，无需重新配音或生成出镜镜头。</span> :
+          activeVoiceProfile ? <span>讲解声音 · {activeVoiceProfile.name}（火山配音，合成会消耗额度）</span> :
+          <Field label="讲解声音" size="md" hint="选择本地克隆音色，或在模型管理中启用火山配音">
+            <select disabled={actionDisabled} value={selectedLocalVoice?.mode === 'clone' ? selectedLocalVoice.id : ''}
+              onChange={e => setDraftProject({ ...activeProject, voiceId: e.target.value || undefined, previewAsset: undefined })}>
+              <option value="" disabled={localFlowVoice}>{localFlowVoice && !selectedLocalVoice ? '音色不可用，请重新选择' : '选择克隆音色'}</option>
+              {voices.data?.filter(v => v.mode === 'clone').map(v => {
+                const issue = cloneVoiceIssue(v);
+                return <option key={v.id} value={v.id} disabled={Boolean(issue)}>{v.name}{issue && ` · ${issue}`}</option>;
+              })}
+            </select>
+          </Field>}
+      </section>}
+      {flowStudio && flowSummary && (
+        <ExplainerFlowStudio
+          project={activeProject}
+          summary={flowSummary}
+          mediaVersion={mediaVersion}
+          busy={busy}
+          disabled={Boolean(busy || flowAutoRunning || recordingSegId)}
+          disabledReason={flowAutoRunning ? actionDisabledReason : recordingSegId ? '请先结束录制' : actionDisabledReason}
+          otherBusy={Boolean(busy || recordingSegId)}
+          scriptDirty={scriptDirty}
+          voiceReady={flowVoiceReady}
+          beforeAutoStart={saveMediaDraft}
+          onAutoRunningChange={setFlowAutoRunning}
+          onRefreshProject={refreshFlowAutoProject}
+          onCopy={(text, label) => void copyText(text, label)}
+          onSynthesizeVoice={(segIds) => void handleSynthesizeVoice(segIds)}
+          onUpdateSegment={updateSegment}
+          onBroll={handleUploadBroll}
+          onUploadShot={handleUploadFlowShot}
+          onDeleteShot={handleDeleteFlowShot}
+          onBatchUpload={handleBatchUploadFlowShots}
+          onExportPack={() => void handleExportPack()}
+          onPreview={(media) => setPreviewMedia(media)}
+        />
+      )}
+      {!live && isWide && !flowStudio && (
         <section className="card stack tight explainer-auto">
           <div className="row wrap">
             <h2>自动制作</h2>
@@ -2713,7 +3325,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
           )}
         </section>
       )}
-      <div className="stack" inert={busy === 'produce' || busy === 'mode' || (live && Boolean(busy))}>
+      <div className="stack" inert={busy === 'produce' || busy === 'mode' || (live && Boolean(busy)) || flowAutoRunning}>
       <section className="card stack">
         {live && <h2>脚本与分镜</h2>}
         <div className="form-grid cols-3">
@@ -2725,7 +3337,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
             />
           </Field>
           {live && isWide && <PresentationField value={activeProject.presentationStyle} disabled={actionDisabled} onChange={changeStyle} />}
-          {!live && <>
+          {!live && !flowStudio && <>
           <Field size="full" label="出镜模式">
             <select
               value={activeProject.mode}
@@ -2780,11 +3392,11 @@ function ExplainerWorkspace({ id }: { id: string }) {
 
       {/* 声音克隆配音栏（跟随模型管理选定声音模型） */}
       {!live && <>
-      <section className="card stack explainer-voice-card">
+      {!lockedMix && <section className="card stack explainer-voice-card">
         <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
           <div className="stack tight">
             <div className="row wrap" style={{ gap: 8 }}>
-              <h2>声音克隆配音栏</h2>
+              <h2>{flowStudio && activeProject.flowNativeVoice ? '演示配音与出镜对时' : '声音克隆配音栏'}</h2>
               <span className="badge ok">
                 {activeVoiceProfile
                   ? `当前声音模型：${activeVoiceProfile.name}${activeVoiceProfile.speakerId ? `（${activeVoiceProfile.speakerId}）` : ''} · ${guided ? '基准 ' : ''}${baseVoiceSpeed}×`
@@ -2803,12 +3415,13 @@ function ExplainerWorkspace({ id }: { id: string }) {
                   <strong style={{ color: 'var(--text-primary)' }}>
                     {selectedLocalVoice
                       ? `${selectedLocalVoice.name}（${selectedLocalVoice.mode === 'clone' ? 'Qwen3-TTS 克隆声线' : selectedLocalVoice.voice}）`
-                      : `内置音色 ${activeProject.builtinVoice || 'Vivian'}`}
+                      : flowStudio ? voices.loading ? '读取中…' : activeProject.voiceId ? '音色不可用' : '尚未选择'
+                        : `内置音色 ${activeProject.builtinVoice || 'Vivian'}`}
                   </strong>
                 </span>
               )}
               <a href={href('assets', 'voices')}>去资产库管理音色 →</a>
-              <a href={href('models')}>去模型管理切换声音模型 →</a>
+              {!localFlowVoice && <a href={href('models')}>去模型管理切换声音模型 →</a>}
             </div>
           </div>
 
@@ -2847,7 +3460,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
             <button
               type="button"
               className="btn primary"
-              disabled={Boolean(busy)}
+              disabled={Boolean(busy) || (flowStudio && !flowVoiceReady)}
               onClick={() => void handleSynthesizeVoice()}
             >
               {busy === 'synth' ? '正在合成配音…' : synthOverwrite ? '重合成全部配音' : '为未录段合成声音'}
@@ -2884,9 +3497,34 @@ function ExplainerWorkspace({ id }: { id: string }) {
             )}
           </div>
         )}
-      </section>
+      </section>}
 
       {/* 数字分身出镜栏 */}
+      {flowStudio ? (
+        <section className="card explainer-flow-avatar-disabled stack tight">
+          <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+            <div className="row wrap" style={{ gap: 8 }}>
+              <h2>数字分身出镜栏</h2>
+              <span className="badge warn">已禁用自动数字人覆盖</span>
+            </div>
+            <button
+              type="button"
+              className="btn small"
+              disabled={Boolean(busy || recordingSegId || avatarCameraOpen)}
+              onClick={() => void toggleFlowStudio(false)}
+            >
+              关闭 Flow 数字人以恢复旧模式
+            </button>
+          </div>
+          <p className="muted small">
+            {activeProject.delivery
+              ? '当前项目沿用分段混音。在「开场与互动」中调整顺序后，可在「Flow 数字人工作区」重新合成。'
+              : activeProject.flowNativeVoice
+                ? '请在「Flow 数字人工作区」导入带原声的出镜镜头。演示段使用本地克隆配音。'
+                : '成片使用上方的克隆配音。请在「Flow 数字人工作区」自动生成或手动导入出镜镜头。'}
+          </p>
+        </section>
+      ) : (
       <section className="card stack explainer-avatar-card">
         <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
           <div className="stack tight">
@@ -3235,6 +3873,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
           </div>
         )}
       </section>
+      )}
 
       </>}
       {/* 静音录屏任务清单（当存在 screen_walkthrough 段落时展示） */}
@@ -3430,8 +4069,10 @@ function ExplainerWorkspace({ id }: { id: string }) {
                       数字分身 · {AVATAR_MODEL_SHORT_LABELS[seg.avatarModel]}
                       {` · ${seg.recordingDurationSec ?? 0}s`}
                     </span>
+                  ) : activeProject.delivery && seg.subtitles?.length ? (
+                    <span className="badge ok explainer-num">原始混音 · {Number((seg.recordingDurationSec ?? 0).toFixed(3))}s</span>
                   ) : seg.voiceProvider === 'local' ? (
-                    <span className="badge ok explainer-num">本地配音 · {seg.recordingDurationSec ?? 0}s</span>
+                    <span className="badge ok explainer-num">本地配音 · {Number((seg.recordingDurationSec ?? 0).toFixed(3))}s</span>
                   ) : seg.voiceProvider === 'volcengine' ? (
                     <span className="badge ok explainer-num">
                       火山引擎
@@ -3473,14 +4114,14 @@ function ExplainerWorkspace({ id }: { id: string }) {
                 {!live && <div className="row wrap">
                   <button
                     type="button"
-                    className="btn small"
-                    disabled={Boolean(busy) || !seg.narration.trim()}
-                    title={`使用${activeVoiceProfile ? `「${activeVoiceProfile.name}」` : '本地 Qwen3-TTS '}合成或重合成这一段配音`}
+                    className={`btn small ${flowStudio && !seg.recordingAsset ? 'primary' : ''}`}
+                    disabled={Boolean(busy) || !seg.narration.trim() || lockedMix || (flowStudio && !flowVoiceReady)}
+                    title={lockedMix ? '回填项目保留原音轨' : `使用${activeVoiceProfile ? `「${activeVoiceProfile.name}」` : '本地 Qwen3-TTS '}合成或重合成这一段配音`}
                     onClick={() => void handleSynthesizeVoice([seg.id])}
                   >
                     {seg.recordingAsset ? '重合成声音' : '合成声音'}
                   </button>
-                  {seg.visualType !== 'chapter_bumper' && (
+                  {!flowStudio && seg.visualType !== 'chapter_bumper' && (
                     <button
                       type="button"
                       className="btn small"
@@ -3502,23 +4143,37 @@ function ExplainerWorkspace({ id }: { id: string }) {
                       {seg.avatarModel ? '重生成数字分身' : isLocalAvatarSelected ? '免费生成分身' : '生成数字分身'}
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className={`btn small ${isRecordingHere ? '' : 'primary'}`}
-                    disabled={Boolean(busy)}
-                    onClick={() => setRecordingSegId(isRecordingHere ? null : seg.id)}
-                  >
-                    {isRecordingHere ? '收起录制台' : seg.recordingAsset ? '重新提词录制' : '网页提词录制'}
-                  </button>
-                  <FilePickerButton
-                    accept="video/*,audio/*"
-                    disabled={actionDisabled}
-                    disabledReason={actionDisabledReason}
-                    onFile={(file) => void handleUploadRecording(seg.id, file)}
-                  >
-                    {seg.recordingAsset ? '替换视频/音频' : '上传视频/音频'}
-                  </FilePickerButton>
-                  {seg.recordingAsset && (
+                  {flowStudio && seg.visualType !== 'chapter_bumper' && (
+                    <button
+                      type="button"
+                      className="btn small ghost"
+                      disabled
+                      title="Flow 数字人模式已禁用自动数字人覆盖"
+                    >
+                      自动数字人已禁用
+                    </button>
+                  )}
+                  {!flowStudio && (
+                    <>
+                      <button
+                        type="button"
+                        className={`btn small ${isRecordingHere ? '' : 'primary'}`}
+                        disabled={Boolean(busy)}
+                        onClick={() => setRecordingSegId(isRecordingHere ? null : seg.id)}
+                      >
+                        {isRecordingHere ? '收起录制台' : seg.recordingAsset ? '重新提词录制' : '网页提词录制'}
+                      </button>
+                      <FilePickerButton
+                        accept="video/*,audio/*"
+                        disabled={actionDisabled}
+                        disabledReason={actionDisabledReason}
+                        onFile={(file) => void handleUploadRecording(seg.id, file)}
+                      >
+                        {seg.recordingAsset ? '替换视频/音频' : '上传视频/音频'}
+                      </FilePickerButton>
+                    </>
+                  )}
+                  {seg.recordingAsset && !lockedMix && (
                     <button
                       type="button"
                       className="btn small ghost"
@@ -3573,8 +4228,35 @@ function ExplainerWorkspace({ id }: { id: string }) {
                         <button className="btn small ghost" type="button" onClick={() => void handleDeleteMedia(seg.id, 'broll')}>移除素材</button>
                       </>}
                     </div>}
+                  {flowStudio && !!seg.subtitles?.length && (
+                    <SubtitleEditor
+                      cues={seg.subtitles}
+                      dirty={scriptDirty}
+                      disabled={actionDisabled || Boolean(recordingSegId)}
+                      onChange={subtitles => updateSegment(seg.id, { subtitles })}
+                      onSave={() => void saveChanges(activeProject)}
+                    />
+                  )}
                   {!live && guided && <BeatSheet seg={seg} />}
-                  {!live && seg.visualType !== 'chapter_bumper' && (
+                  {flowStudio && flowSummary && (() => {
+                    const segFlowSummary = flowSummary.segments.find((item) => item.segId === seg.id);
+                    return segFlowSummary ? (
+                      <SegmentFlowShots
+                        projectId={activeProject.id}
+                        nativeVoice={activeProject.flowNativeVoice}
+                        segSummary={segFlowSummary}
+                        mediaVersion={mediaVersion}
+                        busy={busy}
+                        disabled={Boolean(busy || flowAutoRunning || recordingSegId)}
+                        disabledReason={flowAutoRunning ? actionDisabledReason : recordingSegId ? '请先结束录制' : actionDisabledReason}
+                        onCopy={(text, label) => void copyText(text, label)}
+                        onUploadShot={handleUploadFlowShot}
+                        onDeleteShot={handleDeleteFlowShot}
+                        onPreview={(media) => setPreviewMedia(media)}
+                      />
+                    ) : null;
+                  })()}
+                  {!live && !flowStudio && seg.visualType !== 'chapter_bumper' && (
                     <FlowSection seg={seg} aspectRatio={activeProject.aspectRatio}
                       disabled={Boolean(busy || recordingSegId)} onCopy={text => void copyText(text, 'Flow 表演提示词')}
                       onImport={file => void importFlow(seg, file)} />
@@ -3582,7 +4264,8 @@ function ExplainerWorkspace({ id }: { id: string }) {
                   {!live && recUrl && !isRecordingHere && (
                     <div className="stack tight">
                       <div className="row wrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
-                        <span className="muted small">已保存本段配音/实录回放：</span>
+                        <span className="muted small">{lockedMix ? '回填音轨' : activeProject.flowNativeVoice && flowStudio
+                          ? '本地合成音频 · 出镜部分仅作对时参考' : '已保存本段配音/实录回放'}</span>
                         {seg.recordingHasVideo && (
                           <button
                             type="button"
@@ -3604,7 +4287,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
                       {seg.recordingHasVideo ? (
                         <video key={recUrl} controls playsInline preload="metadata" src={recUrl} style={{ maxHeight: 180, borderRadius: 8, background: '#000' }} />
                       ) : (
-                        <audio key={recUrl} controls src={recUrl} />
+                        <audio key={recUrl} controls preload={activeProject.delivery ? 'none' : 'metadata'} src={recUrl} />
                       )}
                     </div>
                   )}
@@ -3612,6 +4295,14 @@ function ExplainerWorkspace({ id }: { id: string }) {
 
                 <div className="explainer-visual-box">
                   <div className="form-row">
+                    {flowStudio && (
+                      <FlowLayoutField
+                        value={seg.flowLayout}
+                        hint={flowLayoutHint(seg)}
+                        disabled={actionDisabled}
+                        onChange={(flowLayout: FlowLayout) => updateSegment(seg.id, { flowLayout })}
+                      />
+                    )}
                     <Field size="sm" label="本段画面类型">
                       <select
                         value={seg.visualType}
@@ -3792,7 +4483,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
                           </button>
                         )}
                       </div>
-                      {!live && <label className="check-opt small">
+                      {!live && !flowStudio && <label className="check-opt small">
                         <input
                           type="checkbox"
                           checked={Boolean(seg.pipCamera)}
@@ -3859,7 +4550,7 @@ function ExplainerWorkspace({ id }: { id: string }) {
                           </button>
                         )}
                       </div>
-                      {!live && seg.visualType === 'screen_demo' && (
+                      {!live && !flowStudio && seg.visualType === 'screen_demo' && (
                         <label className="check-opt small">
                           <input
                             type="checkbox"
@@ -3948,7 +4639,56 @@ function ExplainerWorkspace({ id }: { id: string }) {
                     </div>
                   )}
 
-                  {!live && (seg.visualType === 'talking_head' || seg.visualType === 'talking_full') && !seg.recordingHasVideo && (
+                  {flowStudio && !['screen_walkthrough', 'screen_demo', 'concept_visual'].includes(seg.visualType) && (
+                    <div className="stack tight">
+                      <div className="row wrap">
+                        <FilePickerButton
+                          accept="image/png,image/jpeg,image/webp,video/mp4,video/quicktime,video/webm"
+                          disabled={actionDisabled}
+                          disabledReason={actionDisabledReason}
+                          onFile={(file) => void handleUploadBroll(seg.id, file)}
+                        >
+                          {busy === `broll:${seg.id}` ? '上传中…' : seg.brollAsset ? '替换演示素材' : '上传演示截图/录屏（用于演示卡或全屏）'}
+                        </FilePickerButton>
+                        {brollUrl && (
+                          <button
+                            type="button"
+                            className="btn small"
+                            onClick={() =>
+                              setPreviewMedia({
+                                title: `#${idx + 1} ${seg.label} · 演示素材预览`,
+                                url: brollUrl,
+                                kind: seg.brollKind === 'image' ? 'image' : 'video',
+                                segId: seg.id,
+                                slot: 'broll',
+                              })
+                            }
+                          >
+                            放大预览
+                          </button>
+                        )}
+                        {seg.brollAsset && (
+                          <button
+                            type="button"
+                            className="btn small ghost"
+                            disabled={actionDisabled}
+                            title={actionDisabled ? actionDisabledReason : undefined}
+                            onClick={() => void handleDeleteMedia(seg.id, 'broll')}
+                          >
+                            移除素材
+                          </button>
+                        )}
+                      </div>
+                      {brollUrl &&
+                        (seg.brollKind === 'video' ? (
+                          <video key={brollUrl} className="explainer-broll-thumb" controls playsInline preload="metadata" src={brollUrl} />
+                        ) : (
+                          <img key={brollUrl} className="explainer-broll-thumb" alt="演示截图预览" src={brollUrl} />
+                        ))}
+                    </div>
+                  )}
+
+                  {!live && !flowStudio && (seg.visualType === 'talking_head' || seg.visualType === 'talking_full') && !seg.recordingHasVideo && (
                     <p className="muted small">
                       提示：当前段未上传露脸录像，导出素材包时将使用配音搭配主题视觉背景（或可点击左上「网页提词录制」）。
                     </p>

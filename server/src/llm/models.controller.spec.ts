@@ -1,5 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 import * as sessionMod from '../auth/session';
+import type { Antigravity } from './antigravity';
 import type { ChatGPT } from './chatgpt';
 import type { LlmService } from './llm.service';
 import type { ModelSettings } from './model-settings';
@@ -14,6 +15,8 @@ describe('ModelsController 单元测试', () => {
     remove: jest.Mock;
     registration: jest.Mock;
     savePlan: jest.Mock;
+    saveAntigravity: jest.Mock;
+    providerOf: jest.Mock;
   };
   let plans: {
     login: jest.Mock;
@@ -22,6 +25,9 @@ describe('ModelsController 单元测试', () => {
   };
   let llm: {
     testProfile: jest.Mock;
+  };
+  let antigravity: {
+    catalog: jest.Mock;
   };
   let controller: ModelsController;
 
@@ -36,6 +42,8 @@ describe('ModelsController 单元测试', () => {
       remove: jest.fn().mockReturnValue({ profiles: [] }),
       registration: jest.fn().mockReturnValue({ id: 'reg-1' }),
       savePlan: jest.fn(),
+      saveAntigravity: jest.fn().mockReturnValue('agy-1'),
+      providerOf: jest.fn().mockReturnValue('chatgpt'),
     };
     plans = {
       login: jest.fn().mockResolvedValue({ ok: true }),
@@ -45,10 +53,14 @@ describe('ModelsController 单元测试', () => {
     llm = {
       testProfile: jest.fn().mockResolvedValue(undefined),
     };
+    antigravity = {
+      catalog: jest.fn().mockResolvedValue([{ slug: 'default', display_name: 'Antigravity 默认模型' }]),
+    };
     controller = new ModelsController(
       models as unknown as ModelSettings,
       plans as unknown as ChatGPT,
       llm as unknown as LlmService,
+      antigravity as unknown as Antigravity,
     );
   });
 
@@ -86,5 +98,30 @@ describe('ModelsController 单元测试', () => {
 
     jest.spyOn(sessionMod, 'managedMode').mockReturnValue(true);
     await expect(controller.action(localReq, 'p1', 'logout', {})).rejects.toThrow('仅支持本机账号');
+  });
+
+  it('支持连接、刷新和切换本机 Antigravity CLI 模型，并在托管模式拒绝', async () => {
+    jest.spyOn(sessionMod, 'managedMode').mockReturnValue(false);
+    await expect(controller.connectAntigravity(localReq, {})).resolves.toEqual({ profiles: [] });
+    expect(antigravity.catalog).toHaveBeenCalledTimes(1);
+    expect(models.saveAntigravity).toHaveBeenCalledWith(
+      [{ slug: 'default', display_name: 'Antigravity 默认模型' }],
+      undefined,
+    );
+
+    models.providerOf.mockReturnValue('antigravity');
+    await controller.action(localReq, 'agy-1', 'refresh', {});
+    expect(models.saveAntigravity).toHaveBeenCalledWith(
+      [{ slug: 'default', display_name: 'Antigravity 默认模型' }],
+      'agy-1',
+    );
+
+    await controller.action(localReq, 'agy-1', 'model', { model: 'gemini-4-neon' });
+    expect(models.saveAntigravity).toHaveBeenCalledWith(undefined, 'agy-1', 'gemini-4-neon');
+
+    await expect(controller.action(localReq, 'agy-1', 'logout', {})).rejects.toBeInstanceOf(BadRequestException);
+
+    jest.spyOn(sessionMod, 'managedMode').mockReturnValue(true);
+    await expect(controller.connectAntigravity(localReq, {})).rejects.toThrow('仅支持本机账号');
   });
 });

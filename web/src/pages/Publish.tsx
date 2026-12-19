@@ -1523,6 +1523,7 @@ function VariantEditor({
   const [title, setTitle] = useState(variant.title);
   const [caption, setCaption] = useState(variant.caption);
   const [tagsText, setTagsText] = useState(variant.hashtags.map((t) => `#${t}`).join(' '));
+  const [pinnedComment, setPinnedComment] = useState(variant.pinnedComment ?? '');
   const [coverTitle, setCoverTitle] = useState(variant.coverTitle ?? '');
   const [coverSubtitle, setCoverSubtitle] = useState(variant.coverSubtitle ?? '');
   const [ratio, setRatio] = useState<PublishCoverRatio>(variant.expectedCoverRatio);
@@ -1544,6 +1545,7 @@ function VariantEditor({
     setTitle(variant.title);
     setCaption(variant.caption);
     setTagsText(variant.hashtags.map((t) => `#${t}`).join(' '));
+    setPinnedComment(variant.pinnedComment ?? '');
     setCoverTitle(variant.coverTitle ?? '');
     setCoverSubtitle(variant.coverSubtitle ?? '');
     setRatio(variant.expectedCoverRatio);
@@ -1559,7 +1561,9 @@ function VariantEditor({
   useEffect(resetForm, [variant]);
 
   const dirty = title !== variant.title || caption !== variant.caption ||
-    tagsText !== variant.hashtags.map(t => `#${t}`).join(' ') || copyLocked !== Boolean(variant.copyLocked) ||
+    tagsText !== variant.hashtags.map(t => `#${t}`).join(' ') ||
+    pinnedComment !== (variant.pinnedComment ?? '') ||
+    copyLocked !== Boolean(variant.copyLocked) ||
     accountId !== (variant.accountId ?? '') || scheduledLocal !== toDatetimeLocal(variant.scheduledAt) ||
     coverTitle !== (variant.coverTitle ?? '') || coverSubtitle !== (variant.coverSubtitle ?? '') ||
     externalUrl !== (variant.externalUrl ?? '') || aiDeclare !== (variant.platformOptions?.aiGeneratedDeclare ?? true) ||
@@ -1597,6 +1601,7 @@ function VariantEditor({
         title,
         caption,
         hashtags: parsedTags,
+        pinnedComment: pinnedComment.trim(),
         copyLocked,
         ...(!pack.explainer && { coverTitle, coverSubtitle }),
         externalUrl: externalUrl.trim() || null,
@@ -1606,7 +1611,7 @@ function VariantEditor({
             bilibiliTid: Number(bilibiliTid) || 138,
             bilibiliCopyright,
           }),
-          ...((variant.platform === 'tiktok' || variant.platform === 'youtube_shorts') && {
+          ...((variant.platform === 'tiktok' || variant.platform === 'youtube' || variant.platform === 'youtube_shorts') && {
             privacyLevel,
           }),
         },
@@ -1926,6 +1931,20 @@ function VariantEditor({
           <input value={tagsText} placeholder="#主题 #关键词" onChange={(e) => setTagsText(e.target.value)} />
         </Field>
 
+        <Field
+          size="full"
+          label="置顶评论（选填）"
+          hint={`${pinnedComment.length} / 500`}
+        >
+          <textarea
+            rows={2}
+            maxLength={500}
+            value={pinnedComment}
+            placeholder="发布后置顶到评论区的内容（如补充链接、引导提问、资料获取方式）"
+            onChange={(e) => setPinnedComment(e.target.value)}
+          />
+        </Field>
+
         <div className="form-row">
           <label className="check-opt">
             <input type="checkbox" checked={aiDeclare} onChange={(e) => setAiDeclare(e.target.checked)} />
@@ -1944,7 +1963,7 @@ function VariantEditor({
               </Field>
             </>
           )}
-          {(variant.platform === 'tiktok' || variant.platform === 'youtube_shorts') && (
+          {(variant.platform === 'tiktok' || variant.platform === 'youtube' || variant.platform === 'youtube_shorts') && (
             <Field size="sm" label="可见性">
               <select value={privacyLevel} onChange={(e) => setPrivacyLevel(e.target.value as 'public' | 'friends' | 'private')}>
                 <option value="public">公开</option>
@@ -1972,6 +1991,11 @@ function VariantEditor({
         </button>
         <button type="button" className="btn" onClick={() => void copyText(caption, '正文')}>复制正文</button>
         <button type="button" className="btn" onClick={() => void copyText(formattedTags, '标签')}>复制标签</button>
+        {pinnedComment.trim() && (
+          <button type="button" className="btn" onClick={() => void copyText(pinnedComment.trim(), '置顶评论')}>
+            复制置顶评论
+          </button>
+        )}
         </>}
       </div>
       )}

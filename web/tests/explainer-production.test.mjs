@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { produceExplainer, avatarTiming, voiceSpeed } from '../src/explainer-production.ts';
+import { prepareExplainerVoice, produceExplainer, avatarTiming, voiceSpeed } from '../src/explainer-production.ts';
 import { flowShots, matchesNarration } from '../src/explainer-flow.ts';
 
 const segment = (id, extra = {}) => ({ id, label: id, narration: '试一下。', visualType: 'talking_full', ...extra });
@@ -59,6 +59,19 @@ function fixture(initial) {
   };
   return { api, calls, latest: () => current };
 }
+
+test('Flow 自动制作先检查音色，逐段配音后停在镜头交接，不调用旧分身和导出', async () => {
+  const flow = { ...project(segment('hook'), segment('answer')), flowStudio: true };
+  const { api, calls } = fixture(flow);
+  const check = api.checkVoice;
+  api.checkVoice = async (...args) => ({ ...await check(...args), provider: 'local' });
+  await assert.rejects(prepareExplainerVoice(api, flow, baseOptions()), /克隆音色/);
+  await assert.rejects(prepareExplainerVoice(api, flow, { ...baseOptions(), presenter }), /旧分身/);
+  assert.equal(calls.length, 0);
+  const ready = await prepareExplainerVoice(api, { ...flow, voiceId: 'voice' }, baseOptions());
+  assert.equal(ready.segments.filter(s => s.recordingAsset).length, 2);
+  assert.deepEqual(calls.map(([step]) => step), ['tts', 'tts']);
+});
 
 test('带讲解节奏的工程仅限制过快的基准语速，保留慢速与经典模式偏好', () => {
   assert.equal(voiceSpeed(1.2, true), 1.05);
@@ -203,4 +216,32 @@ test('ChatCut 工程创建后仍展示铺轨警告和字幕导入失败提示', 
   assert.equal(result.hasWarnings, true);
   assert.match(result.notice, /音效放置失败/);
   assert.match(result.notice, /字幕未导入/);
+});
+
+test('配音实测过短时显示缺口，保留声音并停止后续制作', async () => {
+  const flow = { ...project(segment('hook')), flowStudio: true, longForm: true };
+  const { api, latest, calls } = fixture(flow);
+  const synthesize = api.synthesizeVoice;
+  api.synthesizeVoice = async (...args) => {
+    const result = await synthesize(...args);
+    result.project.longFormIssue = '出镜不足 40 秒';
+    return result;
+  };
+  await assert.rejects(prepareExplainerVoice(api, flow, baseOptions()), /配音已保存.*40 秒/);
+  assert.equal(latest().segments[0].recordingAsset, 'clip.wav');
+  assert.deepEqual(calls.map(([step]) => step), ['tts']);
+});
+
+test('固定演示音色的原声项目强制本机合成，供应方变化时在合成前停止', async () => {
+  const flow = { ...project(segment('hook'), segment('demo')), flowStudio: true, flowNativeVoice: true, voiceId: 'mine' };
+  const { api, calls } = fixture(flow);
+  const check = api.checkVoice;
+  let provider = 'volcengine';
+  api.checkVoice = async (...args) => ({ ...await check(...args), provider });
+  await assert.rejects(prepareExplainerVoice(api, flow, baseOptions()), /本地克隆音色/);
+  provider = 'local';
+  await assert.rejects(prepareExplainerVoice(api, { ...flow, voiceId: undefined }, baseOptions()), /本地克隆音色/);
+  assert.deepEqual(calls, []);
+  await prepareExplainerVoice(api, flow, baseOptions());
+  assert.deepEqual(calls.map(([, request]) => request.strategy), ['local_only', 'local_only']);
 });

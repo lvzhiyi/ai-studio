@@ -106,6 +106,25 @@ describe('ExplainerModule 口播工坊', () => {
       })),
       uploadExplainerBroll: jest.fn(async () => ({ asset: 'seg_demo_broll.png', kind: 'image' as const })),
       deleteExplainerSegmentMedia: jest.fn(async () => ({ deleted: true })),
+      uploadExplainerFlowShot: jest.fn(
+        async (_scope: string, _id: string, segId: string, shotId: string, timing: { targetDurationSec: number; cues: unknown[] }) => ({
+          asset: `seg_${segId}_flow_${shotId}.mp4`,
+          durationSec: timing.targetDurationSec,
+          width: 1920,
+          height: 1080,
+          alignment: {
+            status: 'aligned' as const,
+            sourceDurationSec: timing.targetDurationSec,
+            targetDurationSec: timing.targetDurationSec,
+            ratio: 1,
+            speedFactor: 1,
+            matchedCues: timing.cues.length,
+            totalCues: timing.cues.length,
+            offsetSec: 0,
+          },
+        }),
+      ),
+      deleteExplainerFlowShot: jest.fn(async () => ({ deleted: true })),
       synthesizeExplainerSegmentLocalTts: jest.fn(async (_scope: string, _id: string, segId: string) => ({
         asset: `seg_${segId}_rec.wav`,
         hasVideo: false,
@@ -209,6 +228,22 @@ describe('ExplainerModule 口播工坊', () => {
     const controller = new ExplainerController(service);
     return { store, engine, chatcut, volcengineTts, avatarVideo, service, controller, mockPack };
   }
+
+  test('归档只隐藏工坊列表项，保留详情、发布来源和 ChatCut 关联', async () => {
+    const { controller, store } = createHarness({ chatcut: {} });
+    const req = {} as StudioRequest;
+    const old = await controller.create(req, { topic: '旧版', autoGenerate: false });
+    const current = await controller.create(req, { topic: '新版', autoGenerate: false });
+    const archived = store.save(old.owner, {
+      ...old, archivedAt: new Date().toISOString(), chatcutProjectId: 'cc-old',
+    });
+
+    expect(controller.list(req)).toEqual([current]);
+    expect(store.list(old.owner)).toHaveLength(2);
+    expect(store.get(old.owner, old.id)).toEqual(archived);
+    expect((await controller.detail(req, old.id)).project).toEqual(archived);
+    expect(await controller.openInChatCut(req, old.id)).toEqual({ opened: true, projectId: 'cc-old' });
+  });
 
   test('创建、AI 脚本生成、实测体验融合、媒体上传/删除、合成同步与账号隔离', async () => {
     const streamText = jest
@@ -325,6 +360,79 @@ describe('ExplainerModule 口播工坊', () => {
     const removed = await controller.remove(reqA, created.id);
     expect(removed).toEqual({ deleted: true });
     expect(controller.list(reqA)).toHaveLength(0);
+  });
+
+  test.each([
+    { formatPreset: 'short_9_16', presentationStyle: 'classic', flowStudio: false },
+    { formatPreset: 'tutorial_16_9', presentationStyle: 'classic', flowStudio: false },
+    { formatPreset: 'tutorial_16_9', presentationStyle: 'guided', flowStudio: false },
+    { formatPreset: 'tutorial_16_9', presentationStyle: 'guided', flowStudio: true },
+  ])('自动出稿与本地草稿一致点题，互动放在实操前，片尾有判断和邀请 $formatPreset $presentationStyle Flow=$flowStudio',
+    async options => {
+      const streamText = jest.fn(() => null);
+      const { controller } = createHarness({ llm: { streamText } });
+      const req = {} as StudioRequest;
+      const topic = '本地音乐生成';
+      const draft = await controller.create(req, { ...options, topic, autoGenerate: false });
+      expect(streamText).not.toHaveBeenCalled();
+      const fallback = await controller.generateScript(req, draft.id, {});
+      const [messages] = streamText.mock.calls[0] as unknown as [Array<{ content: string }>];
+      expect(messages[0].content).toContain('核心问题');
+      expect(messages[0].content).toContain('互动紧贴对应演示之前');
+      expect(messages[0].content).toContain('收尾先用演示证据回扣');
+      expect(fallback.segments.map(s => s.narration)).toEqual(draft.segments.map(s => s.narration));
+      const { segments } = fallback;
+      expect(segments[0].narration).toContain(topic);
+      if (options.flowStudio) expect(segments[0].narration).toMatch(/？.*看/);
+      const i = segments.findIndex((s, index) => index > 0 && s.narration.includes('？'));
+      expect(i).toBeGreaterThan(0);
+      expect(segments[i + 1].role).toBe('demo');
+      expect(segments.at(-1)?.narration).toMatch(/满足|打上|漏项/);
+      expect(segments.at(-1)?.narration).toContain('试');
+      if (options.flowStudio) {
+        expect(segments[0].flowLayout).toBe('presenter');
+        expect(segments[i].speechBeats?.[0].tone).toBe('question');
+        expect(segments[i + 1].flowLayout).toBe('demo');
+        expect(segments.at(-1)?.speechBeats?.at(-1)?.tone).toBe('closing');
+      }
+      const core = '24GB 显存能跑 950 亿参数模型吗？';
+      const direct = await controller.create(req, { ...options, topic: core, autoGenerate: false });
+      expect(direct.segments[0].narration).toBe(options.flowStudio ? core + '来看对照。' : core);
+    });
+
+  test('只调序新生成的独立互动，原有媒体和手写稿均不自动移动，停顿跟随原分镜', async () => {
+    const question = { id: 'ask', role: 'value', beforeDemoId: 'speed', narration: '猜猜哪边更快？',
+      visualType: 'talking_full', speechBeats: [{ text: '猜猜哪边更快？', tone: 'question', pauseAfterMs: 1290 }] };
+    const source = [
+      { id: 'hook', role: 'hook', narration: '两张显卡的速度差多少？', visualType: 'talking_full' },
+      question,
+      { id: 'load', role: 'demo', narration: '先核对显存占用。', visualType: 'screen_walkthrough' },
+      { id: 'speed', role: 'demo', narration: '比较速度读数。', visualType: 'screen_walkthrough' },
+      { id: 'cta', role: 'cta', narration: '看速度差，试试你的显卡吧。', visualType: 'talking_full' },
+    ];
+    const streamText = jest.fn(async function* () { yield JSON.stringify({ segments: source }); });
+    const { controller, store } = createHarness({
+      llm: { streamText },
+      engine: { uploadExplainerBroll: async () => ({ asset: 'seg_speed_broll.mp4', kind: 'video' }) },
+    });
+    const req = {} as StudioRequest;
+    const seed = await controller.create(req, { topic: '显卡速度对比', formatPreset: 'tutorial_16_9', flowStudio: true, autoGenerate: false });
+    store.save('local', { ...seed, longForm: undefined }); // 旧短片
+    const created = await controller.generateScript(req, seed.id, {});
+    expect(created.segments.map(s => s.id)).toEqual(['hook', 'load', 'ask', 'speed', 'cta']);
+    expect(created.segments[2].speechBeats).toEqual(question.speechBeats);
+    expect(created.segments[2]).not.toHaveProperty('beforeDemoId');
+    const edited = controller.update(req, created.id, { segments: source });
+    expect(edited.segments.map(s => s.id)).toEqual(source.map(s => s.id));
+    await controller.uploadBroll(
+      { headers: { 'content-type': 'video/mp4' }, body: Buffer.from('mock') } as unknown as StudioRequest,
+      created.id, 'speed',
+    );
+    const next = await controller.generateScript(req, created.id, {});
+    expect(next.segments.map(s => s.id)).toEqual(source.map(s => s.id));
+    expect(next.segments[3]).toMatchObject({ id: 'speed', brollAsset: 'seg_speed_broll.mp4' });
+    expect(next.segments[1].speechBeats).toEqual(question.speechBeats);
+    expect(streamText).toHaveBeenCalledTimes(2);
   });
 
   test('无模型或上游异常时结构化模板兜底，BudgetExceededException 直接透传', async () => {
@@ -952,7 +1060,7 @@ describe('ExplainerModule 口播工坊', () => {
     });
     expect(generateMock).toHaveBeenCalledTimes(3);
     expect(generateMock).toHaveBeenCalledWith('local', expect.objectContaining({
-      segId: 'hook', prompt: expect.stringContaining('挑眉'),
+      segId: 'hook', prompt: expect.stringContaining('交代本期主题'),
     }));
     expect(engine.uploadExplainerSegmentAvatarVideo).toHaveBeenCalledWith(
       'local', proj.id, 'hook', Buffer.from('mp4:hook'), 'video/mp4', true,
@@ -1370,8 +1478,8 @@ describe('ExplainerModule 口播工坊', () => {
   test('自动讲解从脚本到云端分句、时间轴配音、导出预览，改词后阻止旧声音复用', async () => {
     const { models, req } = await voiceCheckHarness();
     const source = [
-      { text: '你猜是哪一个？', tone: 'question', pauseAfterMs: 1300 },
-      { text: '就是右边这个。', tone: 'reaction', pauseAfterMs: 580 },
+      { text: '今天用猜图来测识别速度。', tone: 'explain', pauseAfterMs: 1300 },
+      { text: '看右边的计时器。', tone: 'reaction', pauseAfterMs: 580 },
     ];
     const streamText = jest.fn(async function* () {
       yield JSON.stringify({ segments: [{ id: 'hook', role: 'hook', visualType: 'talking_full',
@@ -1721,5 +1829,94 @@ describe('ExplainerModule 口播工坊', () => {
     jest.mocked(engine.exportExplainerPack).mockRejectedValueOnce(rawErr);
     await expect(controller.exportPack(req, proj.id)).rejects.toBe(rawErr);
     expect(updateExternalJob).not.toHaveBeenCalled();
+  });
+
+  test('Flow 数字人模式与旧横屏引导模式互不干扰：主链路克隆配音、导入短镜头、导出 flow_studio.mp4 与防覆盖', async () => {
+    const req = {} as StudioRequest;
+    const streamText = jest.fn(async function* () {
+      yield JSON.stringify({
+        coverTitle: 'Flow 演示',
+        coverSubtitle: '',
+        segments: [
+          {
+            id: 'hook',
+            role: 'hook',
+            label: '开场',
+            visualType: 'talking_full',
+            flowLayout: 'presenter',
+            narration: '今天带你看一个新工具。你猜结果怎么样？',
+            speechBeats: [
+              { text: '今天带你看一个新工具。', tone: 'explain', pauseAfterMs: 320 },
+              { text: '你猜结果怎么样？', tone: 'question', pauseAfterMs: 1100 },
+            ],
+          },
+        ],
+      });
+    });
+    const { controller, engine, mockPack, service, store } = createHarness({
+      llm: { streamText },
+      engine: {
+        synthesizeExplainerSegmentLocalTts: jest.fn(async (_scope: string, _id: string, segId: string) => ({
+          asset: `seg_${segId}_rec.wav`,
+          hasVideo: false,
+          durationSec: 5.4,
+          provider: 'local' as const,
+          speechCues: [
+            { text: '今天带你看一个新工具。', tone: 'explain' as const, startSec: 0, endSec: 2.1 },
+            { text: '你猜结果怎么样？', tone: 'question' as const, startSec: 2.5, endSec: 4.3 },
+          ],
+        })),
+      },
+    });
+
+    const seed = await controller.create(req, {
+      autoGenerate: false,
+      topic: 'Flow 数字人联调',
+      formatPreset: 'tutorial_16_9',
+      flowStudio: true,
+    });
+    store.save('local', { ...seed, longForm: undefined }); // 旧短片
+    const created = await controller.generateScript(req, seed.id, {});
+    expect(created).toMatchObject({ flowStudio: true, presentationStyle: 'guided', trimSilence: false });
+    expect(created.segments[0].flowLayout).toBe('presenter');
+
+    const voiced = await controller.synthesizeVoice(req, created.id, { segIds: ['hook'], strategy: 'local_only' });
+    expect(voiced.results[0].status).toBe('ok');
+
+    await expect(controller.generateAvatar(req, created.id, { model: 'local_musetalk' })).rejects.toThrow(BadRequestException);
+
+    const videoReq = { ...req, headers: { 'content-type': 'video/mp4' }, body: Buffer.from('flow-mp4') } as unknown as StudioRequest;
+    const imported = await controller.uploadFlowShot(videoReq, created.id, 'hook', 's1');
+    expect(imported.shot.asset).toBe('seg_hook_flow_s1.mp4');
+    expect(imported.project.segments[0].recordingAsset).toBe('seg_hook_rec.wav');
+
+    mockPack.previewAsset = 'flow_studio.mp4';
+    const exported = await controller.exportPack(req, created.id);
+    expect(exported.project.previewAsset).toBe('flow_studio.mp4');
+    expect(engine.exportExplainerPack).toHaveBeenCalledWith(
+      'local',
+      created.id,
+      expect.objectContaining({
+        flowStudio: true,
+        segments: [
+          expect.objectContaining({
+            id: 'hook',
+            flowLayout: 'presenter',
+            flowClips: [expect.objectContaining({ shotId: 's1', asset: 'seg_hook_flow_s1.mp4' })],
+          }),
+        ],
+      }),
+    );
+
+    const mediaResp = await service.openMedia('local', created.id, 'flow_studio.mp4', new AbortController().signal);
+    expect(mediaResp.status).toBe(200);
+
+    // 关闭 Flow 模式清除 previewAsset 并恢复常规引导导出
+    const turnedOff = controller.update(req, created.id, { flowStudio: false });
+    expect(turnedOff.flowStudio).toBeUndefined();
+    expect(turnedOff.previewAsset).toBeUndefined();
+    await expect(
+      service.openMedia('local', created.id, 'flow_studio.mp4', new AbortController().signal),
+    ).rejects.toThrow(NotFoundException);
   });
 });

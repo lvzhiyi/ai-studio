@@ -428,6 +428,7 @@ describe('PublishModule（P0-5 & 发布中心 Phase 1）', () => {
         'xiaohongshu',
         'kuaishou',
         'bilibili',
+        'youtube',
         'youtube_shorts',
         'tiktok',
       ]);

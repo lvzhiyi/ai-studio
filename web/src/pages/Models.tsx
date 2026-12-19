@@ -160,6 +160,7 @@ export function Models({ section = 'current', defaultKind }: { section?: string;
     if (await update(modelApi.get, '已更新连接列表。')) setPendingLogin(false);
   };
   const chatAccounts = view?.profiles.filter((p) => p.provider === 'chatgpt' && !p.signedOut).length || 0;
+  const antigravityProfile = view?.profiles.find((p) => p.provider === 'antigravity');
   return (
     <div className="model-settings model-hub">
       <div className="mh-head">
@@ -208,6 +209,8 @@ export function Models({ section = 'current', defaultKind }: { section?: string;
                       const profiles = view.profiles.filter((p) => p.kind === category.id && !p.signedOut);
                       const active = profiles.find((p) => p.id === view.active[category.id]);
                       const plan = active?.provider === 'chatgpt';
+                      const agy = active?.provider === 'antigravity';
+                      const hasCatalog = plan || agy;
                       return (
                         <div className="mh-route" key={category.id}>
                           <div>
@@ -231,19 +234,19 @@ export function Models({ section = 'current', defaultKind }: { section?: string;
                                 <option key={p.id} value={p.id}>
                                   {p.kind === 'voice'
                                     ? `${p.name}${p.speakerId ? ' · ' + p.speakerId : ''}${p.speedRatio && p.speedRatio !== 1 ? ' · ' + p.speedRatio + 'x' : ''}`
-                                    : `${p.name}${p.provider !== 'chatgpt' && p.name !== p.model ? ' · ' + p.model : ''}`}
+                                    : `${p.name}${p.provider !== 'chatgpt' && p.provider !== 'antigravity' && p.name !== p.model ? ' · ' + p.model : ''}`}
                                 </option>
                               ))}
                             </select>
-                            {plan && active.catalog && (
+                            {hasCatalog && active.catalog && (
                               <select
-                                aria-label="当前 ChatGPT 套餐模型"
+                                aria-label={agy ? '当前 Antigravity 模型' : '当前 ChatGPT 套餐模型'}
                                 disabled={busy}
                                 value={active.model}
                                 onChange={(e) =>
                                   void update(
                                     () => modelApi.action(active.id, 'model', e.target.value),
-                                    '套餐模型已切换。',
+                                    agy ? 'Antigravity 模型已切换。' : '套餐模型已切换。',
                                   )
                                 }
                               >
@@ -255,8 +258,8 @@ export function Models({ section = 'current', defaultKind }: { section?: string;
                               </select>
                             )}
                           </div>
-                          <span className={'mh-badge ' + (!active ? 'is-local' : plan ? 'is-plan' : '')}>
-                            {!active ? '本地' : plan ? '订阅' : '远端 API'}
+                          <span className={'mh-badge ' + (!active ? 'is-local' : plan ? 'is-plan' : agy ? 'is-local' : '')}>
+                            {!active ? '本地' : plan ? '订阅' : agy ? '本机 CLI' : '远端 API'}
                           </span>
                         </div>
                       );
@@ -288,9 +291,41 @@ export function Models({ section = 'current', defaultKind }: { section?: string;
                     </section>
                     <section className="card">
                       <h2>
+                        Antigravity{' '}
+                        <span className="muted small">
+                          {antigravityProfile ? '已连接本机 CLI' : '本机 CLI'}
+                        </span>
+                      </h2>
+                      <p>调用本机官方 agy CLI（未修改运行时），直接使用已登录的 Google 账号额度。仅支持纯文字任务。</p>
+                      {view.allowAntigravity ? (
+                        <div className="mh-actions">
+                          <button
+                            className="btn"
+                            disabled={busy}
+                            onClick={() =>
+                              void update(
+                                () => modelApi.connectAntigravity(antigravityProfile?.id),
+                                antigravityProfile
+                                  ? '已刷新 Antigravity 可用模型。'
+                                  : '已连接本机 Antigravity CLI，可在上方切换使用。',
+                              )
+                            }
+                          >
+                            {antigravityProfile ? '刷新 Antigravity' : '连接 Antigravity CLI'}
+                          </button>
+                          {antigravityProfile && <a href={href('models', 'connections')}>管理连接</a>}
+                        </div>
+                      ) : view.allowAntigravity === undefined ? (
+                        <p>当前运行的 Server 版本较旧，请重启 Server 后刷新页面。</p>
+                      ) : (
+                        <p>仅支持在本机单用户模式使用。</p>
+                      )}
+                    </section>
+                    <section className="card">
+                      <h2>
                         Gemini <span className="muted small">API</span>
                       </h2>
-                      <p>使用 Google API Key 独立计费。本工作台暂不支持 Google AI 订阅。</p>
+                      <p>使用 Google API Key 独立计费。订阅额度请使用左侧 Antigravity CLI 连接。</p>
                       <div className="mh-actions">
                         <button
                           className="btn"
@@ -333,7 +368,7 @@ export function Models({ section = 'current', defaultKind }: { section?: string;
                             </div>
                             <div className="muted small">
                               {profile.model}
-                              {profile.baseUrl && profile.provider !== 'chatgpt' && ' · ' + profile.baseUrl}
+                              {profile.baseUrl && profile.provider !== 'chatgpt' && profile.provider !== 'antigravity' && ' · ' + profile.baseUrl}
                               {profile.speakerId && ' · Speaker ' + profile.speakerId}
                               {profile.appIdMasked && ' · AppID ' + profile.appIdMasked}
                               {profile.speedRatio && profile.speedRatio !== 1 ? ` · ${profile.speedRatio}x 语速` : ''}
@@ -378,6 +413,38 @@ export function Models({ section = 'current', defaultKind }: { section?: string;
                                   <a className="btn small" href={href('assets', 'voices')}>
                                     去音色库管理/试听
                                   </a>
+                                </>
+                              )}
+                              {profile.provider === 'antigravity' && (
+                                <>
+                                  {profile.catalog && profile.catalog.length > 0 && (
+                                    <select
+                                      aria-label="Antigravity 模型"
+                                      value={profile.model}
+                                      disabled={busy}
+                                      onChange={(e) =>
+                                        void update(() => modelApi.action(profile.id, 'model', e.target.value))
+                                      }
+                                    >
+                                      {profile.catalog.map((m) => (
+                                        <option key={m.slug} value={m.slug}>
+                                          {m.display_name}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  )}
+                                  <button
+                                    className="btn small"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      void update(
+                                        () => modelApi.action(profile.id, 'refresh'),
+                                        '已刷新 Antigravity 模型列表',
+                                      )
+                                    }
+                                  >
+                                    刷新模型
+                                  </button>
                                 </>
                               )}
                               {profile.provider === 'chatgpt' &&

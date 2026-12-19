@@ -15,6 +15,7 @@ export const VOICE_SPEED_OPTIONS = [
 
 export interface ModelSettingsView {
   allowChatGPT?: boolean;
+  allowAntigravity?: boolean;
   active: Partial<Record<ModelKind, string>>;
   providers: {
     id: string;
@@ -62,6 +63,7 @@ export const modelApi = {
     return result.url as string;
   },
   action:(id:string,action:string,model?:string)=>request('POST','/'+encodeURIComponent(id)+'/'+action,{model}),
+  connectAntigravity: (id?: string) => request('POST', '/antigravity', { id }),
   get: () => request('GET'),
   add: (body: {
     provider: string;

@@ -49,12 +49,12 @@ describe('发布中心 · 口播稿适配', () => {
 
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-  it('无成片和模型时生成七个平台的短文案，不把编辑提示或整篇口播复制到正文', async () => {
+  it('无成片和模型时生成八个平台的短文案，不把编辑提示或整篇口播复制到正文', async () => {
     const response = await service.adaptCopy(owner, pack.id, { platforms: [...PUBLISH_PLATFORMS], hint: '编辑内部备注' });
     expect(response.source).toBe('fallback');
     expect(response.pack.status).toBe('draft');
     expect(response.pack.explainer).toEqual(pack.explainer);
-    expect(response.pack.variants).toHaveLength(7);
+    expect(response.pack.variants).toHaveLength(8);
     for (const v of response.pack.variants) {
       expect(v.title).toBeTruthy();
       expect(v.caption).not.toContain(transcript);

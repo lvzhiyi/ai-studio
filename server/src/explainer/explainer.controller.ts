@@ -20,6 +20,8 @@ import { pipeline } from 'node:stream/promises';
 import { SessionGuard, type StudioRequest } from '../auth/session';
 import { scopeOf } from '../vlog/vlog-prompt';
 import { ExplainerService } from './explainer.service';
+import { assertLocalFlowAutoRequest } from './flow-auto.controller';
+import { FLOW_SHOT_ASSET_RE, FLOW_STUDIO_PREVIEW_ASSET } from './flow-studio';
 import type {
   ExplainerDuration,
   ExplainerFormatPreset,
@@ -36,6 +38,8 @@ function resolveAssetSpec(asset: string): { type: string; downloadName?: string 
     return { type, downloadName: asset.startsWith('live_film_') ? 'studio-live.mp4' : asset };
   }
   if (asset === 'guided_preview.mp4') return { type: 'video/mp4', downloadName: 'guided-preview.mp4' };
+  if (asset === FLOW_STUDIO_PREVIEW_ASSET) return { type: 'video/mp4', downloadName: 'flow-studio.mp4' };
+  if (FLOW_SHOT_ASSET_RE.test(asset)) return { type: 'video/mp4' };
   if (asset === 'aroll_merged.mp4') return { type: 'video/mp4', downloadName: 'explainer-aroll-clean.mp4' };
   if (asset === 'chatcut_pack.zip') return { type: 'application/zip', downloadName: 'explainer-chatcut-pack.zip' };
   if (asset === 'cover.png') return { type: 'image/png', downloadName: 'explainer-cover-9x16.png' };
@@ -69,6 +73,21 @@ export class ExplainerController {
   @Post()
   create(@Req() req: StudioRequest, @Body() body: unknown) {
     return this.service.create(scopeOf(req), body);
+  }
+
+  @Post('sync')
+  sync(@Req() req: StudioRequest, @Body() body: unknown) {
+    return this.service.sync(assertLocalFlowAutoRequest(req), body);
+  }
+
+  @Get('flow-voice/default')
+  getFlowVoiceDefault(@Req() req: StudioRequest) {
+    return this.service.getFlowVoiceDefault(assertLocalFlowAutoRequest(req));
+  }
+
+  @Put('flow-voice/default')
+  saveFlowVoiceDefault(@Req() req: StudioRequest, @Body() body: unknown) {
+    return this.service.saveFlowVoiceDefault(assertLocalFlowAutoRequest(req), body);
   }
 
   @Get('chatcut/status')
@@ -235,6 +254,29 @@ export class ExplainerController {
     const buf = req.body;
     if (!Buffer.isBuffer(buf) || !buf.length) throw new BadRequestException('请上传有效的演示截图或视频');
     return this.service.uploadBroll(scopeOf(req), id, segId, buf, mime);
+  }
+
+  @Put(':id/segments/:segId/flow-shots/:shotId')
+  uploadFlowShot(
+    @Req() req: StudioRequest,
+    @Param('id') id: string,
+    @Param('segId') segId: string,
+    @Param('shotId') shotId: string,
+  ) {
+    const mime = String(req.headers['content-type'] || 'application/octet-stream').split(';', 1)[0].trim();
+    const buf = req.body;
+    if (!Buffer.isBuffer(buf) || !buf.length) throw new BadRequestException('请上传有效的 Flow 短镜头视频');
+    return this.service.uploadFlowShot(scopeOf(req), id, segId, shotId, buf, mime);
+  }
+
+  @Delete(':id/segments/:segId/flow-shots/:shotId')
+  deleteFlowShot(
+    @Req() req: StudioRequest,
+    @Param('id') id: string,
+    @Param('segId') segId: string,
+    @Param('shotId') shotId: string,
+  ) {
+    return this.service.deleteFlowShot(scopeOf(req), id, segId, shotId);
   }
 
   @Delete(':id/segments/:segId/:slot')

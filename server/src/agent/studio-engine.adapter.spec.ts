@@ -1,5 +1,6 @@
 import { BadGatewayException, BadRequestException, ConflictException, Logger, NotFoundException, PayloadTooLargeException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { Readable } from 'node:stream';
 import { EngineError, EngineStoryboard } from './engine-port';
@@ -34,6 +35,49 @@ describe('StudioEngineAdapter', () => {
 
   afterEach(() => {
     warn.mockRestore();
+  });
+
+  describe('本机 Flow 参考音色版本', () => {
+    const id = 'b'.repeat(32);
+    const path = `/files/_assets/local/voices/${id}/ref.wav`;
+    const row = { id, mode: 'clone', ref_audio: path + '?v=123', ref_text: '  Testing one.  ' };
+    const wav = 'RIFF....WAVE' + '0'.repeat(50);
+
+    it('按实际 WAV 内容和去除首尾空白的文本绑定，同 ID 同时间替换文件也更新版本', async () => {
+      const version = async (body: string, text = row.ref_text) => {
+        fetchMock.mockResolvedValueOnce(json([{ ...row, ref_text: text }])).mockResolvedValueOnce(new Response(body));
+        return adapter().localFlowCloneVersion(id);
+      };
+      const first = await version(wav);
+      expect(fetchMock.mock.calls[0][0]).toBe('http://engine.test/api/assets/local/voices');
+      expect(fetchMock.mock.calls[1][0]).toBe('http://engine.test' + path);
+      const audioHex = createHash('sha256').update(wav).digest('hex');
+      expect(first).toBe(createHash('sha256').update(audioHex + '\nTesting one.').digest('hex'));
+      expect(await version(wav, row.ref_text.trim())).toBe(first);
+      expect(await version(wav + '1')).not.toBe(first);
+      expect(await version(wav, 'Testing two.')).not.toBe(first);
+    });
+
+    it('拒绝内置、已移除、缺参考文本、无有效音频或跨用户的资产，读取错误不暴露引擎信息', async () => {
+      const engine = adapter();
+      await expect(engine.localFlowCloneVersion('../')).resolves.toBeNull();
+      expect(fetchMock).not.toHaveBeenCalled();
+      for (const fields of [{ mode: 'builtin' }, { id: 'c'.repeat(32) }, { ref_text: ' ' },
+        { ref_audio: null }, { ref_audio: path.replace('local', 'another') }]) {
+        fetchMock.mockResolvedValueOnce(json([{ ...row, ...fields }]));
+        await expect(engine.localFlowCloneVersion(id)).resolves.toBeNull();
+      }
+      for (const response of [new Response('', { status: 404 }), new Response(''), new Response('x'.repeat(99))]) {
+        fetchMock.mockResolvedValueOnce(json([row])).mockResolvedValueOnce(response);
+        await expect(engine.localFlowCloneVersion(id)).resolves.toBeNull();
+      }
+      for (const response of [json({ error: marker }, 500), json({ message: marker }), new Response(marker)]) {
+        fetchMock.mockResolvedValueOnce(response);
+        await expect(engine.localFlowCloneVersion(id)).rejects.toThrow('无法核验');
+      }
+      fetchMock.mockResolvedValueOnce(json([row])).mockResolvedValueOnce(json({ error: marker }, 500));
+      await expect(engine.localFlowCloneVersion(id)).rejects.toThrow('无法核验');
+    });
   });
 
   describe('发布中心最终成片上传', () => {

@@ -43,7 +43,8 @@ export class LiveProductionController {
   }
 
   @Post('render')
-  render(@Req() req: StudioRequest, @Param('id') id: string, @Body('layout') layout: LiveLayout) {
-    return this.live.render(scopeOf(req), id, layout);
+  render(@Req() req: StudioRequest, @Param('id') id: string, @Body('layout') layout: LiveLayout,
+    @Body('studio') studio?: unknown) {
+    return this.live.render(scopeOf(req), id, layout, studio);
   }
 }

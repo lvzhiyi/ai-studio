@@ -462,3 +462,30 @@ ai-tools 和镜头本合并成一个仓库 ai-studio，放在 `/Users/lv/work/AI
 ### 待同步：跃迁工作台
 
 - 2026-12-17：完成「运行历史」页面退场、任务与指标留存上限治理、Vlog 阶段统计修复、轻录制与导出外部任务接入及「任务」页模块筛选升级；三端类型检查、单测与 server 覆盖率均达标。当前没有可写入的跃迁工作台目标，按 CLAUDE.md 保留此条待同步。
+
+## 2026-12-20 · 口播 Flow 制片升级与发布中心双语封面、自动带入成片及多平台增强
+
+**做了什么**
+- **口播成片自动带入发布中心与旧包回填**：`server/src/publish/publish.service.ts` 在新建发布包（`importFromExplainer`）、同步来源（`syncSource`）及打开旧包（`getPack`）时，若未关联 `master_video` 且源口播项目存在 `previewAsset`（如 `flow_studio.mp4`），自动流式拉取并探测挂载至发布包各平台变体。
+- **多平台与置顶评论**：新增 `youtube`（YouTube 横屏 PC，16:9 / ≤ 12h / 禁止 `<>` / 不强制 `#Shorts`），口播导入按画幅自动选择默认平台（横屏默认带 `youtube`，竖屏默认带 `youtube_shorts` + `tiktok`）；补齐全平台 `pinnedComment`（≤ 500 字符）编辑、一键复制、AI 适配与 `发布文案.txt` / `manifest.json` 导出；抖音导出自动附带横封面 `4:3`（`1200×900`）+ 竖封面 `3:4`（`1080×1440`）。
+- **中英双语封面、品牌标、虚拟人头像预设与文字样式工具**：
+  - `engine/studio/cover/brand.py` 新增矢量切角 `K` 标与 `纸鸢实验室` / `Kitemind Lab` 双语品牌标，按 A+B 组合（`portrait` 用主图+纯品牌标，`product`/`metric` 用圆头像+品牌徽章）渲染，并将私人头像与表情预设隔离在已 gitignore 的 `engine/output/_brand/` 下通过 `GET /api/explainer/cover-avatars` 提供 8 张预设选择与上传覆盖。
+  - `engine/studio/cover/__init__.py`（`_RENDERER_VERSION = 10`）支持一次生成中英文 5 比例（`16:9`/`4:3`/`6:7`/`9:16`/`3:4`）封面并自动按平台语言绑定。
+  - `engine/studio/cover/typography.py` 重写中英文混排测量、`_LATIN_OPTICAL = 1.24` 光学高度配平与 `_ref_baseline()` 真实基线对齐；仅 `metric` 模板保留前缀数字放大，其余模板保持统一字号；去除死板行数上限，字号滑块放宽至 `50%–180%` 真实线性缩放，并支持 5 套字体与文字/强调色覆盖。
+  - `web/src/pages/PublishCover.tsx` 与 `explainer.css` 重排为左右平衡布局（左下双列工具卡放「文字样式」+「虚拟人头像」，预览 tab 精简为 `16:9`/`6:7`/`9:16`，字体/字号/恢复默认即时触发重绘），并同步构建 `engine/studio/web/static/` 与 `server/dist/`。
+- **一并合入工作区已有的口播 Flow 制片 / 轻录制与模型设置链路改动**（共用 `explainer.py`、`app.py`、`studio-engine.adapter.ts` 与前端静态产物）。
+- **测试清理与补强**：清理 `server/src/explainer/flow-auto.service.spec.ts` 中模拟错误字符串的本机绝对路径；补充 `server/src/publish/explainer-publish.spec.ts` 覆盖横屏自动带视频、`getPack` 回填、`pinnedComment`、抖音双封面、双语封面（`Kitemind Lab`）、头像上传/预设与 `textStyle` 校验；同步更新 `publish.spec.ts` 与 `test_cover_export.py` 断言。
+
+**踩坑**
+- `Hiragino Sans GB` 同字号下汉字墨高比 `HelveticaNeue Bold` 大写字母高约 35%，且原先按 `bottom - run.box[3]` 对齐导致带下延字母（`g`/`p`）的词被顶高偏离基线；改用光学系数与真实基线对齐后中英文观感一致。
+- 原 `layout()` 受固定行数上限 `limit` 限制，字号滑块 `fontScale` 只影响初始猜测值，拉到 `155%` 仍被压回同一字号；移除 `limit` 并按整体宽高平滑递减后滑块线性生效。
+- `server` 运行的是 `dist/main.js`，仅跑 `tsc --noEmit` 不会更新运行时产物；后续改完 `server` 必须执行 `nest build`。
+
+**验证**
+- `cd web && ./node_modules/.bin/tsc --noEmit && ./node_modules/.bin/vite build && node --test tests/*.test.mjs`：通过并同步 `engine/studio/web/static/`，86/86 单测通过
+- `cd server && ./node_modules/.bin/tsc --noEmit -p tsconfig.json && ./node_modules/.bin/nest build && ./node_modules/.bin/jest --coverage`：63/63 套件（523/523 测试）全部通过（其中 `publish.spec.ts` 同步 8 平台断言后重跑 6/6 通过），覆盖率 Lines 90.98%（>=90%）、Branches 79.1%（>=75%）
+- `cd engine && uv run python -m unittest discover -s tests`：265 项单测中 262 项首次通过，其余 3 项 `test_cover_export.py` 断言旧 4 比例（`12` 张）同步至 5 比例（含 `4:3` 共 `15` 张）后重跑 6/6 通过
+
+### 待同步：跃迁工作台
+
+- 2026-12-20：完成发布中心多平台增强（新增 YouTube 横屏、按画幅自动选平台、置顶评论、抖音横竖双封面）、口播成片自动带入/旧包回填、中英双语封面（`纸鸢实验室` / `Kitemind Lab`）、8 张虚拟人表情预设与文字样式编辑工具（中英文光学字号配平与线性缩放），并一并提交口播 Flow 制片链路升级；三端类型检查、构建、单测及 server 覆盖率门槛均达标。当前没有可写入的跃迁工作台目标，按 CLAUDE.md 保留此条待同步。

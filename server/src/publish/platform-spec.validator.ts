@@ -57,14 +57,14 @@ export const PLATFORM_SPECS: Record<PublishPlatform, PlatformSpecRule> = {
     recommendedHashtags: [1, 3],
     recommendedCoverRatio: '9:16',
     coverDimensions: COVER_DIMENSIONS['9:16'],
-    acceptedCoverRatios: ['9:16', '3:4'],
+    acceptedCoverRatios: ['9:16', '3:4', '4:3'],
     recommendedVideoRatio: '9:16',
     videoDimensions: { width: 1080, height: 1920 },
     minDurationSec: 1,
     maxDurationSec: 900,
     maxBitrateKbps: 15000,
     creatorStudioUrl: 'https://creator.douyin.com',
-    notes: '标题 ≤ 30 字，描述 ≤ 1000 字，话题标签建议 1–3 个（最多 5 个）',
+    notes: '标题 ≤ 30 字，描述 ≤ 1000 字，话题建议 1–3 个；导出自动附带横封面 4:3 + 竖封面 3:4',
   },
   xiaohongshu: {
     platform: 'xiaohongshu',
@@ -136,10 +136,33 @@ export const PLATFORM_SPECS: Record<PublishPlatform, PlatformSpecRule> = {
     creatorStudioUrl: 'https://member.bilibili.com/platform/upload/video/frame',
     notes: '标题 ≤ 80 字符（建议 ≤ 25 字），简介 ≤ 2000 字，标签最多 10 个，封面 16:9 或 4:3',
   },
+  youtube: {
+    platform: 'youtube',
+    label: 'YouTube（横屏）',
+    dirName: '06-YouTube',
+    defaultLanguage: 'en',
+    accessMode: 'manual_pack',
+    titleMaxLength: 100,
+    titleUnit: 'chars',
+    captionMaxLength: 5000,
+    captionUnit: 'chars',
+    maxHashtags: 15,
+    recommendedHashtags: [3, 6],
+    recommendedCoverRatio: '16:9',
+    coverDimensions: COVER_DIMENSIONS['16:9'],
+    acceptedCoverRatios: ['16:9'],
+    recommendedVideoRatio: '16:9',
+    videoDimensions: { width: 1920, height: 1080 },
+    minDurationSec: 1,
+    maxDurationSec: 43200,
+    maxBitrateKbps: 20000,
+    creatorStudioUrl: 'https://studio.youtube.com',
+    notes: 'PC 横屏长视频：Title ≤ 100 chars (no < or >), Description ≤ 5000 chars, 16:9 video & thumbnail',
+  },
   youtube_shorts: {
     platform: 'youtube_shorts',
     label: 'YouTube Shorts',
-    dirName: '06-YouTube_Shorts',
+    dirName: '07-YouTube_Shorts',
     defaultLanguage: 'en',
     accessMode: 'manual_pack',
     titleMaxLength: 100,
@@ -162,7 +185,7 @@ export const PLATFORM_SPECS: Record<PublishPlatform, PlatformSpecRule> = {
   tiktok: {
     platform: 'tiktok',
     label: 'TikTok',
-    dirName: '07-TikTok',
+    dirName: '08-TikTok',
     defaultLanguage: 'en',
     accessMode: 'manual_pack',
     titleMaxLength: 150,
@@ -256,6 +279,7 @@ export function formatVariantCopyText(variant: PublishPlatformVariant): string {
     '',
     '【完整发布文案（可直接复制）】',
     fullBody || '（未填写）',
+    ...(variant.pinnedComment?.trim() ? ['', '【置顶评论】', variant.pinnedComment.trim()] : []),
     '',
   ].join('\n');
 }
@@ -313,8 +337,8 @@ export class PlatformSpecValidator {
       }
     }
 
-    if (variant.platform === 'youtube_shorts' && /[<>]/.test(title)) {
-      errors.push('YouTube Shorts 标题禁止包含 < 或 > 字符');
+    if ((variant.platform === 'youtube' || variant.platform === 'youtube_shorts') && /[<>]/.test(title)) {
+      errors.push(`${spec.label} 标题禁止包含 < 或 > 字符`);
     }
 
     if (variant.platform === 'bilibili' && titleLen > 25 && titleLen <= 80) {
@@ -348,10 +372,10 @@ export class PlatformSpecValidator {
       } else if (variant.platform === 'douyin' && hashtags.length > 3) {
         warnings.push(`抖音建议保留 1–3 个精准话题标签（当前 ${hashtags.length} 个）`);
       }
-    } else if (variant.platform === 'youtube_shorts') {
+    } else if (variant.platform === 'youtube' || variant.platform === 'youtube_shorts') {
       const tagsJoinLen = hashtags.map((t) => `#${t}`).join(' ').length;
       if (tagsJoinLen > 500) {
-        errors.push(`YouTube Shorts 话题标签总长度超过 500 字符上限（当前 ${tagsJoinLen}）`);
+        errors.push(`${spec.label} 话题标签总长度超过 500 字符上限（当前 ${tagsJoinLen}）`);
       }
     } else if (hashtags.length > spec.maxHashtags) {
       warnings.push(`${spec.label}话题标签建议不超过 ${spec.maxHashtags} 个（当前 ${hashtags.length} 个）`);
@@ -386,6 +410,9 @@ export class PlatformSpecValidator {
         }
         if (variant.platform === 'youtube_shorts' && videoAsset.width > videoAsset.height) {
           errors.push(`YouTube Shorts 要求竖屏（9:16）或方形（1:1），当前为横屏 ${videoAsset.width}×${videoAsset.height}`);
+        }
+        if (variant.platform === 'youtube' && videoAsset.height > videoAsset.width) {
+          warnings.push(`YouTube（横屏）推荐 16:9 横屏成片，当前为竖屏 ${videoAsset.width}×${videoAsset.height}（建议改发 YouTube Shorts）`);
         }
       }
     }
@@ -456,12 +483,19 @@ export class PlatformSpecValidator {
         const subject = clip(english, 65);
         const tags = pack.rawMeta.hashtags.filter((tag) => /^[a-z0-9_]+$/i.test(tag));
         const shorts = platform === 'youtube_shorts';
+        const ytLong = platform === 'youtube';
         return {
-          title: shorts ? (subject ? `A closer look at ${subject}` : 'The idea in brief') : (subject || 'What stands out?'),
+          title: shorts
+            ? (subject ? `A closer look at ${subject}` : 'The idea in brief')
+            : ytLong
+              ? (subject ? `${subject}: Full Breakdown` : 'Full Breakdown')
+              : (subject || 'What stands out?'),
           caption: shorts
             ? `The key points${subject ? ` about ${subject}` : ''}, explained in one short video.`
-            : `What caught your attention${subject ? ` about ${subject}` : ''}?`,
-          hashtags: normalizeHashtags([...(shorts ? ['Shorts'] : []), ...tags, ...topicTags, 'Explained', 'LearnSomethingNew', 'QuickTake'], 5),
+            : ytLong
+              ? `A complete walkthrough${subject ? ` of ${subject}` : ''}, with key takeaways and examples.`
+              : `What caught your attention${subject ? ` about ${subject}` : ''}?`,
+          hashtags: normalizeHashtags([...(shorts ? ['Shorts'] : []), ...tags, ...topicTags, 'Explained', 'LearnSomethingNew', ...(ytLong ? ['DeepDive'] : ['QuickTake'])], 5),
         };
       }
       const sentences = [...new Set(pack.rawMeta.caption.split(/(?<=[。！？!?])|\n/).map(s => s.trim()).filter(Boolean))];
@@ -540,6 +574,16 @@ export class PlatformSpecValidator {
         title: baseTitle.slice(0, 25),
         caption: `${baseCaption}${hintNote}\n\n喜欢这期视频的话别忘了三连支持一下！`.slice(0, 2000),
         hashtags: normalizeHashtags([...baseTags, '日常vlog', 'AI创作'], 8),
+      };
+    }
+
+    if (platform === 'youtube') {
+      const cleanTitle = (baseTitle || 'Full Breakdown').replace(/[<>]/g, '').slice(0, 100);
+      const enCaption = `${baseCaption || cleanTitle}${hintNote}\n\nSubscribe for more deep dives!`.slice(0, 5000);
+      return {
+        title: cleanTitle,
+        caption: enCaption,
+        hashtags: normalizeHashtags(baseTags.filter((t) => t.toLowerCase() !== 'shorts'), 6),
       };
     }
 

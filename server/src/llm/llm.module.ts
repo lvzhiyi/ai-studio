@@ -1,3 +1,4 @@
+import { Antigravity } from './antigravity';
 import {ChatGPT} from './chatgpt';
 import { Module } from '@nestjs/common';
 import { CostCoreModule } from '../cost/cost-core.module';
@@ -10,7 +11,7 @@ import { ModelMediaController } from './model-media.controller';
 @Module({
   imports: [CostCoreModule],
   controllers: [ModelsController, ModelMediaController],
-  providers: [ChatGPT, LlmService, ModelSettings],
+  providers: [Antigravity, ChatGPT, LlmService, ModelSettings],
   exports: [LlmService, ModelSettings, CostCoreModule],
 })
 export class LlmModule {}

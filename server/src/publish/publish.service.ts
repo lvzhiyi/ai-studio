@@ -6,11 +6,13 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
+import { Readable } from 'node:stream';
+import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { StudioEngineAdapter, type EngineMediaProbe, type EnginePreviewJob, type EngineSpecCheckResult } from '../agent/studio-engine.adapter';
 import { BudgetExceededException } from '../cost/cost.types';
 import { DanceCloneStore } from '../dance/dance-clone.store';
 import { ExplainerStore } from '../explainer/explainer.store';
-import { assertEditable, initialCover, renderPublishCover, selectedCover, sourceText } from './explainer-publish';
+import { assertEditable, defaultExplainerPlatforms, initialCover, renderPublishCover, selectedCover, sourceText } from './explainer-publish';
 import { LlmService, UpstreamError } from '../llm/llm.service';
 import { VlogStore } from '../vlog/vlog.store';
 import {
@@ -65,6 +67,19 @@ export class PublishService {
     return this.validator.listSpecs();
   }
 
+  async listCoverAvatars() {
+    try {
+      return await this.engine.listCoverAvatars();
+    } catch {
+      return [];
+    }
+  }
+
+  async getCoverAvatar(presetId: string) {
+    if (!/^[a-z0-9_]{1,32}$/.test(presetId)) throw new BadRequestException('无效的虚拟人头像预设');
+    return this.engine.getCoverAvatar(presetId);
+  }
+
   listPacks(
     owner: string,
     filter?: { sourceKind?: string; platform?: string; status?: string; q?: string },
@@ -90,7 +105,17 @@ export class PublishService {
   }
 
   async getPack(owner: string, id: string): Promise<PublishPack> {
-    const pack = this.store.get(owner, id);
+    let pack = this.store.get(owner, id);
+    if (pack.explainer && !pack.masterAssets.some((a) => a.role === 'master_video')) {
+      try {
+        const project = this.explainers.get(owner, pack.source.projectId);
+        if (project.previewAsset) {
+          pack = await this.attachExplainerPreviewVideo(owner, pack, project.id, project.previewAsset);
+        }
+      } catch {
+        // 原口播项目已被删除或读取失败时，保留现有发布包，不阻塞打开
+      }
+    }
     return this.syncTranscodeJobs(owner, pack);
   }
 
@@ -199,6 +224,12 @@ export class PublishService {
     }
     if (patch.hashtags !== undefined) {
       variant.hashtags = normalizeHashtags(patch.hashtags, 15);
+    }
+    if (patch.pinnedComment !== undefined) {
+      if (typeof patch.pinnedComment !== 'string' || patch.pinnedComment.length > 500) {
+        throw new BadRequestException('置顶评论格式不正确（最多 500 字符）');
+      }
+      variant.pinnedComment = patch.pinnedComment.replace(/\r\n/g, '\n').trim() || undefined;
     }
     if (patch.coverTitle !== undefined) {
       variant.coverTitle = typeof patch.coverTitle === 'string' ? patch.coverTitle.trim().slice(0, 60) : '';
@@ -349,7 +380,7 @@ export class PublishService {
     }
 
     const hint = typeof input.hint === 'string' ? input.hint.trim().slice(0, 200) : undefined;
-    let modelResult: Partial<Record<PublishPlatform, { title: string; caption: string; hashtags: string[] }>> | null = null;
+    let modelResult: Partial<Record<PublishPlatform, { title: string; caption: string; hashtags: string[]; pinnedComment?: string }>> | null = null;
 
     const messages = buildAdaptCopyMessages(pack, platforms, hint);
     const costCtx = {
@@ -393,6 +424,9 @@ export class PublishService {
       variant.title = normalized.title;
       variant.caption = normalized.caption;
       variant.hashtags = normalized.hashtags;
+      if (generated.pinnedComment?.trim()) {
+        variant.pinnedComment = generated.pinnedComment.trim().slice(0, 500);
+      }
       variant.updatedAt = now;
     }
 
@@ -435,7 +469,7 @@ export class PublishService {
 
     if (pack.explainer && kind !== 'video') {
       const ratio = input.ratio ?? variant.expectedCoverRatio;
-      const assetId = selectedCover(pack, ratio);
+      const assetId = selectedCover(pack, ratio, variant.platform);
       coverAsset = pack.masterAssets.find(a => a.id === assetId);
       if (!coverAsset || !spec.acceptedCoverRatios.includes(ratio) || input.coverTitle || input.coverSubtitle) {
         throw new BadRequestException('请先在封面设计中生成对应比例的口播封面');
@@ -615,12 +649,33 @@ export class PublishService {
       }
 
       let coverZipPath: string | undefined;
-      const resolvedCover = coverAsset ?? (filterPlatform ? masterCover : undefined);
-      if (resolvedCover) {
-        const ratioPart = (resolvedCover.ratio ?? variant.expectedCoverRatio).replace(':', 'x');
-        const dimsPart = resolvedCover.width && resolvedCover.height ? `_${resolvedCover.width}x${resolvedCover.height}` : '';
-        coverZipPath = `${prefix}/封面_${ratioPart}${dimsPart}.png`;
-        entries.push({ name: coverZipPath, data: streamFromEngine(resolvedCover.relPath) });
+      const coverZipPaths: string[] = [];
+      if (variant.platform === 'douyin' && pack.explainer) {
+        const horizId = selectedCover(pack, '4:3');
+        const vertId = selectedCover(pack, '3:4');
+        const horizAsset = horizId ? pack.masterAssets.find((a) => a.id === horizId) : undefined;
+        const vertAsset = vertId ? pack.masterAssets.find((a) => a.id === vertId) : undefined;
+        if (horizAsset) {
+          const p = `${prefix}/横封面_4x3_${horizAsset.width ?? 1200}x${horizAsset.height ?? 900}.png`;
+          entries.push({ name: p, data: streamFromEngine(horizAsset.relPath) });
+          coverZipPaths.push(p);
+        }
+        if (vertAsset) {
+          const p = `${prefix}/竖封面_3x4_${vertAsset.width ?? 1080}x${vertAsset.height ?? 1440}.png`;
+          entries.push({ name: p, data: streamFromEngine(vertAsset.relPath) });
+          coverZipPaths.push(p);
+          coverZipPath = p;
+        }
+      }
+      if (!coverZipPaths.length) {
+        const resolvedCover = coverAsset ?? (filterPlatform ? masterCover : undefined);
+        if (resolvedCover) {
+          const ratioPart = (resolvedCover.ratio ?? variant.expectedCoverRatio).replace(':', 'x');
+          const dimsPart = resolvedCover.width && resolvedCover.height ? `_${resolvedCover.width}x${resolvedCover.height}` : '';
+          coverZipPath = `${prefix}/封面_${ratioPart}${dimsPart}.png`;
+          entries.push({ name: coverZipPath, data: streamFromEngine(resolvedCover.relPath) });
+          coverZipPaths.push(coverZipPath);
+        }
       }
 
       let audioZipPath: string | undefined;
@@ -632,7 +687,7 @@ export class PublishService {
       const copyBody = [
         formatVariantCopyText(variant),
         videoZipPath ? `关联视频文件：${videoZipPath}` : '',
-        coverZipPath ? `关联封面文件：${coverZipPath}` : '',
+        coverZipPaths.length ? `关联封面文件：${coverZipPaths.join('、')}` : '',
       ].filter(Boolean).join('\n');
 
       entries.push({ name: copyFileName, data: copyBody });
@@ -644,6 +699,7 @@ export class PublishService {
         title: variant.title,
         caption: variant.caption,
         hashtags: variant.hashtags,
+        ...(variant.pinnedComment?.trim() && { pinnedComment: variant.pinnedComment.trim() }),
         formattedHashtags: formatPlatformHashtags(variant.platform, variant.hashtags),
         validation: variant.validation,
         files: {
@@ -689,24 +745,60 @@ export class PublishService {
     return this.store.save(owner, pack);
   }
 
-  private importFromExplainer(owner: string, input: CreatePublishPackRequest) {
+  private async attachExplainerPreviewVideo(owner: string, pack: PublishPack, projectId: string, previewAsset?: string): Promise<PublishPack> {
+    if (!previewAsset || !previewAsset.toLowerCase().endsWith('.mp4')) return pack;
+    if (pack.masterAssets.some((a) => a.role === 'master_video')) return pack;
+    if (pack.variants.some((v) => v.status === 'published_manual' || v.status === 'published_api')) return pack;
+    let videoId: string | undefined;
+    try {
+      const response = await this.engine.explainerMedia(owner, projectId, previewAsset, AbortSignal.timeout(15 * 60_000));
+      if (!response.ok || !response.body) return pack;
+      const contentLen = response.headers.get('content-length');
+      const length = contentLen && /^\d+$/.test(contentLen) ? Number(contentLen) : undefined;
+      const nodeStream = Readable.fromWeb(response.body as unknown as WebReadableStream<Uint8Array>);
+      videoId = randomUUID();
+      const probe = await this.engine.uploadPublishVideo(pack.id, videoId, nodeStream, length);
+      const path = `_publish/${pack.id}/${videoId}.mp4`;
+      if (probe.kind !== 'video' || probe.relPath !== path || !probe.width || !probe.height || !probe.durationSec) {
+        await this.discardUpload(pack.id, videoId);
+        return pack;
+      }
+      const asset = probeToAsset(probe, 'master_video', path, previewAsset);
+      pack.masterAssets = pack.masterAssets.filter((a) => a.role !== 'platform_video' && a.role !== 'master_video');
+      pack.masterAssets.push(asset);
+      for (const v of pack.variants) {
+        v.videoAssetId = asset.id;
+        delete v.lastError;
+      }
+      this.validator.recomputePackStatuses(pack);
+      return this.saveUnchanged(owner, pack);
+    } catch (err) {
+      if (videoId) await this.discardUpload(pack.id, videoId).catch(() => {});
+      this.logger.warn(`未能自动带入口播成片视频（${err instanceof Error ? err.message : 'unknown'}），保留为待手动上传`);
+      return pack;
+    }
+  }
+
+  private async importFromExplainer(owner: string, input: CreatePublishPackRequest): Promise<PublishPack> {
     const project = this.explainers.get(owner, input.projectId);
     const existing = this.store.list(owner).find(p => p.source.kind === 'explainer' &&
       p.source.projectId === project.id && p.status !== 'completed' && p.status !== 'partially_done');
     if (existing) {
       const missing = input.platforms?.filter(p => !existing.variants.some(v => v.platform === p));
-      return missing?.length ? this.addVariants(owner, existing.id, missing) : existing;
+      const pack = missing?.length ? await this.addVariants(owner, existing.id, missing) : existing;
+      return this.attachExplainerPreviewVideo(owner, pack, project.id, project.previewAsset);
     }
     const cover = initialCover(project);
-    return this.createAndValidatePack(owner, {
+    const pack = this.createAndValidatePack(owner, {
       source: { kind: 'explainer', projectId: project.id, sourceTitle: project.title, sourceUpdatedAt: project.updatedAt },
       title: input.title || project.title,
       masterAssets: [], language: 'zh',
       platforms: input.platforms?.length ? [...new Set(input.platforms.map(normalizePlatform))]
-        : ['channels_video', 'douyin', 'xiaohongshu', 'bilibili'],
+        : defaultExplainerPlatforms(project.aspectRatio),
       rawMeta: { ...sourceText(project), coverTitle: cover.coverTitle, coverSubtitle: cover.coverSubtitle },
       explainer: { cover, hasCoverSource: project.hasCoverSource },
     });
+    return this.attachExplainerPreviewVideo(owner, pack, project.id, project.previewAsset);
   }
 
   async syncSource(owner: string, id: string, updatedAt: unknown, refreshCover = false) {
@@ -731,7 +823,8 @@ export class PublishService {
       pack.rawMeta.coverTitle = state.cover.coverTitle;
       pack.rawMeta.coverSubtitle = state.cover.coverSubtitle;
     }
-    return this.saveUnchanged(owner, pack);
+    const saved = this.saveUnchanged(owner, pack);
+    return this.attachExplainerPreviewVideo(owner, saved, project.id, project.previewAsset);
   }
 
   async saveCover(owner: string, id: string, input: Record<string, unknown>) {
@@ -996,7 +1089,7 @@ export class PublishService {
     const masterCover = pack.masterAssets.find((a) => a.role === 'cover' && !a.relPath.startsWith('_publish/'));
     const masterAudio = pack.masterAssets.find((a) => a.role === 'audio');
     const matchingCover = pack.explainer
-      ? selectedCover(pack, spec.recommendedCoverRatio)
+      ? selectedCover(pack, spec.recommendedCoverRatio, platform)
       : masterCover && masterCover.ratio === spec.recommendedCoverRatio ? masterCover.id : undefined;
     const copy = this.validator.buildFallbackCopy(pack, platform);
 
@@ -1132,6 +1225,7 @@ function buildAdaptCopyMessages(
     xiaohongshu: '标题直指读者痛点，正文分段整理可收藏的步骤或要点。',
     kuaishou: '用日常说话的语气解释一个具体问题，结尾留一个有针对性的问题。',
     bilibili: '标题保留便于搜索的关键术语，简介交代背景、主要论点与适用范围。',
+    youtube: 'Write clear, searchable English for PC long-form video; summarize key sections in the description without forcing #Shorts.',
     youtube_shorts: 'Write natural English, lead with a specific takeaway and include Shorts among the tags.',
     tiktok: 'Use conversational English and a short curiosity hook followed by one concrete insight.',
   };
@@ -1150,7 +1244,8 @@ function buildAdaptCopyMessages(
         'You are a multi-platform short-video publishing editor.',
         'Return strictly valid JSON ONLY (no markdown fence, no explanation).',
         'Top-level keys must be the exact requested platform ids.',
-        'Each platform value must have: {"title": string, "caption": string, "hashtags": string[]}.',
+        'Each platform value must have: {"title": string, "caption": string, "hashtags": string[], "pinnedComment": string}.',
+        'pinnedComment is a short (<= 150 chars) engaging comment to pin under the post (e.g. a concrete question, quick summary, or resource note).',
         'Hashtags must NOT include leading # characters.',
         'Strictly obey character limits and platform language requirements.',
         ...(explainer ? [
@@ -1180,7 +1275,7 @@ function buildAdaptCopyMessages(
 function parseAdaptedCopyJson(
   raw: string,
   platforms: PublishPlatform[],
-): Partial<Record<PublishPlatform, { title: string; caption: string; hashtags: string[] }>> | null {
+): Partial<Record<PublishPlatform, { title: string; caption: string; hashtags: string[]; pinnedComment?: string }>> | null {
   const cleaned = raw.trim().replace(/^```(?:json)?\s*|\s*```$/gi, '').trim();
   const candidates = [cleaned];
   const first = cleaned.indexOf('{');
@@ -1194,7 +1289,7 @@ function parseAdaptedCopyJson(
       const parsed = JSON.parse(candidate) as unknown;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
       const obj = parsed as Record<string, unknown>;
-      const result: Partial<Record<PublishPlatform, { title: string; caption: string; hashtags: string[] }>> = {};
+      const result: Partial<Record<PublishPlatform, { title: string; caption: string; hashtags: string[]; pinnedComment?: string }>> = {};
       for (const platform of platforms) {
         const entry = obj[platform] ?? (platform === 'channels_video' ? obj['wechat_channels'] : undefined);
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
@@ -1202,8 +1297,9 @@ function parseAdaptedCopyJson(
         const title = typeof item.title === 'string' ? item.title.trim() : '';
         const caption = typeof item.caption === 'string' ? item.caption.trim() : '';
         const hashtags = normalizeHashtags(item.hashtags);
+        const pinnedComment = typeof item.pinnedComment === 'string' ? item.pinnedComment.trim().slice(0, 500) : '';
         if (title || caption) {
-          result[platform] = { title, caption, hashtags };
+          result[platform] = { title, caption, hashtags, ...(pinnedComment && { pinnedComment }) };
         }
       }
       if (Object.keys(result).length > 0) return result;

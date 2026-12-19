@@ -2,18 +2,22 @@ import { useRef, type ReactNode } from 'react';
 
 export function FilePickerButton({
   accept,
+  multiple,
   disabled,
   disabledReason,
   className = 'btn small',
   children,
   onFile,
+  onFiles,
 }: {
   accept: string;
+  multiple?: boolean;
   disabled?: boolean;
   disabledReason?: string;
   className?: string;
   children: ReactNode;
-  onFile: (file: File) => void;
+  onFile?: (file: File) => void;
+  onFiles?: (files: File[]) => void;
 }) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   return (
@@ -31,12 +35,15 @@ export function FilePickerButton({
         ref={inputRef}
         type="file"
         accept={accept}
+        multiple={multiple}
         hidden
         disabled={disabled}
         onChange={(e) => {
-          const file = e.target.files?.[0];
+          const files = Array.from(e.target.files ?? []);
           e.currentTarget.value = '';
-          if (file) onFile(file);
+          if (!files.length) return;
+          if (onFiles) onFiles(files);
+          else if (onFile) onFile(files[0]);
         }}
       />
     </>

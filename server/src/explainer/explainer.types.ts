@@ -22,10 +22,44 @@ export interface LiveTake extends LiveOptions {
 export interface LiveProduction {
   layout: LiveLayout;
   takes: Record<string, LiveTake>;
+  /** 项目级合成选项，原片和基础处理片不套用演播室。 */
+  studio?: boolean;
+  studioShots?: number;
   filmAsset?: string;
   filmDurationSec?: number;
 }
 export type PresentationStyle = 'classic' | 'guided';
+export type FlowLayout = 'auto' | 'presenter' | 'split' | 'pip' | 'demo' | 'left' | 'right';
+export interface FlowInterval {
+  mode: Exclude<FlowLayout, 'auto'>;
+  startSec: number;
+  endSec: number;
+}
+export interface FlowShotAlignment {
+  status: 'aligned' | 'warning';
+  sourceDurationSec: number;
+  targetDurationSec: number;
+  ratio: number;
+  speedFactor: number;
+  matchedCues: number;
+  totalCues: number;
+  offsetSec?: number;
+  message?: string;
+}
+export interface FlowShotClip {
+  shotId: string;
+  shotIndex: number;
+  beatStart: number;
+  beatEnd: number;
+  asset: string;
+  durationSec: number;
+  width?: number;
+  height?: number;
+  voiceFingerprint: string;
+  outdated?: boolean;
+  alignment?: FlowShotAlignment;
+  importedAt: string;
+}
 export interface SpeechBeat {
   text: string;
   tone: 'question' | 'explain' | 'action' | 'reaction' | 'emphasis' | 'closing';
@@ -53,7 +87,8 @@ export interface ExplainerCovers {
   candidates: Array<{
     template: ExplainerCoverTemplate;
     source: string;
-    assets: Record<'16:9' | '6:7' | '9:16' | '3:4', string>;
+    assets: Record<'16:9' | '6:7' | '9:16' | '3:4', string> & Partial<Record<'4:3', string>>;
+    assetsEn?: Record<'16:9' | '6:7' | '9:16' | '3:4', string> & Partial<Record<'4:3', string>>;
   }>;
 }
 
@@ -181,7 +216,16 @@ export interface SynthesizeVoiceResult {
   jobId?: string;
 }
 
+export interface ExplainerSubtitle {
+  startSec: number;
+  endSec: number;
+  en: string;
+  zh: string;
+}
+
 export interface ExplainerSegment {
+  /** 绑定当前录音的双语字幕，按段内相对秒计时。 */
+  subtitles?: ExplainerSubtitle[];
   speechBeats?: SpeechBeat[];
   /** 合成后的实际时间（段内秒），不含句后留白。 */
   speechCues?: SpeechCue[];
@@ -219,6 +263,8 @@ export interface ExplainerSegment {
   sourceAudioDurationSec?: number;
   brollAsset?: string;
   brollKind?: 'image' | 'video';
+  flowLayout?: FlowLayout;
+  flowClips?: FlowShotClip[];
 }
 
 export interface ExplainerSourceRef {
@@ -228,6 +274,8 @@ export interface ExplainerSourceRef {
 }
 
 export interface ExplainerPackClip {
+  audioSource?: 'flow' | 'recording' | 'mix';
+  flowTimeline?: FlowInterval[];
   speechCues?: SpeechCue[];
   index: number;
   segId: string;
@@ -261,6 +309,9 @@ export interface ExplainerPackClip {
 
 export interface ExplainerPackSummary {
   presentationStyle?: PresentationStyle;
+  flowStudio?: boolean;
+  longForm?: boolean;
+  presenterDurationSec?: number;
   previewAsset?: string;
   packDir: string;
   zipAsset: string;
@@ -309,10 +360,24 @@ export interface ChatCutSendResult {
 }
 
 export interface ExplainerProject {
+  /** 新建工程在 Flow 开启时启用长篇要求。旧工程和外部回填工程保留 undefined。 */
+  longForm?: boolean;
+  longFormIssue?: string;
+  /** 引擎从实际成片复核的动态出镜时长。 */
+  presenterDurationSec?: number;
+  /** 最新预览实际使用的版式和全片时间，不改变分镜的自动选择设置。 */
+  flowTimeline?: Array<FlowInterval & { segId: string }>;
+  /** 外部成片的原始交付记录，后续手工编辑不修改来源版本。 */
+  delivery?: { sourceKey: string; revision: string; durationSec: number; importedAt: string };
   /** 两套轨道独立保存，旧项目不迁移。 */
   productionMode?: 'live' | 'avatar';
   live?: LiveProduction;
   presentationStyle?: PresentationStyle;
+  flowStudio?: boolean;
+  /** 新项目使用固定音色时，出镜采用原片同期声，演示旁白使用已绑定的本地克隆。 */
+  flowNativeVoice?: boolean;
+  /** 绑定当时的参考音频及文本摘要，不随全局默认切换。 */
+  flowVoiceVersion?: string;
   previewAsset?: string;
   id: string;
   owner: string;
@@ -346,6 +411,8 @@ export interface ExplainerProject {
   chatcutProjectId?: string;
   chatcutSyncedAt?: string;
   lastPackExportedAt?: string;
+  /** 归档后从工坊列表隐藏，仍可按 ID 访问项目和关联素材。 */
+  archivedAt?: string;
   createdAt: string;
   updatedAt: string;
 }

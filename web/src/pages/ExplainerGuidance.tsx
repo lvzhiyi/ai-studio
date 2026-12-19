@@ -1,20 +1,38 @@
 import { useState } from 'react';
 import { Field } from '../components/ui';
 import { FilePickerButton } from '../components/FilePickerButton';
-import type { ExplainerAspectRatio, ExplainerSegment, PresentationStyle } from '../explainer-api';
-import { flowShots, matchesNarration } from '../explainer-flow';
+import type { ExplainerAspectRatio, ExplainerSegment, FlowLayout, PresentationStyle } from '../explainer-api';
+import { FLOW_LAYOUT_KEYS, FLOW_LAYOUT_LABELS, flowShots, matchesNarration } from '../explainer-flow';
 import { TONE_LABELS } from '../explainer-production';
 
-export function PresentationField({ value, disabled, onChange }: {
+export function PresentationField({ value, disabled, hint, onChange }: {
   value?: PresentationStyle;
   disabled: boolean;
+  hint?: string;
   onChange: (style: PresentationStyle) => void;
 }) {
   return (
-    <Field label="讲解节奏" size="sm">
+    <Field label="讲解节奏" size="sm" hint={hint}>
       <select disabled={disabled} value={value ?? 'classic'} onChange={e => onChange(e.target.value as PresentationStyle)}>
         <option value="guided">边操作边讲解</option>
         <option value="classic">经典连贯口播</option>
+      </select>
+    </Field>
+  );
+}
+
+export function FlowLayoutField({ value, disabled, hint, onChange }: {
+  value?: FlowLayout;
+  disabled?: boolean;
+  hint?: string;
+  onChange: (layout: FlowLayout) => void;
+}) {
+  return (
+    <Field label="画面切换" size="sm" hint={hint}>
+      <select disabled={disabled} value={value ?? 'auto'} onChange={e => onChange(e.target.value as FlowLayout)}>
+        {FLOW_LAYOUT_KEYS.map((key) => (
+          <option key={key} value={key}>{FLOW_LAYOUT_LABELS[key]}</option>
+        ))}
       </select>
     </Field>
   );

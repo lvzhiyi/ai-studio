@@ -1,3 +1,4 @@
+import { Antigravity } from './antigravity';
 import {ChatGPT} from './chatgpt';
 import { BadGatewayException, HttpException, Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -39,6 +40,7 @@ export class LlmService {
     @Optional() private readonly models?: ModelSettings,
     @Optional() private readonly cost?: CostService,
     @Optional() private readonly plans?:ChatGPT,
+    @Optional() private readonly antigravity?: Antigravity,
   ) {}
 
   streamStoryboard(input: StoryboardInput, signal: AbortSignal, owner = 'local', costContext?: LlmCostContext): AsyncGenerator<string> {
@@ -125,6 +127,11 @@ export class LlmService {
     if(resolved.provider==='chatgpt'){
       if(!this.plans || !resolved.apiKey)throw new UpstreamError(503);
       yield* this.plans.stream(resolved.apiKey,resolved.model,messages,signal);
+      return;
+    }
+    if (resolved.provider === 'antigravity') {
+      if (!this.antigravity) throw new UpstreamError(503);
+      yield* this.antigravity.stream(resolved.model, messages, signal);
       return;
     }
     if (!resolved.isLocal && this.cost) {

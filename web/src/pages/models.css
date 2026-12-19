@@ -35,7 +35,7 @@
 .mh-badge { color: #a5caff; background: #29384b; padding: 3px 10px; border-radius: 6px; font-size: 12px; white-space: nowrap; justify-self: end; }
 .mh-badge.is-local { background: #203d31; color: #8cdbb1; }
 .mh-badge.is-plan { background: #39314f; color: #d4bcff; }
-.mh-quick { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.mh-quick { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
 .mh-quick .card { display: flex; flex-direction: column; padding: 20px 22px; }
 .mh-quick p, .mh-form > p { color: var(--text-secondary); margin: 8px 0 18px; }
 .mh-quick .mh-actions { margin-top: auto; }

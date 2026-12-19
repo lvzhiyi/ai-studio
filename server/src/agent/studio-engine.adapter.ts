@@ -1,6 +1,7 @@
 import { BadGatewayException, BadRequestException, ConflictException, Injectable, Logger, NotFoundException, Optional, PayloadTooLargeException } from '@nestjs/common';
 import { ModelSettings, type GrantContext } from '../llm/model-settings';
 import { ConfigService } from '@nestjs/config';
+import { createHash } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import type {
@@ -14,6 +15,9 @@ import type {
   ExplainerGraphLayout,
   ExplainerGraphNode,
   ExplainerPackSummary,
+  ExplainerSubtitle,
+  FlowLayout,
+  FlowShotAlignment,
   PresentationStyle,
   SpeechBeat,
   SpeechCue,
@@ -36,11 +40,23 @@ import {
 
 interface ExplainerPackPayload {
   presentationStyle?: PresentationStyle;
+  flowStudio?: boolean;
+  longForm?: boolean;
+  flowNativeVoice?: boolean;
+  preserveMix?: boolean;
   title: string;
   topic: string;
   coverTitle: string;
   coverSubtitle: string;
+  coverTitleEn?: string;
+  coverSubtitleEn?: string;
+  highlightEn?: string;
+  brandName?: string;
+  brandNameEn?: string;
+  avatarPreset?: string;
+  textStyle?: { font?: string; fontScale?: number; textColor?: string; accentColor?: string };
   coverDesign?: ExplainerCoverDesign;
+  publishAvatarUploadId?: string;
   personalTake?: string;
   sourceUrls?: Array<{ title: string; url: string; platform: string }>;
   trimSilence: boolean;
@@ -56,8 +72,19 @@ interface ExplainerPackPayload {
     visualType: string;
     localPausesShortened?: boolean;
     speechCues?: SpeechCue[];
+    subtitles?: ExplainerSubtitle[];
     recordingAsset?: string | null;
     brollAsset?: string | null;
+    flowLayout?: FlowLayout;
+    flowClips?: Array<{
+      shotId: string;
+      shotIndex: number;
+      beatStart: number;
+      beatEnd: number;
+      asset: string;
+      targetStartSec: number;
+      targetEndSec: number;
+    }>;
     chapterId?: string;
     pipCamera?: boolean;
     callout?: string;
@@ -155,6 +182,37 @@ export class StudioEngineAdapter implements EngineAdapter {
       return rows;
     } catch {
       throw new BadGatewayException('场景资产库返回格式不正确');
+    }
+  }
+
+  /** 仅查本机可用克隆。固定实际参考音频和文本，避免同 ID、同一秒替换素材时误用新版本。 */
+  async localFlowCloneVersion(voiceId: string): Promise<string | null> {
+    if (!/^[0-9a-f]{32}$/.test(voiceId)) return null;
+    const signal = AbortSignal.timeout(10_000);
+    try {
+      const result = await this.send('GET', '/api/assets/local/voices', signal);
+      const rows: unknown = result.ok ? JSON.parse(result.text) : null;
+      if (!Array.isArray(rows)) throw new Error();
+      const row = rows.find(v => v?.id === voiceId);
+      const path = `/files/_assets/local/voices/${voiceId}/ref.wav`;
+      if (row?.mode !== 'clone' || typeof row.ref_text !== 'string' || !row.ref_text.trim() ||
+          typeof row.ref_audio !== 'string' || row.ref_audio.split('?')[0] !== path) return null;
+
+      // 不直接请求资产返回的 URL，只读取由本机作用域和已校验的音色 ID 构造的路径。
+      const response = await fetch(`${this.baseUrl}${path}`, { signal, redirect: 'error' });
+      if (response.status !== 200) {
+        await response.body?.cancel();
+        if (response.status === 404) return null;
+        throw new Error();
+      }
+      const wav = Buffer.from(await response.arrayBuffer());
+      if (wav.length <= 44 || wav.toString('ascii', 0, 4) !== 'RIFF' || wav.toString('ascii', 8, 12) !== 'WAVE') {
+        return null;
+      }
+      const audioHex = createHash('sha256').update(wav).digest('hex');
+      return createHash('sha256').update(`${audioHex}\n${row.ref_text.trim()}`).digest('hex');
+    } catch {
+      throw new BadGatewayException('无法核验本机 Flow 克隆音色，请检查本机引擎后重试');
     }
   }
 
@@ -741,6 +799,72 @@ export class StudioEngineAdapter implements EngineAdapter {
     return { deleted: true };
   }
 
+  async uploadExplainerFlowShot(
+    scope: string,
+    id: string,
+    segId: string,
+    shotId: string,
+    timing: {
+      longForm?: boolean;
+      flowNativeVoice?: boolean;
+      voiceId?: string;
+      targetDurationSec: number;
+      cues: Array<{ startSec: number; endSec: number; tone?: SpeechBeat['tone'] }>;
+    },
+    body: Buffer,
+    mime: string,
+  ) {
+    const query = `timing=${encodeURIComponent(JSON.stringify(timing))}`;
+    const response = await fetch(
+      `${this.baseUrl}/api/explainer/${scope}/${encodeURIComponent(id)}/segments/${encodeURIComponent(segId)}/flow-shots/${encodeURIComponent(shotId)}?${query}`,
+      {
+        method: 'PUT',
+        signal: AbortSignal.timeout(180_000),
+        redirect: 'error',
+        headers: { 'content-type': mime },
+        body: new Uint8Array(body),
+      },
+    ).catch(() => { throw new BadGatewayException('Flow 短镜头对时服务暂不可用'); });
+    if (!response.ok) {
+      const failure = await response.json().catch(() => null) as { error?: string } | null;
+      if (response.status === 404 && !failure?.error) {
+        throw new BadGatewayException('执行引擎未加载 Flow 短镜头接口（HTTP 404），请重启本机 studio web 引擎后重试');
+      }
+      if (response.status === 409) throw new ConflictException(failure?.error || '口播项目正在处理，请稍后重试');
+      if (response.status === 413) throw new PayloadTooLargeException(failure?.error || 'Flow 短镜头视频不能超过 64 MB');
+      if (response.status >= 500) {
+        throw new BadGatewayException(failure?.error || `Flow 短镜头处理服务异常（HTTP ${response.status}）`);
+      }
+      throw new BadRequestException(failure?.error || `Flow 短镜头校验或转码失败（HTTP ${response.status}）`);
+    }
+    return response.json().catch(() => {
+      throw new BadGatewayException('Flow 短镜头返回格式不正确');
+    }) as Promise<{
+      asset: string;
+      durationSec: number;
+      width?: number;
+      height?: number;
+      alignment?: FlowShotAlignment;
+    }>;
+  }
+
+  async deleteExplainerFlowShot(
+    scope: string,
+    id: string,
+    segId: string,
+    shotId: string,
+    signal = AbortSignal.timeout(10_000),
+  ) {
+    const result = await this.send(
+      'DELETE',
+      `/api/explainer/${scope}/${encodeURIComponent(id)}/segments/${encodeURIComponent(segId)}/flow-shots/${encodeURIComponent(shotId)}`,
+      signal,
+    );
+    if (result.status === 409) throw new ConflictException('口播项目正在处理，请稍后重试');
+    if (!result.ok && result.status !== 404) this.fail('删除 Flow 短镜头', result);
+    return { deleted: true };
+  }
+
   async synthesizeExplainerSegmentLocalTts(
     scope: string,
     id: string,
@@ -748,6 +872,8 @@ export class StudioEngineAdapter implements EngineAdapter {
     payload: {
       narration: string;
       voiceId?: string;
+      requireClone?: boolean;
+      cloneVersion?: string;
       builtinVoice?: string;
       speechBeats?: SpeechBeat[];
     },
@@ -780,9 +906,9 @@ export class StudioEngineAdapter implements EngineAdapter {
   }
 
   private async uploadExplainerImage(
-    scope: string, id: string, slot: 'avatar-portrait' | 'cover-source', body: Buffer, mime: string,
+    scope: string, id: string, slot: 'avatar-portrait' | 'cover-source' | 'cover-avatar', body: Buffer, mime: string,
   ) {
-    const label = slot === 'cover-source' ? '封面底图' : '分身人像';
+    const label = slot === 'cover-source' ? '封面底图' : slot === 'cover-avatar' ? '封面头像' : '分身人像';
     const response = await fetch(
       `${this.baseUrl}/api/explainer/${scope}/${encodeURIComponent(id)}/${slot}`,
       {
@@ -815,6 +941,14 @@ export class StudioEngineAdapter implements EngineAdapter {
     const saved = await this.uploadExplainerImage(scope, id, 'cover-source', body, mime);
     if (!saved || typeof saved !== 'object' || !('asset' in saved) || saved.asset !== 'cover_source.png') {
       throw new BadGatewayException('封面底图返回格式不正确');
+    }
+    return { asset: saved.asset } as const;
+  }
+
+  async uploadExplainerCoverAvatar(scope: string, id: string, body: Buffer, mime: string) {
+    const saved = await this.uploadExplainerImage(scope, id, 'cover-avatar', body, mime);
+    if (!saved || typeof saved !== 'object' || !('asset' in saved) || saved.asset !== 'cover_avatar.png') {
+      throw new BadGatewayException('封面头像返回格式不正确');
     }
     return { asset: saved.asset } as const;
   }
@@ -1079,9 +1213,10 @@ export class StudioEngineAdapter implements EngineAdapter {
     return this.liveOperation<Omit<LiveTake, keyof LiveOptions | 'sourceAsset'>>(scope, id, 'process', data);
   }
 
-  renderLiveFilm(scope: string, id: string, aspectRatio: ExplainerAspectRatio, takes: LiveTake[]) {
-    return this.liveOperation<{ filmAsset: string; filmDurationSec: number }>(scope, id, 'render', {
-      aspectRatio, takes: takes.map(({ asset, cues, matches }) => ({ asset, cues, matches })),
+  renderLiveFilm(scope: string, id: string, aspectRatio: ExplainerAspectRatio, takes: LiveTake[], studio = false) {
+    return this.liveOperation<{ filmAsset: string; filmDurationSec: number; studio?: boolean; studioShots?: number }>(scope, id, 'render', {
+      aspectRatio, ...(studio && { studio: true }),
+      takes: takes.map(({ asset, cues, matches }) => ({ asset, cues, matches })),
     });
   }
 
@@ -1107,6 +1242,24 @@ export class StudioEngineAdapter implements EngineAdapter {
       frames?: number;
       elapsedSec?: number;
     }>(result.text, '本地数字分身生成返回格式不正确');
+  }
+
+  async listCoverAvatars(signal = AbortSignal.timeout(5_000)): Promise<Array<{ id: string; label: string }>> {
+    const result = await this.send('GET', '/api/explainer/cover-avatars', signal);
+    if (!result.ok) return [];
+    const data = this.parseJson<{ items?: Array<{ id: string; label: string }> }>(result.text, '头像预设格式不正确');
+    return Array.isArray(data?.items) ? data.items : [];
+  }
+
+  async getCoverAvatar(presetId: string, signal = AbortSignal.timeout(5_000)) {
+    const response = await fetch(
+      `${this.baseUrl}/api/explainer/cover-avatars/${encodeURIComponent(presetId)}`,
+      { signal, redirect: 'error' },
+    ).catch(() => { throw new BadGatewayException('执行引擎暂不可用'); });
+    if (response.ok) return response;
+    await response.body?.cancel();
+    if (response.status === 404) throw new NotFoundException('未找到虚拟人头像预设');
+    throw new BadGatewayException('读取虚拟人头像预设失败');
   }
 
   async explainerMedia(scope: string, id: string, asset: string, signal: AbortSignal, range?: string) {

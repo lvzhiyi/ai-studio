@@ -4,7 +4,8 @@ import { FilePickerButton } from '../components/FilePickerButton';
 import { ErrorBox, Field, Loading } from '../components/ui';
 import type { CoverRatio, CoverTemplate, ExplainerProject, ExplainerThemeAccent } from '../explainer-api';
 import {
-  coverSettings, coverSources, prepareCover, switchCoverSource, THEME_ACCENTS, type CoverDraft,
+  coverSettings, coverSources, prepareCover, resolveHighlight, switchCoverSource, THEME_ACCENTS,
+  type CoverDraft, type CoverFontStyle,
 } from '../explainer-cover';
 import { publishApi, type PublishPack } from '../publish-api';
 import './explainer.css';
@@ -14,7 +15,7 @@ const templateNames: Record<CoverTemplate, string> = {
   product: '产品实测',
   metric: '数字大字',
 };
-const ratios: CoverRatio[] = ['16:9', '6:7', '9:16', '3:4'];
+const ratios: CoverRatio[] = ['16:9', '6:7', '9:16'];
 
 interface CoverProps {
   pack: PublishPack;
@@ -31,10 +32,12 @@ export function PublishCover(props: CoverProps) {
 
 function CoverEditor({ pack, project, busy, onBusyChange, onDirtyChange, onPack }: CoverProps) {
   const [edits, setEdits] = useState<CoverDraft>();
-  const [saving, setSaving] = useState<'save' | 'upload'>();
+  const [saving, setSaving] = useState<'save' | 'upload' | 'avatar'>();
+  const [avatarPresets, setAvatarPresets] = useState<Array<{ id: string; label: string }>>([]);
   const [error, setError] = useState('');
   const [preview, setPreview] = useState<{ title: string; url: string }>();
   const [ratio, setRatio] = useState<CoverRatio>(project.aspectRatio === '16:9' ? '16:9' : '6:7');
+  const [coverLang, setCoverLang] = useState<'zh' | 'en'>('zh');
   const initialAttempt = useRef(false);
   const mounted = useRef(true);
   const draft = edits ?? pack.explainer?.cover ?? coverSettings(project);
@@ -44,10 +47,11 @@ function CoverEditor({ pack, project, busy, onBusyChange, onDirtyChange, onPack 
   const media = { ...project, hasCoverSource: pack.explainer?.hasCoverSource || project.hasCoverSource };
   const sources = coverSources(media);
   const missingSource = !sources.some(item => item.value === design.source);
-  const invalidHighlight = !(draft.coverTitle.trim() || project.title).includes(design.highlight.trim());
+  const invalidHighlight = Boolean(design.highlight.trim()) && !resolveHighlight(draft.coverTitle.trim() || project.title, design.highlight);
   const disabled = busy || Boolean(saving);
   const selected = covers?.candidates.find(item => item.template === design.template);
-  const asset = selected?.assets[ratio];
+  const pickAsset = (cand: typeof selected) => (coverLang === 'en' ? cand?.assetsEn?.[ratio] : cand?.assets[ratio]);
+  const asset = pickAsset(selected);
   const url = (assetId: string) => publishApi.assetUrl(pack.id, assetId);
   const sourceName = (source: string) => sources.find(item => item.value === source)?.label ?? '自动图形';
   const previewReady = asset && !dirty && !saving;
@@ -64,19 +68,20 @@ function CoverEditor({ pack, project, busy, onBusyChange, onDirtyChange, onPack 
     onDirtyChange(false);
   }
 
-  async function onSave(next: CoverDraft, file?: File, lockOnly = false) {
+  async function onSave(next: CoverDraft, file?: File, lockOnly = false, avatarFile?: File) {
     if (disabled) return;
-    if (file && (!file.size || file.size > 10 * 1024 * 1024 || !['image/png', 'image/jpeg', 'image/webp'].includes(file.type))) {
+    const upload = avatarFile ?? file;
+    if (upload && (!upload.size || upload.size > 10 * 1024 * 1024 || !['image/png', 'image/jpeg', 'image/webp'].includes(upload.type))) {
       setError('请选择不超过 10 MB 的 PNG、JPEG 或 WebP 图片。');
       return;
     }
     setError('');
-    setSaving(file ? 'upload' : 'save');
+    setSaving(avatarFile ? 'avatar' : file ? 'upload' : 'save');
     onBusyChange(true);
     try {
       // 旧段落可能已被删除。只切换锁定时保留已渲染的封面和来源，不隐式切换底图。
       const fields = lockOnly ? next : prepareCover(media, next, Boolean(file));
-      const updated = await publishApi.saveCover(pack.id, fields, pack.updatedAt, file);
+      const updated = await publishApi.saveCover(pack.id, fields, pack.updatedAt, file, avatarFile);
       if (!mounted.current) return;
       onPack(updated);
       discardChanges();
@@ -92,6 +97,9 @@ function CoverEditor({ pack, project, busy, onBusyChange, onDirtyChange, onPack 
 
   useEffect(() => {
     mounted.current = true;
+    publishApi.coverAvatars()
+      .then(res => { if (mounted.current) setAvatarPresets(res.items ?? []); })
+      .catch(() => {});
     return () => { mounted.current = false; };
   }, []);
 
@@ -120,13 +128,25 @@ function CoverEditor({ pack, project, busy, onBusyChange, onDirtyChange, onPack 
       <div className="cover-workspace">
         <div className="stack cover-preview">
           <div className="row wrap cover-bar">
-            <div className="tabs" role="group" aria-label="预览比例">
-              {ratios.map(value => (
-                <button key={value} type="button" className={`tab${ratio === value ? ' on' : ''}`}
-                  aria-pressed={ratio === value} onClick={() => setRatio(value)}>
-                  {value}
+            <div className="row wrap" style={{ gap: 8 }}>
+              <div className="tabs" role="group" aria-label="预览比例">
+                {ratios.map(value => (
+                  <button key={value} type="button" className={`tab${ratio === value ? ' on' : ''}`}
+                    aria-pressed={ratio === value} onClick={() => setRatio(value)}>
+                    {value}
+                  </button>
+                ))}
+              </div>
+              <div className="tabs" role="group" aria-label="封面语言">
+                <button type="button" className={`tab${coverLang === 'zh' ? ' on' : ''}`}
+                  aria-pressed={coverLang === 'zh'} onClick={() => setCoverLang('zh')}>
+                  中文
                 </button>
-              ))}
+                <button type="button" className={`tab${coverLang === 'en' ? ' on' : ''}`}
+                  aria-pressed={coverLang === 'en'} onClick={() => setCoverLang('en')}>
+                  EN (TT/YT)
+                </button>
+              </div>
             </div>
             <span className="muted small" role="status">
               {saving ? '保存中…' : dirty ? '预览尚未更新' : selected ? `导出使用「${templateNames[design.template]}」` : ''}
@@ -147,21 +167,28 @@ function CoverEditor({ pack, project, busy, onBusyChange, onDirtyChange, onPack 
           ) : (
             <div className="cover-options" role="group" aria-label="选择导出样式">
               {covers.candidates.map(candidate => {
-                const { template, source, assets } = candidate;
+                const { template, source } = candidate;
                 const chosen = template === design.template;
+                const assetId = pickAsset(candidate);
                 return (
                   <button type="button" key={template} className="cover-choice"
                     aria-pressed={chosen} disabled={disabled}
                     onClick={() => {
                       if (missingSource || (chosen && !dirty)) {
-                        setPreview({ title: `${templateNames[template]} · ${ratio}`, url: url(assets[ratio]) });
+                        if (assetId) setPreview({ title: `${templateNames[template]} · ${ratio}${coverLang === 'en' ? ' · EN' : ''}`, url: url(assetId) });
                       } else {
                         void onSave({ ...draft, coverDesign: { ...design, template } });
                       }
                     }}>
-                    <img alt={`${templateNames[template]} ${ratio} 封面`} src={url(assets[ratio])}
-                      style={{ aspectRatio: ratio.replace(':', '/') }}
-                      onError={() => setError('封面加载失败，请重新生成封面。')} />
+                    {assetId ? (
+                      <img alt={`${templateNames[template]} ${ratio} ${coverLang === 'en' ? 'EN ' : ''}封面`} src={url(assetId)}
+                        style={{ aspectRatio: ratio.replace(':', '/') }}
+                        onError={() => setError('封面加载失败，请重新生成封面。')} />
+                    ) : (
+                      <span className="muted small">
+                        {coverLang === 'en' ? '点「重新生成封面」自动生成 EN 封面' : `点击「重新生成封面」补齐 ${ratio}`}
+                      </span>
+                    )}
                     <span className="cover-name">{chosen && '✓ '}{templateNames[template]}</span>
                     <span className="muted small" title={sourceName(source)}>{sourceName(source)}</span>
                   </button>
@@ -183,16 +210,142 @@ function CoverEditor({ pack, project, busy, onBusyChange, onDirtyChange, onPack 
             ))}
           </div>
           <div className="row wrap cover-bar">
-            <span className="muted small">{missingSource ? '更换底图后可重新选择模板。' : '选择模板即保存，按各平台比例应用。'}</span>
+            <span className="muted small">{missingSource ? '更换底图后可重新选择模板。' : '选择模板即保存，按各平台比例应用（导出自动附带 4:3 / 3:4）。'}</span>
             {previewReady && (
               <div className="row wrap">
-                <button type="button" className="btn small" onClick={() => setPreview({ title: `${templateNames[design.template]} · ${ratio}`, url: url(asset) })}>
+                <button type="button" className="btn small" onClick={() => setPreview({ title: `${templateNames[design.template]} · ${ratio}${coverLang === 'en' ? ' · EN' : ''}`, url: url(asset) })}>
                   放大查看
                 </button>
                 <a className="btn small" href={publishApi.assetUrl(pack.id, asset, true)} download>下载 {ratio} PNG</a>
               </div>
             )}
           </div>
+          <fieldset disabled={disabled} className="cover-tools">
+            <div className="stack tight cover-tool-card">
+              <strong className="small">文字样式 · 字体 / 字号 / 颜色</strong>
+              <Field size="full" label="字体">
+                <select
+                  value={draft.textStyle?.font ?? 'default'}
+                  onChange={e => void onSave({
+                    ...draft,
+                    textStyle: { ...draft.textStyle, font: e.target.value as CoverFontStyle },
+                  })}
+                >
+                  <option value="default">默认黑体（Helvetica / 冬青黑）</option>
+                  <option value="impact">粗重标题（Impact）</option>
+                  <option value="serif">衬线体（Georgia / 宋体）</option>
+                  <option value="mono">等宽科技（Menlo）</option>
+                  <option value="rounded">圆润体（Rounded / 华文黑体）</option>
+                </select>
+              </Field>
+              <Field
+                size="full"
+                label="字体大小"
+                hint={`${Math.round((draft.textStyle?.fontScale ?? 1) * 100)}%`}
+              >
+                <input
+                  type="range"
+                  min={50}
+                  max={180}
+                  step={5}
+                  value={Math.round((draft.textStyle?.fontScale ?? 1) * 100)}
+                  onChange={e => onChange({
+                    ...draft,
+                    textStyle: { ...draft.textStyle, fontScale: Number(e.target.value) / 100 },
+                  })}
+                  onPointerUp={() => { if (dirty) void onSave(draft); }}
+                  onKeyUp={e => {
+                    if (dirty && (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End')) {
+                      void onSave(draft);
+                    }
+                  }}
+                />
+              </Field>
+              <div className="cover-color-row">
+                <Field size="full" label="文字颜色" hint={draft.textStyle?.textColor ?? '默认'}>
+                  <input
+                    type="color"
+                    value={draft.textStyle?.textColor ?? (design.template === 'metric' ? '#212c3a' : '#f9fafc')}
+                    onChange={e => onChange({
+                      ...draft,
+                      textStyle: { ...draft.textStyle, textColor: e.target.value },
+                    })}
+                  />
+                </Field>
+                <Field size="full" label="强调色" hint={draft.textStyle?.accentColor ?? '随主题'}>
+                  <input
+                    type="color"
+                    value={draft.textStyle?.accentColor ?? THEME_ACCENTS[draft.themeAccent].hex}
+                    onChange={e => onChange({
+                      ...draft,
+                      textStyle: { ...draft.textStyle, accentColor: e.target.value },
+                    })}
+                  />
+                </Field>
+              </div>
+              {dirty && (
+                <button
+                  type="button"
+                  className="btn primary small"
+                  onClick={() => void onSave(draft)}
+                >
+                  {saving === 'save' ? '生成中…' : '应用文字样式'}
+                </button>
+              )}
+              {draft.textStyle && (
+                <button
+                  type="button"
+                  className="btn ghost small"
+                  onClick={() => {
+                    const { textStyle: _old, ...rest } = draft;
+                    void onSave(rest);
+                  }}
+                >
+                  恢复默认文字样式
+                </button>
+              )}
+            </div>
+            <div className="stack tight cover-tool-card">
+              <div className="cover-source">
+                <Field size="full" label="虚拟人头像">
+                  <span className="muted small">
+                    {pack.explainer?.hasAvatarSource
+                      ? '已使用自定义头像覆盖'
+                      : draft.avatarPreset
+                        ? `当前：${avatarPresets.find(p => p.id === draft.avatarPreset)?.label ?? draft.avatarPreset}`
+                        : project.avatarImageAsset
+                          ? '复用项目分身定妆照'
+                          : '默认品牌头像'}
+                  </span>
+                </Field>
+                <FilePickerButton disabled={disabled} accept="image/png,image/jpeg,image/webp" className="btn small"
+                  onFile={file => onSave(draft, undefined, false, file)}>
+                  {saving === 'avatar' ? '上传中…' : pack.explainer?.hasAvatarSource ? '替换头像' : '上传头像'}
+                </FilePickerButton>
+              </div>
+              {avatarPresets.length > 0 && (
+                <div className="cover-avatar-presets" role="group" aria-label="选择虚拟人表情">
+                  {avatarPresets.map(preset => {
+                    const active = !pack.explainer?.hasAvatarSource && (draft.avatarPreset ?? 'default') === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className={`cover-avatar-preset${active ? ' active' : ''}`}
+                        aria-pressed={active}
+                        disabled={disabled}
+                        title={preset.label}
+                        onClick={() => void onSave({ ...draft, avatarPreset: preset.id })}
+                      >
+                        <img src={publishApi.coverAvatarUrl(preset.id)} alt={preset.label} loading="lazy" />
+                        <span>{preset.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </fieldset>
         </div>
 
         <fieldset disabled={disabled} className="stack tight cover-editor">
@@ -208,6 +361,31 @@ function CoverEditor({ pack, project, busy, onBusyChange, onDirtyChange, onPack 
           <Field size="full" label="副标题" hint={`${draft.coverSubtitle.length} / 40`}>
             <input maxLength={40} value={draft.coverSubtitle} placeholder="可选，补充结果或适用场景"
               onChange={e => onChange({ ...draft, coverSubtitle: e.target.value })} />
+          </Field>
+          <details className="cover-focus" open={Boolean(draft.coverTitleEn || coverLang === 'en')}>
+            <summary>英文封面（TikTok / YouTube）{draft.coverTitleEn ? ' · 已设置' : ' · 未设置'}</summary>
+            <div className="stack tight">
+              <Field size="full" label="英文主标题" hint={`${(draft.coverTitleEn ?? '').length} / 100`}>
+                <input maxLength={100} value={draft.coverTitleEn ?? ''} placeholder="e.g. 1.2MB 3D Engine vs Blender"
+                  onChange={e => onChange({ ...draft, coverTitleEn: e.target.value })} />
+              </Field>
+              <Field size="full" label="英文强调词" hint="留空自动选择">
+                <input maxLength={32} value={draft.highlightEn ?? ''} placeholder="e.g. 1.2MB"
+                  onChange={e => onChange({ ...draft, highlightEn: e.target.value })} />
+              </Field>
+              <Field size="full" label="英文品牌名" hint={`${(draft.brandNameEn ?? 'Kitemind Lab').length} / 30`}>
+                <input maxLength={30} value={draft.brandNameEn ?? 'Kitemind Lab'} placeholder="Kitemind Lab"
+                  onChange={e => onChange({ ...draft, brandNameEn: e.target.value })} />
+              </Field>
+              <Field size="full" label="英文副标题" hint={`${(draft.coverSubtitleEn ?? '').length} / 60`}>
+                <input maxLength={60} value={draft.coverSubtitleEn ?? ''} placeholder="Optional subtitle"
+                  onChange={e => onChange({ ...draft, coverSubtitleEn: e.target.value })} />
+              </Field>
+            </div>
+          </details>
+          <Field size="full" label="品牌名字" hint={`${(draft.brandName ?? '纸鸢实验室').length} / 20`}>
+            <input maxLength={20} value={draft.brandName ?? '纸鸢实验室'} placeholder="留空隐藏，例如：纸鸢实验室"
+              onChange={e => onChange({ ...draft, brandName: e.target.value })} />
           </Field>
           <div className="cover-source">
             <Field size="full" label="底图">

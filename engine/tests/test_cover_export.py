@@ -23,6 +23,10 @@ FORMATS = {
     "9:16": ("cover.png", (1080, 1920)),
     "3:4": ("cover_3_4.png", (1080, 1440)),
 }
+ALL_RATIOS = {
+    **FORMATS,
+    "4:3": ("cover_4_3.png", (1200, 900)),
+}
 
 
 class CoverExportTest(unittest.TestCase):
@@ -59,7 +63,7 @@ class CoverExportTest(unittest.TestCase):
         result = self._post("covers", payload)
         folder = config.ROOT / "output" / "_publish" / ident / "covers"
         images = [folder / name for item in result["candidates"] for name in item["assets"].values()]
-        self.assertEqual(len(images), 12)
+        self.assertEqual(len(images), 15)
         self.assertTrue(all(p.is_file() for p in images))
         self.assertFalse(any(cover.ASSET_RE.fullmatch(p.name) for p in self.work.iterdir()))
         original = images[0].read_bytes()
@@ -144,10 +148,10 @@ class CoverExportTest(unittest.TestCase):
         self.assertEqual(set(candidates), {"portrait", "product", "metric"})
         for item in candidates.values():
             self.assertEqual(item["source"], "text")
-            self.assertEqual(set(item["assets"]), set(FORMATS))
+            self.assertEqual(set(item["assets"]), set(ALL_RATIOS))
             for ratio, asset in item["assets"].items():
                 with Image.open(self.work / asset) as image:
-                    self.assertEqual(image.size, FORMATS[ratio][1])
+                    self.assertEqual(image.size, ALL_RATIOS[ratio][1])
         self.assertNotEqual((self.work / candidates["portrait"]["assets"]["9:16"]).read_bytes(), old)
 
         selected = {**updated, "coverDesign": {"template": "metric", "locked": True}}
@@ -159,7 +163,7 @@ class CoverExportTest(unittest.TestCase):
             manifest = json.loads(archive.read("manifest.json"))
             self.assertEqual(manifest["coverVersion"], preview["version"])
             self.assertEqual(manifest["coverTemplate"], "metric")
-            self.assertEqual({n for n in archive.namelist() if n.startswith("cover")}, {v[0] for v in FORMATS.values()})
+            self.assertEqual({n for n in archive.namelist() if n.startswith("cover")}, {v[0] for v in ALL_RATIOS.values()})
             for ratio, (name, _) in FORMATS.items():
                 asset = candidates["metric"]["assets"][ratio]
                 response = self.client.get(f"{self.url}/media/{asset}")
@@ -189,7 +193,7 @@ class CoverExportTest(unittest.TestCase):
         payload = {**self.legacy, "coverDesign": {"source": "upload"}}
         self._upload("red")
         # 此处只测缓存，缩小画布，降低多轮候选生成开销。
-        sizes = {key: (w // 4, h // 4) for key, (_, (w, h)) in FORMATS.items()}
+        sizes = {key: (w // 4, h // 4) for key, (_, (w, h)) in ALL_RATIOS.items()}
         with mock.patch.object(cover, "COVER_RATIOS", sizes):
             initial = self._post("covers", payload)
             with mock.patch.object(cover, "render", side_effect=AssertionError("相同输入不应重绘")):
@@ -202,5 +206,5 @@ class CoverExportTest(unittest.TestCase):
             self.assertNotEqual(changed["version"], replaced["version"])
             self.assertTrue(all(item["source"] == "text" for item in changed["candidates"]))
             self._post("covers", {**payload, "themeAccent": "cyan"})
-            self.assertLessEqual(sum(bool(cover.ASSET_RE.fullmatch(p.name)) for p in self.work.iterdir()), 3 * 12)
+            self.assertLessEqual(sum(bool(cover.ASSET_RE.fullmatch(p.name)) for p in self.work.iterdir()), 3 * 15)
             self.assertTrue((self.work / "cover_source.png").is_file())

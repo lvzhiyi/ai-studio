@@ -55,6 +55,11 @@ export function configureApp(app: NestExpressApplication): void {
     limit: '30mb',
     inflate: false,
   }));
+  app.use(/^\/api\/explainer\/[0-9a-f-]{36}\/segments\/[a-zA-Z0-9_-]{1,32}\/flow-shots\/[a-zA-Z0-9_-]{1,16}\/?$/, raw({
+    type: ['video/mp4', 'video/quicktime', 'video/webm', 'application/octet-stream'],
+    limit: '64mb',
+    inflate: false,
+  }));
   app.use('/internal/model-media', (req: Request, res: Response, next: NextFunction) => (
     req.path === '/motion-control' ? motionJson : req.path === '/video' ? videoJson : req.path === '/image' ? imageJson : mediaJson
   )(req, res, next));

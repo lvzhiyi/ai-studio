@@ -48,6 +48,24 @@ export class PublishController {
     return { items: this.publish.listSpecs() };
   }
 
+  @Get('cover-avatars')
+  async coverAvatars() {
+    return { items: await this.publish.listCoverAvatars() };
+  }
+
+  @Get('cover-avatars/:presetId')
+  async coverAvatar(@Param('presetId') presetId: string, @Res() res: Response) {
+    const upstream = await this.publish.getCoverAvatar(presetId);
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    if (!upstream.body) {
+      res.status(204).end();
+      return;
+    }
+    const stream = Readable.fromWeb(upstream.body as unknown as Parameters<typeof Readable.fromWeb>[0]);
+    await pipeline(stream, res);
+  }
+
   @Get('packs')
   listPacks(
     @Req() req: StudioRequest,

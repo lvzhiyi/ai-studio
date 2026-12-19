@@ -11,6 +11,7 @@ export const providers = {
   openai: { kind: 'text', label: 'OpenAI', url: 'https://api.openai.com/v1', model: 'gpt-4.1-mini' },
   gemini: { kind: 'text', label: 'Google Gemini · API 独立计费', url: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-3.8-flash' },
   chatgpt: { kind: 'text', label: 'ChatGPT 订阅', url: 'https://api.openai.com/v1', model: '' },
+  antigravity: { kind: 'text', label: 'Antigravity CLI（本机）', url: 'local://antigravity', model: 'default' },
   openaiCompatible: { kind: 'text', label: '自定义 · OpenAI 兼容', url: '', model: '' },
   deepseek: { kind: 'text', label: 'DeepSeek', url: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
   qwen: { kind: 'text', label: '通义千问', url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
@@ -122,12 +123,17 @@ export class ModelSettings {
 
   view(owner: string) {
     const { profiles, active } = this.state(owner);
-    const available = profiles.filter((profile): profile is Profile & { provider: Provider } => isProvider(profile.provider) && (profile.provider !== 'chatgpt' || !managedMode()));
+    const available = profiles.filter(
+      (profile): profile is Profile & { provider: Provider } =>
+        isProvider(profile.provider)
+        && ((profile.provider !== 'chatgpt' && profile.provider !== 'antigravity') || !managedMode()),
+    );
     return {
       active: Object.fromEntries(kinds.flatMap(kind => available.some(profile => profile.id === active[kind] && providers[profile.provider].kind === kind)
         ? [[kind, active[kind]]] : [])) as State['active'],
       allowChatGPT: !managedMode(),
-      providers: Object.entries(providers).filter(([key])=>key!=='chatgpt').map(([id, item]) => ({
+      allowAntigravity: !managedMode(),
+      providers: Object.entries(providers).filter(([key]) => key !== 'chatgpt' && key !== 'antigravity').map(([id, item]) => ({
         id,
         kind: item.kind,
         label: item.label,
@@ -159,7 +165,7 @@ export class ModelSettings {
   add(owner: string, body: unknown) {
     const fields = body as Partial<Record<'name' | 'provider' | 'model' | 'apiKey' | 'baseUrl' | 'appId' | 'speakerId' | 'speedRatio', unknown>> | null;
     const provider = fields?.provider as Provider;
-    if (provider === 'chatgpt' || typeof provider !== 'string' || !Object.hasOwn(providers, provider)) throw new BadRequestException('请选择支持的服务商');
+    if (provider === 'chatgpt' || provider === 'antigravity' || typeof provider !== 'string' || !Object.hasOwn(providers, provider)) throw new BadRequestException('请选择支持的服务商');
     const preset = providers[provider];
     const name = typeof fields?.name === 'string' ? fields.name.trim() : '';
     const model = (preset.kind === 'video' || preset.url === 'https://queue.fal.run')
@@ -226,7 +232,7 @@ export class ModelSettings {
     const state = this.state(owner);
     if (id === 'local') delete state.active[kind as ModelKind];
     else {
-      if (!state.profiles.some((p) => p.id === id && !p.signedOut && (p.provider !== 'chatgpt' || !managedMode()) && isProvider(p.provider) && providers[p.provider].kind === kind)) throw new NotFoundException('找不到该模型');
+      if (!state.profiles.some((p) => p.id === id && !p.signedOut && ((p.provider !== 'chatgpt' && p.provider !== 'antigravity') || !managedMode()) && isProvider(p.provider) && providers[p.provider].kind === kind)) throw new NotFoundException('找不到该模型');
       state.active[kind as ModelKind] = id as string;
     }
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
@@ -241,7 +247,7 @@ export class ModelSettings {
     const state = this.state(owner);
     const profile = state.profiles.find((p) => p.id === id);
     if (!profile || !isProvider(profile.provider)) throw new NotFoundException('找不到该模型');
-    if (profile.provider === 'chatgpt') throw new BadRequestException('不支持编辑该模型配置');
+    if (profile.provider === 'chatgpt' || profile.provider === 'antigravity') throw new BadRequestException('不支持编辑该模型配置');
 
     const fields = body as Partial<Record<'name' | 'model' | 'speakerId' | 'speedRatio', unknown>>;
     if (fields.name !== undefined) {
@@ -300,7 +306,8 @@ export class ModelSettings {
       return undefined;
     }
     if (profile.provider==='chatgpt' && (managedMode() || profile.signedOut)) throw new BadRequestException('请在本机重新登录 ChatGPT');
-    const apiKey = profile.provider==='chatgpt' ? profile.id : this.open(owner,profile);
+    if (profile.provider === 'antigravity' && managedMode()) throw new BadRequestException('仅支持在本机使用 Antigravity');
+    const apiKey = profile.provider === 'chatgpt' ? profile.id : profile.provider === 'antigravity' ? '' : this.open(owner, profile);
     const preset = providers[profile.provider];
     const url = profile.provider === 'openaiCompatible' ? compatibleBaseUrl(profile.baseUrl) : preset.url;
     return {
@@ -363,6 +370,43 @@ export class ModelSettings {
       if(state.active.text===p.id) delete state.active.text;
     }
     this.save('local',state);
+  }
+
+  saveAntigravity(catalog?: Profile['catalog'], id?: string, slug?: string) {
+    const state = this.state('local');
+    if (managedMode()) throw new NotFoundException();
+    let p = id
+      ? state.profiles.find((item) => item.id === id && item.provider === 'antigravity')
+      : state.profiles.find((item) => item.provider === 'antigravity');
+    if (!p) {
+      if (id || !catalog?.length || state.profiles.length >= 30) {
+        throw new BadRequestException('请检查账号数量及可用模型');
+      }
+      p = {
+        id: randomUUID(),
+        name: 'Antigravity CLI（本机）',
+        provider: 'antigravity',
+        model: catalog[0].slug,
+        secret: '',
+      };
+      state.profiles.push(p);
+    }
+    if (catalog?.length) p.catalog = catalog;
+    if (slug) {
+      if (p.catalog?.length && !p.catalog.some((m) => m.slug === slug)) {
+        throw new BadRequestException('模型不可用');
+      }
+      p.model = slug;
+    } else if (catalog?.length && !catalog.some((m) => m.slug === p!.model)) {
+      p.model = catalog[0].slug;
+    }
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    this.save('local', state);
+    return p.id;
+  }
+
+  providerOf(owner: string, id: string): string | undefined {
+    return this.state(owner).profiles.find((item) => item.id === id)?.provider;
   }
 
   videoMaxDuration(owner: string): number | null {

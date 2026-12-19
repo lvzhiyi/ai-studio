@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import shutil
@@ -113,6 +114,25 @@ class ExplainerPipelineTest(unittest.TestCase):
                 self.assertTrue(res["hasVideo"])
                 self.assertGreaterEqual(res["durationSec"], 1.0)
 
+    def test_export_mixed_srt_keeps_explicit_rows_beyond_twentieth_segment(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "ROOT", Path(tmp)):
+            ident = str(uuid.uuid4())
+            work = explainer.folder("local", ident)
+            work.mkdir(parents=True)
+            segments = [{"id": f"s{i}", "narration": "自动分句测试。"} for i in range(1, 22)]
+            segments[-1].update(narration="Do not display this narration.", subtitles=[
+                {"startSec": 0.1, "endSec": 1.1, "zh": "最后一句。", "en": "Here's the final caption, intact."}
+            ])
+            self._make_wav(work / "seg_s1_rec.wav")
+            self._make_wav(work / "seg_s21_rec.wav")
+            pack = explainer.export_chatcut_pack("local", ident, {"segments": segments, "trimSilence": False})
+            self.assertEqual(pack["segmentCount"], 21)
+            srt = Path(pack["srtPath"]).read_text(encoding="utf-8")
+            self.assertEqual(srt.count("-->"), 2)
+            self.assertIn("自动分句测试", srt)
+            self.assertNotIn("Do not display", srt)
+            self.assertIn("2\n00:00:01,300 --> 00:00:02,300\n最后一句。\nHere's the final caption, intact.", srt)
+
     def test_export_chatcut_pack(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -197,6 +217,40 @@ class ExplainerPipelineTest(unittest.TestCase):
 
                 explainer.delete_segment_media("local", ident, "s2", "broll")
                 self.assertFalse((work / "seg_s2_broll.png").exists())
+
+    def test_local_clone_requires_matching_version_and_chooses_per_sentence_language(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "ROOT", Path(tmp)), \
+                mock.patch.object(explainer.tts, "Voice") as voice, mock.patch.object(explainer.A, "voice_snapshot") as snapshot:
+            ident = str(uuid.uuid4())
+            reference = Path(tmp) / "ref.wav"
+            self._make_wav(reference)
+            digest = hashlib.sha256(reference.read_bytes()).hexdigest()
+            version = hashlib.sha256(f"{digest}\nReference text.".encode()).hexdigest()
+            request = dict(narration="How does this work?", requireClone=True, voiceId="a" * 32, cloneVersion=version)
+            clone = dict(mode="clone", ref_path=reference, ref_text="Reference text.")
+
+            def render(payload):
+                return explainer.synthesize_segment_local_tts({"tts": {}}, "local", ident, "intro", payload)
+
+            with self.assertRaisesRegex(ValueError, "克隆音色"):
+                render({"narration": "Hello", "requireClone": True})
+            snapshot.return_value = {"mode": "builtin", "voice": "Serena"}
+            with self.assertRaisesRegex(ValueError, "克隆音色"):
+                render(request)
+            snapshot.return_value = {**clone, "ref_text": "Different text."}
+            with self.assertRaisesRegex(ValueError, "已变化"):
+                render(request)
+            snapshot.return_value = clone
+            with self.assertRaisesRegex(ValueError, "已变化"):
+                render({**request, "cloneVersion": "0" * 64})
+            voice.assert_not_called()
+
+            voice.return_value.say.side_effect = lambda text, out, **kw: shutil.copyfile(reference, out)
+            render(request)
+            self.assertEqual(voice.return_value.say.call_args.kwargs,
+                             dict(ref_audio=reference, ref_text="Reference text.", lang_code="english"))
+            render({**request, "narration": "GPT 能看懂表情吗？"})
+            self.assertEqual(voice.return_value.say.call_args.kwargs["lang_code"], "chinese")
 
     def test_synthesize_segment_local_tts_and_web_route(self):
         self.assertEqual(explainer.STATIC_MEDIA_ASSETS.get("cover_16_9.png"), "image/png")

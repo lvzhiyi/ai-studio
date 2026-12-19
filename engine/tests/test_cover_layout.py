@@ -32,11 +32,26 @@ class CoverLayoutTest(unittest.TestCase):
         self.assertEqual(emphasis("3D建模只要1.2MB", ""), "1.2MB")
         self.assertEqual(emphasis("3D建模只要1.2MB", "建模"), "建模")
         rows, _, _ = layout("1.2MB 3D建模引擎", "", 842, 745)
-        self.assertEqual(len(rows), 2)
-        self.assertGreater(rows[0][0].font.size, rows[1][0].font.size)
-        self.assertEqual(rows[1][0].text, "3D建模引擎")
+        all_runs = [run for row in rows for run in row]
+        latin_h = max(r.font.getbbox("H")[3] - r.font.getbbox("H")[1] for r in all_runs if r.text.isascii() and r.text.strip())
+        cjk_h = max(r.font.getbbox("国")[3] - r.font.getbbox("国")[1] for r in all_runs if not r.text.isascii())
+        # 非 metric 模板中英文字形光学高度差不超过 15%
+        self.assertLessEqual(abs(cjk_h - latin_h) / max(cjk_h, latin_h), 0.15)
         metric, _, _ = layout("下载只要1.2MB", "1.2MB", 900, 600, metric=True)
         self.assertGreater(metric[0][1].font.size, metric[0][0].font.size)
+
+    def test_font_scale_and_bilingual_optical_parity(self):
+        zh_title = "1.2 MB 的 3D 引擎？"
+        en_title = "Sculta vs Blender: 1.2 MB 3D Engine"
+        for title in (zh_title, en_title):
+            heights = [layout(title, "", 845, 767, font_scale=sc)[2] for sc in (0.6, 1.0, 1.4)]
+            self.assertLess(heights[0], heights[1])
+            self.assertLess(heights[1], heights[2])
+        zh_runs = [r for row in layout(zh_title, "", 845, 767, font_scale=1.0)[0] for r in row]
+        en_runs = [r for row in layout(en_title, "", 845, 767, font_scale=1.0)[0] for r in row]
+        zh_glyph = max(r.font.getbbox("国")[3] - r.font.getbbox("国")[1] for r in zh_runs if not r.text.isascii())
+        en_glyph = max(r.font.getbbox("H")[3] - r.font.getbbox("H")[1] for r in en_runs if r.text.isascii())
+        self.assertLessEqual(abs(zh_glyph - en_glyph) / max(zh_glyph, en_glyph), 0.15)
 
     def test_automatic_framing_avoids_copy_and_honors_focal_point(self):
         photo = Image.new("RGB", (1600, 900))

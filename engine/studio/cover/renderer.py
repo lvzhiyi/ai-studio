@@ -3,8 +3,11 @@ from __future__ import annotations
 
 from math import cos, pi, sin
 
+from pathlib import Path
+
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
+from .brand import paste_brand_badge
 from .selector import Source
 from .typography import draw_copy
 
@@ -119,29 +122,71 @@ def _inset(canvas, source, focal, area, accent, background, *, product):
     canvas.paste(detail, (x, y), mask)
 
 
+def _parse_hex_color(value: object) -> tuple[int, int, int] | None:
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if len(s) == 7 and s.startswith("#"):
+        try:
+            return int(s[1:3], 16), int(s[3:5], 16), int(s[5:7], 16)
+        except ValueError:
+            return None
+    return None
+
+
 def render(size: tuple[int, int], template: str, source: Source, title: str, subtitle: str,
-           highlight: str, accent: tuple[int, int, int], focal: tuple[float, float] | None) -> Image.Image:
+           highlight: str, accent: tuple[int, int, int], focal: tuple[float, float] | None, *,
+           brand_name: str = "", avatar: Image.Image | None = None,
+           logo_path: Path | None = None, text_style: dict | None = None) -> Image.Image:
     w, h = size
     wide, tall = w > h, h / w > 1.6
+    style = text_style if isinstance(text_style, dict) else {}
+    font_style = str(style.get("font") or "default")
+    try:
+        font_scale = max(0.5, min(1.8, float(style.get("fontScale") or 1.0)))
+    except (TypeError, ValueError):
+        font_scale = 1.0
     background, ink, emphasis = DARK, LIGHT, accent
     if template == "metric":
         background, ink, emphasis = accent, (33, 44, 58), (5, 8, 14)
+    ink = _parse_hex_color(style.get("textColor")) or ink
+    emphasis = _parse_hex_color(style.get("accentColor")) or emphasis
+    has_badge = bool(brand_name.strip() or (avatar is not None and template != "portrait"))
     canvas = Image.new("RGB", size, background)
     if template == "portrait":
-        bounds = (.06, .11, .50, .89) if wide else (.075, .54, .925, .87 if tall else .935)
+        bounds = (.06, .18 if has_badge else .11, .50, .89) if wide else (
+            .075, .56 if has_badge else .54, .925, .81 if tall else .935
+        )
         if source.image:
             _portrait(canvas, source, focal)
         else:
             area = (.51, .05, .975, .95) if wide else (.075, .025, .925, .515)
             _inset(canvas, source, focal, area, accent, background, product=False)
     elif template == "product":
-        bounds = (.055, .12, .46, .88) if wide else (.075, .075, .925, .425)
-        area = (.50, .08, .95, .92) if wide else (.065, .46, .935, .89 if tall else .94)
+        bounds = (.055, .19 if has_badge else .12, .46, .88) if wide else (
+            .075, .175 if (has_badge and tall) else (.16 if has_badge else .075), .925, .445
+        )
+        area = (.50, .08, .95, .92) if wide else (.065, .475, .935, .81 if tall else .94)
         _inset(canvas, source, focal, area, accent, background, product=True)
     else:
-        bounds = (.055, .10, .58, .90) if wide else (.07, .07, .93, .49)
-        area = (.62, .07, .96, .93) if wide else (.07, .525, .93, .90 if tall else .94)
+        bounds = (.055, .185 if has_badge else .10, .58, .90) if wide else (
+            .07, .175 if (has_badge and tall) else (.16 if has_badge else .07), .93, .50
+        )
+        area = (.62, .07, .96, .93) if wide else (.07, .53, .93, .81 if tall else .94)
         _inset(canvas, source, focal, area, emphasis, background, product=False)
+    if has_badge:
+        bx = round(w * (0.055 if wide else 0.065))
+        by = round(h * (0.115 if tall else 0.055))
+        bh = max(36, round(min(w, h) * (0.095 if wide else 0.088)))
+        paste_brand_badge(
+            canvas, bx, by, bh,
+            brand_name=brand_name,
+            # portrait 模板用图2作大主图，左上角仅放纯品牌标避免重复头像
+            avatar=None if template == "portrait" else avatar,
+            accent=accent,
+            dark_ink=template == "metric",
+            logo_path=logo_path,
+        )
     draw_copy(ImageDraw.Draw(canvas), _rect(size, bounds), title, subtitle, highlight, emphasis, ink,
-              metric=template == "metric")
+              metric=template == "metric", font_style=font_style, font_scale=font_scale)
     return canvas

@@ -3,6 +3,7 @@ import type { ExplainerProject, ExplainerSegment, LiveLayout, LiveOptions, LiveS
 export const WHOLE_SLOT = '__whole';
 export const LIVE_MAX_BYTES = 256 * 1024 * 1024;
 export const LIVE_MAX_SECONDS = 10 * 60;
+export const LIVE_TRIAL_SECONDS = 3;
 // 服务器先接收原片，再顺序完成转写处理和成片合成，两个阶段各可耗时 15 分钟。
 export const LIVE_PROCESS_TIMEOUT_MS = 40 * 60_000;
 export const LIVE_EFFECTS: Record<keyof LiveOptions, string> = {
@@ -22,6 +23,58 @@ export function pickRecorderMime(withVideo: boolean): string {
       ]
     : ['audio/webm;codecs=opus', 'audio/mp4', 'audio/webm'];
   return candidates.find(m => MediaRecorder.isTypeSupported(m)) ?? '';
+}
+
+/** 每次只管理一个录制器。试录的计时器和迟到的事件不能影响下一条录像。 */
+export function captureClip(recorder: MediaRecorder, mode: 'trial' | 'take', callbacks: {
+  onElapsed: (seconds: number) => void;
+  onStopping: () => void;
+  onFinish: (clip: Blob | null) => void;
+}) {
+  const chunks: Blob[] = [];
+  let bytes = 0;
+  let stopping = false;
+  let disposed = false;
+  let tick: number | undefined;
+  let limit: number | undefined;
+  function clearTimers() {
+    window.clearInterval(tick);
+    window.clearTimeout(limit);
+  }
+  function stop() {
+    if (disposed || stopping || recorder.state !== 'recording') return;
+    stopping = true;
+    clearTimers();
+    callbacks.onStopping();
+    recorder.stop();
+  }
+  function dispose() {
+    disposed = true;
+    clearTimers();
+    recorder.ondataavailable = recorder.onstop = recorder.onerror = null;
+    if (!stopping && recorder.state !== 'inactive') recorder.stop();
+  }
+  recorder.ondataavailable = event => {
+    if (disposed || !event.data.size) return;
+    chunks.push(event.data);
+    bytes += event.data.size;
+    if (bytes >= LIVE_MAX_BYTES - 4 * 1024 * 1024) stop();
+  };
+  recorder.onerror = () => {
+    if (disposed) return;
+    dispose();
+    callbacks.onFinish(null);
+  };
+  recorder.onstop = () => {
+    if (disposed) return;
+    dispose();
+    callbacks.onFinish(bytes ? new Blob(chunks, { type: recorder.mimeType || chunks[0].type || 'video/webm' }) : null);
+  };
+  recorder.start(500);
+  const start = Date.now();
+  tick = window.setInterval(() => callbacks.onElapsed(Math.floor((Date.now() - start) / 1000)), 250);
+  limit = window.setTimeout(stop, (mode === 'trial' ? LIVE_TRIAL_SECONDS : LIVE_MAX_SECONDS - 1) * 1000);
+  return { stop, dispose };
 }
 
 export function liveProgress(project: ExplainerProject, layout: LiveLayout = project.live?.layout ?? 'segments') {
@@ -61,6 +114,19 @@ export function cueDurations(segments: ExplainerSegment[], targetSeconds: number
 
 export function liveOptions(take?: LiveTake): LiveOptions {
   return { cleanup: take?.cleanup ?? true, denoise: take?.denoise ?? true, beauty: take?.beauty ?? true };
+}
+
+/** 演播室作用于整部成片。切换选项只影响下一次合成，不能改变已有视频的标记。 */
+export function liveStudioState(project: ExplainerProject, managed: boolean, selected?: boolean) {
+  const unavailable = managed || project.owner !== 'local' ? '仅限本机单用户模式。'
+    : project.aspectRatio !== '16:9' ? '请选用 16:9 横屏项目。' : '';
+  const live = project.live;
+  const saved = live?.studio === true;
+  const enabled = !unavailable && (selected ?? saved);
+  const shots = live?.studioShots;
+  const filmLabel = !live?.filmAsset ? '' : !saved ? '实拍原景'
+    : shots == null ? '虚拟演播室' : `虚拟演播室 · ${shots} 次出镜`;
+  return { enabled, unavailable, filmLabel, pending: !!live?.filmAsset && saved !== enabled };
 }
 
 export function liveVideoIssue(blob: Blob) {

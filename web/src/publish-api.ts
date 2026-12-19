@@ -9,6 +9,7 @@ export const PUBLISH_PLATFORMS = [
   'xiaohongshu',
   'kuaishou',
   'bilibili',
+  'youtube',
   'youtube_shorts',
   'tiktok',
 ] as const;
@@ -86,6 +87,7 @@ export interface PublishPlatformVariant {
   title: string;
   caption: string;
   hashtags: string[];
+  pinnedComment?: string;
   coverTitle?: string;
   coverSubtitle?: string;
   expectedCoverRatio: PublishCoverRatio;
@@ -110,7 +112,9 @@ export interface PublishPack {
     cover: CoverDraft;
     covers?: ExplainerCovers;
     hasCoverSource?: boolean;
+    hasAvatarSource?: boolean;
     uploadId?: string;
+    avatarUploadId?: string;
   };
   id: string;
   owner: string;
@@ -202,6 +206,7 @@ export interface UpdateVariantRequest {
   title?: string;
   caption?: string;
   hashtags?: string[];
+  pinnedComment?: string;
   coverTitle?: string;
   coverSubtitle?: string;
   language?: 'zh' | 'en';
@@ -371,6 +376,7 @@ export const PUBLISH_PLATFORM_LABELS: Record<PublishPlatform, string> = {
   xiaohongshu: '小红书',
   kuaishou: '快手',
   bilibili: 'B站',
+  youtube: 'YouTube（横屏）',
   youtube_shorts: 'YouTube Shorts',
   tiktok: 'TikTok',
 };
@@ -450,9 +456,14 @@ function readCoverImage(file: File): Promise<string> {
 }
 
 export const publishApi = {
-  saveCover: async (id: string, draft: CoverDraft, updatedAt: string, file?: File) =>
+  coverAvatars: () => pubReq<{ items: Array<{ id: string; label: string }> }>('/cover-avatars'),
+  coverAvatarUrl: (presetId: string) => `${AGENT_BASE}/api/publish/cover-avatars/${encodeURIComponent(presetId)}`,
+  saveCover: async (id: string, draft: CoverDraft, updatedAt: string, file?: File, avatarFile?: File) =>
     pubReq<PublishPack>(`/packs/${encodeURIComponent(id)}/cover`, 'PUT', {
-      ...draft, updatedAt, ...(file && { image: await readCoverImage(file) }),
+      ...draft,
+      updatedAt,
+      ...(file && { image: await readCoverImage(file) }),
+      ...(avatarFile && { avatarImage: await readCoverImage(avatarFile) }),
     }),
   syncSource: (id: string, updatedAt: string, refreshCover: boolean) =>
     pubReq<PublishPack>(`/packs/${encodeURIComponent(id)}/sync-source`, 'POST', { updatedAt, refreshCover }),

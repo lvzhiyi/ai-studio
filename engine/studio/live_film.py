@@ -159,14 +159,15 @@ def _text_track(work: Path, lines: list, frames: int, width: int, *, badge: bool
 
 
 def _render_part(root: Path, work: Path, idx: int, camera: Path, begin: int, end: int,
-                 size: tuple[int, int], captions: list, visuals: list):
+                 size: tuple[int, int], captions: list, visuals: list, *, studio: bool = False):
     w, h = size
     frames = end - begin
     sec = frames / FPS
     offset = begin / FPS
     inputs = ["-threads", "2", "-ss", str(offset), "-i", str(camera)]
     # 竖拍做横屏或横拍做竖屏时完整保留取景，空余区域铺同帧虚化背景。
-    graph = [
+    # 演播室逐段拼接棚拍和演示。原相机只进音轨，任何时候都不作为画面底层。
+    graph = [] if studio else [
         f"[0:v]setpts=PTS-STARTPTS,fps={FPS},tpad=stop_mode=clone:stop=-1,trim=end_frame={frames},split[front][back]",
         f"[back]scale={w//6}:{h//6}:force_original_aspect_ratio=increase,crop={w//6}:{h//6},"
         f"boxblur=10:1,eq=brightness=-0.18,scale={w}:{h},setsar=1[bg]",
@@ -182,11 +183,20 @@ def _render_part(root: Path, work: Path, idx: int, camera: Path, begin: int, end
         if not name:
             badges.append((start / FPS, stop / FPS, title[:26]))
             continue
-        path = _asset(root, name, BROLL)
+        path = name if studio and isinstance(name, Path) else _asset(root, name, BROLL)
         count += 1
         if path.suffix == ".png":
             inputs.extend(["-framerate", str(FPS), "-loop", "1", "-t", str((stop - start + 1) / FPS)])
         inputs.extend(["-threads", "1", "-i", str(path)])
+        if studio:
+            # 截图留出底部字幕区，避免讲尺寸或读下载页时字幕遮住证据。
+            bounds = "1840:760" if path.suffix == ".png" else f"{w}:{h}"
+            graph.append(
+                f"[{count}:v]fps={FPS},scale={bounds}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x0e1420,setsar=1,format=yuv420p,"
+                f"tpad=stop_mode=clone:stop=-1,trim=end_frame={stop-start},setpts=PTS-STARTPTS[cut{count}]"
+            )
+            continue
         graph.extend([
             f"[{count}:v]fps={FPS},scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
             f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x0e1420,setsar=1,tpad=stop_mode=clone:stop=-1,"
@@ -194,6 +204,10 @@ def _render_part(root: Path, work: Path, idx: int, camera: Path, begin: int, end
             f"[{layer}][cut{count}]overlay=eof_action=pass:enable='between(n,{start},{stop-1})'[v{count}]",
         ])
         layer = f"v{count}"
+
+    if studio:
+        cuts = "".join(f"[cut{i}]" for i in range(1, count + 1))
+        graph.append(f"{cuts}concat=n={count}:v=1:a=0,settb=1/{FPS},setpts=N[base]")
 
     lines = [(max(0, a - offset), min(b - offset, sec), text) for a, b, text in captions
              if b > offset and a < end / FPS]
@@ -220,11 +234,16 @@ def _render_part(root: Path, work: Path, idx: int, camera: Path, begin: int, end
 
 def render(root: Path, payload: dict) -> dict:
     from .explainer import _probe_streams
+    from . import live_studio
 
     takes = payload.get("takes")
     if not isinstance(takes, list) or not 1 <= len(takes) <= 20:
         raise ValueError("请先选择可用的真人录制片段")
     size = (1920, 1080) if payload.get("aspectRatio") == "16:9" else (1080, 1920)
+    studio = payload.get("studio") is True
+    if studio and size[0] != 1920:
+        raise ValueError("虚拟演播室仅支持 16:9 横屏成片")
+    shot_count = 0
     target = root / f"live_film_{uuid4().hex}.mp4"
     total, index = 0, 0
     with _worker, tempfile.TemporaryDirectory(dir=root) as tmp, artifact_path(target) as out:
@@ -239,13 +258,27 @@ def render(root: Path, payload: dict) -> dict:
             captions = subtitle.build_cues([(a, b, text) for a, b, text, _ in lines],
                                            max_chars=24 if size[0] > size[1] else 14)
             visuals = _events(take.get("matches", []), duration, visual=True)
+            if studio:
+                live_studio.validate_visuals(visuals, frames, FPS)
+                for i, (a, b, title, name) in enumerate(visuals):
+                    if name is not None:
+                        _asset(root, name, BROLL)
+                        continue
+                    if not shot_count:
+                        live_studio.prepare(work)
+                    first = round(a * FPS)
+                    clip = live_studio.render_shot(work, camera, first, round(b * FPS) - first, shot_count)
+                    visuals[i] = (a, b, title, clip)
+                    shot_count += 1
             # 长录制按画面切点分批，避免同时打开太多解码器。
             cuts = [round(a * FPS) for a, _, _, name in visuals if name]
             boundaries = [0, *cuts[8::8], frames]
             for begin, end in zip(boundaries, boundaries[1:]):
-                _render_part(root, work, index, camera, begin, end, size, captions, visuals)
+                _render_part(root, work, index, camera, begin, end, size, captions, visuals, studio=studio)
                 index += 1
             total += frames
+        if studio and not shot_count:
+            raise ValueError("时间轴中没有演播室出镜镜头")
         args = []
         for ext in ("mp4", "wav"):
             layout = work / f"{ext}.txt"
@@ -254,4 +287,7 @@ def render(root: Path, payload: dict) -> dict:
         video._run(["ffmpeg", "-v", "error", "-y", *args, "-map", "0:v", "-map", "1:a",
                     "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out)])
         video.require_video_duration(out, total / FPS)
-    return {"filmAsset": target.name, "filmDurationSec": round(total / FPS, 3)}
+    result = {"filmAsset": target.name, "filmDurationSec": round(total / FPS, 3)}
+    if studio:
+        result.update(studio=True, studioShots=shot_count)
+    return result

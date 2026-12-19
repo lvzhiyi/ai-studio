@@ -1,6 +1,7 @@
 """AI 口播工坊引擎流水线：分段直录/上传、智能去气口、数字分身与 ChatCut 素材包导出。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -14,7 +15,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 
 from . import avatar_audio, avatar_local, config, cover, latentsync_local, subtitle, tts, tutorial_mg, video
-from . import explainer_speech
+from . import explainer_speech, flow_quality, flow_reference, flow_studio
 from .artifacts import artifact_path
 from .web import assets as A
 from .web import characters as C
@@ -62,6 +63,10 @@ STATIC_MEDIA_ASSETS = {
     "chatcut_pack.zip": "application/zip",
 }
 GUIDED_PREVIEW = "guided_preview.mp4"
+FLOW_PREVIEW = flow_studio.FLOW_PREVIEW
+MAX_FLOW_SHOT_BYTES = flow_studio.MAX_FLOW_SHOT_BYTES
+SHOT_ID_RE = flow_studio.SHOT_ID_RE
+FLOW_SHOT_ASSET_RE = flow_studio.FLOW_SHOT_ASSET_RE
 
 _SILENCE_START_RE = re.compile(r"silence_start:\s*([0-9]+(?:\.[0-9]+)?)")
 _SILENCE_END_RE = re.compile(r"silence_end:\s*([0-9]+(?:\.[0-9]+)?)")
@@ -86,6 +91,10 @@ def media_file_path(scope: str, ident: str, asset: str) -> tuple[Path, str]:
         return folder(scope, ident) / asset, mime
     if asset == GUIDED_PREVIEW:
         return folder(scope, ident) / "chatcut_pack" / GUIDED_PREVIEW, "video/mp4"
+    if asset == FLOW_PREVIEW:
+        return folder(scope, ident) / "chatcut_pack" / FLOW_PREVIEW, "video/mp4"
+    if FLOW_SHOT_ASSET_RE.fullmatch(asset):
+        return folder(scope, ident) / asset, "video/mp4"
     if asset in STATIC_MEDIA_ASSETS:
         return folder(scope, ident) / asset, STATIC_MEDIA_ASSETS[asset]
     if cover.ASSET_RE.fullmatch(asset):
@@ -248,12 +257,36 @@ def save_segment_broll(scope: str, ident: str, seg_id: str, data: bytes, content
     return {"asset": mp4_out.name, "kind": "video"}
 
 
+def save_segment_flow_shot(
+    scope: str,
+    ident: str,
+    seg_id: str,
+    shot_id: str,
+    data: bytes,
+    content_type: str,
+    timing: object,
+) -> dict:
+    validate_seg_id(seg_id)
+    work = folder(scope, ident)
+    return flow_studio.save_segment_flow_shot(work, seg_id, shot_id, data, content_type, timing, local=scope == "local")
+
+
+def delete_segment_flow_shot(scope: str, ident: str, seg_id: str, shot_id: str) -> dict:
+    validate_seg_id(seg_id)
+    work = folder(scope, ident)
+    return flow_studio.delete_segment_flow_shot(work, seg_id, shot_id)
+
+
 def delete_segment_media(scope: str, ident: str, seg_id: str, slot: str) -> dict:
     validate_seg_id(seg_id)
     work = folder(scope, ident)
     if slot == "recording":
         (work / f"seg_{seg_id}_rec.mp4").unlink(missing_ok=True)
         (work / f"seg_{seg_id}_rec.wav").unlink(missing_ok=True)
+        if work.is_dir():
+            for flow_file in work.glob(f"seg_{seg_id}_flow_*.mp4"):
+                if FLOW_SHOT_ASSET_RE.fullmatch(flow_file.name):
+                    flow_file.unlink(missing_ok=True)
     elif slot == "broll":
         (work / f"seg_{seg_id}_broll.png").unlink(missing_ok=True)
         (work / f"seg_{seg_id}_broll.mp4").unlink(missing_ok=True)
@@ -269,6 +302,10 @@ def save_avatar_portrait(scope: str, ident: str, data: bytes, content_type: str)
 
 def save_cover_source(scope: str, ident: str, data: bytes, content_type: str) -> dict:
     return _save_photo(scope, ident, data, content_type, "cover_source.png", "封面底图")
+
+
+def save_cover_avatar(scope: str, ident: str, data: bytes, content_type: str) -> dict:
+    return _save_photo(scope, ident, data, content_type, "cover_avatar.png", "封面头像")
 
 
 def _save_photo(scope: str, ident: str, data: bytes, content_type: str, filename: str, label: str) -> dict:
@@ -783,20 +820,21 @@ def _synthesize_with_engine(
     voice_engine: tts.Voice, narration: str, out_wav: Path, voice_snap: dict | None,
     builtin_voice: str, tone_hint: str = "",
 ) -> None:
+    lang_code = "english" if explainer_speech.is_english(narration) else "chinese"
     if voice_snap and voice_snap.get("mode") == "clone":
         voice_engine.say(
             narration,
             out_wav,
             ref_audio=voice_snap["ref_path"],
             ref_text=voice_snap["ref_text"],
-            lang_code="chinese",
+            lang_code=lang_code,
         )
     else:
         v_name = voice_snap["voice"] if voice_snap else builtin_voice
         instruct = voice_snap.get("emotion") if voice_snap else None
         if tone_hint:
             instruct = " ".join(filter(None, (instruct, tone_hint)))
-        voice_engine.say(narration, out_wav, voice=v_name, instruct=instruct, lang_code="chinese")
+        voice_engine.say(narration, out_wav, voice=v_name, instruct=instruct, lang_code=lang_code)
 
 
 def synthesize_segment_local_tts(cfg: dict, scope: str, ident: str, seg_id: str, payload: dict) -> dict:
@@ -814,6 +852,17 @@ def synthesize_segment_local_tts(cfg: dict, scope: str, ident: str, seg_id: str,
     voice_id = str(payload.get("voiceId") or payload.get("voice_id") or "").strip()
     builtin_voice = str(payload.get("builtinVoice") or payload.get("builtin_voice") or "Vivian").strip() or "Vivian"
     voice_snap = A.voice_snapshot(scope, voice_id) if voice_id else None
+    if type(payload.get("requireClone", False)) is not bool:
+        raise ValueError("克隆音色标识 requireClone 必须为布尔值")
+    if payload.get("requireClone") or "cloneVersion" in payload:
+        if not voice_snap or voice_snap.get("mode") != "clone":
+            raise ValueError("本段需要有效的本地克隆音色，请重新选择参考声音")
+        if "cloneVersion" in payload:
+            # 对本次实际使用的不可变快照核验，避免同一音色 ID 更新后混入另一版声音。
+            audio_hex = hashlib.sha256(Path(voice_snap["ref_path"]).read_bytes()).hexdigest()
+            version = hashlib.sha256(f'{audio_hex}\n{voice_snap["ref_text"].strip()}'.encode()).hexdigest()
+            if payload["cloneVersion"] != version:
+                raise ValueError("克隆音色参考音频或文本已变化，请刷新后重新配音")
     voice_engine = tts.Voice(cfg["tts"])
 
     wav_out = work / f"seg_{seg_id}_rec.wav"
@@ -1127,7 +1176,11 @@ def generate_covers(scope: str, ident: str, payload: dict, *, selected_only=Fals
         target = _publish_cover_dir(payload["publishId"])
         if payload.get("publishUploadId"):
             source = folder(scope, payload["publishUploadId"])
-        return cover.generate(target, payload, accent, source_work=source, retained=payload.get("retainedVersion"))
+        avatar_work = folder(scope, payload["publishAvatarUploadId"]) if payload.get("publishAvatarUploadId") else None
+        return cover.generate(
+            target, payload, accent, source_work=source, avatar_work=avatar_work,
+            retained=payload.get("retainedVersion"),
+        )
     return cover.generate(source, payload, accent, selected_only=selected_only)
 
 
@@ -1149,6 +1202,17 @@ def export_chatcut_pack(scope: str, ident: str, payload: dict) -> dict:
     work.mkdir(parents=True, exist_ok=True)
     aspect_ratio = _resolve_aspect_ratio(payload)
     guided = aspect_ratio == "16:9" and payload.get("presentationStyle") == "guided"
+    flow_studio_mode = payload.get("flowStudio") is True and aspect_ratio == "16:9" and guided
+    preserve_mix = flow_studio_mode and payload.get("preserveMix") is True
+    if type(payload.get("flowNativeVoice", False)) is not bool:
+        raise ValueError("原声出镜标识 flowNativeVoice 必须为布尔值")
+    native_voice = not preserve_mix and payload.get("flowNativeVoice") is True
+    if native_voice and (scope != "local" or not flow_studio_mode):
+        raise ValueError("原声出镜仅支持本机横屏 Flow 讲解项目")
+    audit = None
+    if flow_studio_mode and payload.get("longForm") is True:
+        reference = flow_reference.approved_frame() if scope == "local" else None
+        audit = flow_quality.PresenterAudit(flow_studio.FPS, reference)
     theme_accent = _resolve_theme_accent(payload)
     chapters = _normalize_chapters(payload)
     canvas_w = tutorial_mg.CANVAS_W if aspect_ratio == "16:9" else 1080
@@ -1190,6 +1254,12 @@ def export_chatcut_pack(scope: str, ident: str, payload: dict) -> dict:
 
         clip_records: list[dict] = []
         norm_videos: list[Path] = []
+        flow_seg_videos: list[Path] = []
+        flow_seg_audios: list[Path] = []
+        flow_total_frames = 0
+        flow_work = tmp_path / "flow_work"
+        if flow_studio_mode:
+            flow_work.mkdir(parents=True, exist_ok=True)
         srt_lines: list[tuple[float, float, str]] = []
         sfx_events: list[dict] = []
         nav_generated: set[str] = set()
@@ -1218,39 +1288,12 @@ def export_chatcut_pack(scope: str, ident: str, payload: dict) -> dict:
             duration_sec = 0.0
             start_sec = cursor_t
             end_sec = cursor_t
+            flow_extra: dict = {}
+            subtitles = []
 
             # 服务端显式传空时不回捞上次配音或录屏；路径只按已校验的段 ID 构造。
             def available(path: Path, key: str) -> bool:
                 return path.is_file() and (not guided or (not path.is_symlink() and seg.get(key, path.name) == path.name))
-
-            if available(rec_mp4, "recordingAsset"):
-                out_clip = clips_dir / f"{idx:02d}_{seg_id}.mp4"
-                duration_sec = trim_recording_media(
-                    rec_mp4, out_clip, has_video=True,
-                    trim_silence=trim_silence and not seg.get("localPausesShortened"),
-                )
-                norm_clip = norm_dir / f"{idx:02d}_{seg_id}.mp4"
-                _normalize_pack_video(out_clip, norm_clip, width=canvas_w, height=canvas_h)
-                norm_videos.append(norm_clip)
-                kind = "video"
-                rel_path = f"clips/{out_clip.name}"
-                recorded_count += 1
-            elif available(rec_wav, "recordingAsset"):
-                out_clip = clips_dir / f"{idx:02d}_{seg_id}.wav"
-                duration_sec = trim_recording_media(rec_wav, out_clip, has_video=False, trim_silence=trim_silence)
-                if guided:
-                    duration_sec = explainer_speech.pad_to_video_frame(out_clip, tutorial_mg.FPS)
-                kind = "audio"
-                rel_path = f"clips/{out_clip.name}"
-                recorded_count += 1
-            cues = explainer_speech.segment_cues(seg.get("speechCues"), duration_sec) if guided else None
-            if duration_sec > 0:
-                end_sec = start_sec + duration_sec
-                cursor_t = end_sec
-                if cues:
-                    srt_lines.extend((start_sec + cue["startSec"], start_sec + cue["endSec"], cue["text"]) for cue in cues)
-                else:
-                    srt_lines.append((start_sec, end_sec, narration))
 
             broll_meta: dict | None = None
             broll_img = work / f"seg_{seg_id}_broll.png"
@@ -1276,12 +1319,95 @@ def export_chatcut_pack(scope: str, ident: str, payload: dict) -> dict:
                     "absPath": str((pack_dir / "broll" / dst.name).resolve()),
                 }
 
+            if flow_studio_mode:
+                out_clip = clips_dir / f"{idx:02d}_{seg_id}.mp4"
+                flow_res = flow_studio.render_flow_segment(
+                    work,
+                    seg,
+                    idx - 1,
+                    flow_work,
+                    out_clip,
+                    broll_img=broll_img if has_image else None,
+                    broll_vid=broll_vid if has_screen else None,
+                    theme_accent=theme_accent,
+                    preserve_mix=preserve_mix,
+                    native_voice=native_voice,
+                    start_sec=start_sec,
+                    audit=audit,
+                )
+                flow_seg_videos.append(flow_res["videoPath"])
+                flow_seg_audios.append(flow_res["audioPath"])
+                flow_total_frames += flow_res["frames"]
+                duration_sec = flow_res["durationSec"]
+                cues = flow_res["cues"]
+                subtitles = flow_res.get("subtitles", [])
+                kind = "video"
+                rel_path = f"clips/{out_clip.name}"
+                recorded_count += 1
+                flow_extra = {
+                    "flowLayout": flow_res["flowLayout"],
+                    "flowTimeline": flow_res["layoutPlan"],
+                }
+                if native_voice:
+                    flow_extra["audioSource"] = flow_res["audioSource"]
+                    flow_extra["clipAlignments"] = flow_res["clipAlignments"]
+                if audit is not None:
+                    # 长篇版式表对齐实际输出帧。音轨和双语字幕仍沿用精确的原混音时钟。
+                    fps = flow_studio.FPS
+                    flow_extra.update(
+                        startSec=(flow_total_frames - flow_res["frames"]) / fps,
+                        durationSec=flow_res["frames"] / fps,
+                        endSec=flow_total_frames / fps,
+                    )
+            elif available(rec_mp4, "recordingAsset"):
+                out_clip = clips_dir / f"{idx:02d}_{seg_id}.mp4"
+                duration_sec = trim_recording_media(
+                    rec_mp4, out_clip, has_video=True,
+                    trim_silence=trim_silence and not seg.get("localPausesShortened"),
+                )
+                norm_clip = norm_dir / f"{idx:02d}_{seg_id}.mp4"
+                _normalize_pack_video(out_clip, norm_clip, width=canvas_w, height=canvas_h)
+                norm_videos.append(norm_clip)
+                kind = "video"
+                rel_path = f"clips/{out_clip.name}"
+                recorded_count += 1
+                cues = explainer_speech.segment_cues(seg.get("speechCues"), duration_sec) if guided else None
+            elif available(rec_wav, "recordingAsset"):
+                out_clip = clips_dir / f"{idx:02d}_{seg_id}.wav"
+                duration_sec = trim_recording_media(rec_wav, out_clip, has_video=False, trim_silence=trim_silence)
+                if guided:
+                    duration_sec = explainer_speech.pad_to_video_frame(out_clip, tutorial_mg.FPS)
+                kind = "audio"
+                rel_path = f"clips/{out_clip.name}"
+                recorded_count += 1
+                cues = explainer_speech.segment_cues(seg.get("speechCues"), duration_sec) if guided else None
+            else:
+                cues = explainer_speech.segment_cues(seg.get("speechCues"), duration_sec) if guided else None
+
+            if duration_sec > 0:
+                end_sec = start_sec + duration_sec
+                cursor_t = end_sec
+                if not flow_studio_mode:
+                    subtitles = flow_studio.bilingual_subtitles(seg.get("subtitles"), duration_sec)
+                if subtitles:
+                    srt_lines.extend(
+                        (start_sec + row["startSec"], start_sec + row["endSec"], f'{row["zh"]}\n{row["en"]}')
+                        for row in subtitles
+                    )
+                else:
+                    lines = ([(start_sec + c["startSec"], start_sec + c["endSec"], c["text"]) for c in cues]
+                             if cues else [(start_sec, end_sec, narration)])
+                    if native_voice:
+                        srt_lines.extend(explainer_speech.native_captions(lines))
+                    else:
+                        srt_lines.extend(subtitle.build_cues(lines, max_chars=24 if aspect_ratio == "16:9" else 16))
+
             mg_asset_path: str | None = None
             nav_overlay_path: str | None = None
             callout_overlay_path: str | None = None
             screen_fit_path: str | None = None
 
-            if aspect_ratio == "16:9":
+            if aspect_ratio == "16:9" and not flow_studio_mode:
                 render_dur = duration_sec if duration_sec > 0.0 else max(2.5, min(6.0, len(narration) * 0.22))
                 ev_start = start_sec if duration_sec > 0.0 else sfx_cursor
                 sfx_cursor = ev_start + render_dur
@@ -1382,8 +1508,12 @@ def export_chatcut_pack(scope: str, ident: str, payload: dict) -> dict:
                 "calloutOverlayPath": callout_overlay_path,
                 "screenFitPath": screen_fit_path,
                 **({"speechCues": cues} if cues else {}),
+                **({"subtitles": subtitles} if subtitles else {}),
+                **flow_extra,
             })
 
+        # 长篇验收应在替换旧预览、封面和素材包之前完成。
+        presenter_sec = audit.validate(flow_total_frames) if audit is not None else None
         aroll_asset: str | None = None
         if norm_videos:
             merged_stage = stage_dir / "aroll_merged.mp4"
@@ -1394,11 +1524,11 @@ def export_chatcut_pack(scope: str, ident: str, payload: dict) -> dict:
             with artifact_path(aroll_work_path) as tmp_merged:
                 shutil.copy2(merged_stage, tmp_merged)
             aroll_asset = "aroll_merged.mp4"
-        else:
+        elif audit is None:
             aroll_work_path.unlink(missing_ok=True)
 
         sfx_pack_path: str | None = None
-        if aspect_ratio == "16:9":
+        if aspect_ratio == "16:9" and not flow_studio_mode:
             stage_sfx = sfx_dir / "sfx_track.wav"
             tutorial_mg.synthesize_sfx_track(sfx_events, max(1.0, cursor_t or sfx_cursor), stage_sfx)
             sfx_pack_path = str((pack_dir / "sfx" / "sfx_track.wav").resolve())
@@ -1410,11 +1540,33 @@ def export_chatcut_pack(scope: str, ident: str, payload: dict) -> dict:
             shutil.copyfile(cover_dir / assets[ratio], stage_dir / name)
             cover_paths[f"cover{ratio.replace(':', 'x')}Path"] = str((pack_dir / name).resolve())
 
-        max_chars = 24 if aspect_ratio == "16:9" else 16
-        srt_text = subtitle.build_srt(srt_lines, max_chars=max_chars, language="zh") if srt_lines else ""
+        # 自动分句已按段处理。双语行保留原标点、换行、起止时码，混排时统一按全片编号。
+        srt_text = "\n".join(
+            f"{i}\n{subtitle._ts(a)} --> {subtitle._ts(b)}\n{text}\n"
+            for i, (a, b, text) in enumerate(srt_lines, 1)
+        )
         (stage_dir / "subtitles.srt").write_text(srt_text, encoding="utf-8")
-        guided_meta = {"presentationStyle": "guided"} if guided else {}
-        if guided and recorded_count == len(segments):
+        guided_meta: dict = {"presentationStyle": "guided"} if guided else {}
+        if flow_studio_mode:
+            flow_studio.concat_flow_segments(
+                flow_seg_videos,
+                flow_seg_audios,
+                stage_dir / FLOW_PREVIEW,
+                flow_total_frames,
+                flow_work,
+                preserve_mix=preserve_mix or native_voice,
+            )
+            guided_meta["flowStudio"] = True
+            if audit is not None:
+                cursor_t = flow_quality.check_film(stage_dir / FLOW_PREVIEW, flow_total_frames)
+                flow_reference.check_start_frame(stage_dir / FLOW_PREVIEW, audit.reference)
+                guided_meta.update(longForm=True, presenterDurationSec=presenter_sec)
+            if preserve_mix:
+                guided_meta["preserveMix"] = True
+            elif native_voice:
+                guided_meta["flowNativeVoice"] = True
+            guided_meta["previewAsset"] = FLOW_PREVIEW
+        elif guided and recorded_count == len(segments):
             from .guided_preview import render_guided_preview
             render_guided_preview(stage_dir, clip_records, stage_dir / GUIDED_PREVIEW)
             guided_meta["previewAsset"] = GUIDED_PREVIEW

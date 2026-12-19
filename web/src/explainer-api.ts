@@ -6,6 +6,7 @@ export type ExplainerMode = 'talking_head' | 'voice_clone';
 export type ProductionMode = 'avatar' | 'live';
 export type LiveLayout = 'segments' | 'whole';
 export type LiveOptions = { beauty: boolean; cleanup: boolean; denoise: boolean };
+type LiveRecordingOptions = LiveOptions & { studio: boolean };
 export interface LiveTake extends LiveOptions {
   sourceAsset: string;
   error?: string;
@@ -31,6 +32,55 @@ export type LiveResult = { project: ExplainerProject; warning?: string };
 export type ExplainerDuration = 60 | 90 | 180 | 300;
 export type ExplainerFormatPreset = 'tutorial_16_9' | 'short_9_16';
 export type PresentationStyle = 'guided' | 'classic';
+export type FlowLayout = 'auto' | 'presenter' | 'split' | 'pip' | 'demo' | 'left' | 'right';
+export interface FlowInterval {
+  mode: Exclude<FlowLayout, 'auto'>;
+  startSec: number;
+  endSec: number;
+}
+export interface FlowShotAlignment {
+  status: 'aligned' | 'warning';
+  sourceDurationSec: number;
+  targetDurationSec: number;
+  ratio: number;
+  speedFactor: number;
+  matchedCues: number;
+  totalCues: number;
+  offsetSec?: number;
+  message?: string;
+}
+export interface FlowShotClip {
+  shotId: string;
+  shotIndex: number;
+  beatStart: number;
+  beatEnd: number;
+  asset: string;
+  durationSec: number;
+  width?: number;
+  height?: number;
+  voiceFingerprint: string;
+  outdated?: boolean;
+  alignment?: FlowShotAlignment;
+  importedAt: string;
+}
+export type FlowAutoState = 'idle' | 'running' | 'paused' | 'completed' | 'failed';
+export interface FlowAutoStatus {
+  state: FlowAutoState;
+  stage: string;
+  message: string;
+  completed: number;
+  total: number;
+  submitted: number;
+  current?: string;
+  projectUrl?: string;
+  referenceName?: string;
+  maxShots?: number;
+}
+export interface FlowAutoStartInput {
+  projectUrl: string;
+  referenceName: string;
+  maxShots: number;
+}
 export type SpeechTone = 'question' | 'explain' | 'action' | 'reaction' | 'emphasis' | 'closing';
 export interface SpeechBeat {
   text: string;
@@ -40,7 +90,7 @@ export interface SpeechBeat {
 export type ExplainerAspectRatio = '16:9' | '9:16';
 export type ExplainerThemeAccent = 'lime' | 'cyan' | 'amber';
 export type CoverTemplate = 'portrait' | 'product' | 'metric';
-export type CoverRatio = '16:9' | '6:7' | '9:16' | '3:4';
+export type CoverRatio = '16:9' | '4:3' | '6:7' | '9:16' | '3:4';
 export interface ExplainerCoverDesign {
   template: CoverTemplate;
   highlight: string;
@@ -53,7 +103,8 @@ export interface ExplainerCovers {
   candidates: {
     template: CoverTemplate;
     source: string;
-    assets: Record<CoverRatio, string>;
+    assets: Record<Exclude<CoverRatio, '4:3'>, string> & Partial<Record<'4:3', string>>;
+    assetsEn?: Record<Exclude<CoverRatio, '4:3'>, string> & Partial<Record<'4:3', string>>;
   }[];
 }
 export type ExplainerSegmentRole = 'hook' | 'value' | 'demo' | 'pitfall' | 'cta';
@@ -184,6 +235,13 @@ export interface SynthesizeVoiceResult {
   jobId?: string;
 }
 
+export interface ExplainerSubtitle {
+  startSec: number;
+  endSec: number;
+  en: string;
+  zh: string;
+}
+
 export interface ExplainerSegment {
   id: string;
   role: ExplainerSegmentRole;
@@ -191,6 +249,8 @@ export interface ExplainerSegment {
   narration: string;
   speechBeats?: SpeechBeat[];
   speechCues?: { text: string; startSec: number; endSec: number; tone: string }[];
+  /** 起止时间相对于本段的零点。 */
+  subtitles?: ExplainerSubtitle[];
   recordingOutdated?: boolean;
   visualType: ExplainerVisualType;
   chapterId?: string;
@@ -216,6 +276,8 @@ export interface ExplainerSegment {
   localAvatarOptions?: LocalAvatarOptions;
   brollAsset?: string;
   brollKind?: 'image' | 'video';
+  flowLayout?: FlowLayout;
+  flowClips?: FlowShotClip[];
 }
 
 export interface ExplainerSourceRef {
@@ -225,6 +287,7 @@ export interface ExplainerSourceRef {
 }
 
 export interface ExplainerPackClip {
+  flowTimeline?: FlowInterval[];
   index: number;
   segId: string;
   role: string;
@@ -304,15 +367,24 @@ export interface ChatCutSendResult {
 }
 
 export interface ExplainerProject {
+  longForm?: boolean;
+  longFormIssue?: string;
+  presenterDurationSec?: number;
+  flowTimeline?: Array<FlowInterval & { segId: string }>;
+  delivery?: { sourceKey: string; revision: string; durationSec: number; importedAt: string };
   productionMode?: ProductionMode;
   live?: {
     takes: Record<string, LiveTake>;
     layout: LiveLayout;
+    studio?: boolean;
+    studioShots?: number;
     filmAsset?: string;
     filmDurationSec?: number;
   };
   previewAsset?: string;
   presentationStyle?: PresentationStyle;
+  flowStudio?: boolean;
+  flowNativeVoice?: boolean;
   id: string;
   owner: string;
   title: string;
@@ -392,6 +464,7 @@ function inferBrollMime(file: File): string {
 }
 
 const livePath = (id: string) => `/${encodeURIComponent(id)}/live`;
+const flowAutoPath = (id: string) => `/${encodeURIComponent(id)}/flow-auto`;
 function livePost<T>(path: string, body: object, timeoutMs = LIVE_PROCESS_TIMEOUT_MS) {
   return request<T>(path, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -399,11 +472,20 @@ function livePost<T>(path: string, body: object, timeoutMs = LIVE_PROCESS_TIMEOU
   });
 }
 
+// 长篇生成可以按检查意见补写一次，两次请求的独立上限各为 300 秒。
+const LONG_FORM_SCRIPT_TIMEOUT = 630_000;
+
 export const explainerApi = {
   list: () => request<ExplainerProject[]>(),
+  getFlowVoiceDefault: () => request<{ voiceId: string | null }>('/flow-voice/default'),
+  setFlowVoiceDefault: (voiceId: string | null) =>
+    request<{ voiceId: string | null }>('/flow-voice/default', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ voiceId }),
+    }),
   create: (body: {
     productionMode?: ProductionMode;
     presentationStyle?: PresentationStyle;
+    flowStudio?: boolean;
     title?: string;
     topic: string;
     context?: string;
@@ -421,11 +503,11 @@ export const explainerApi = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(170_000),
+      signal: AbortSignal.timeout(body.flowStudio ? LONG_FORM_SCRIPT_TIMEOUT : 170_000),
     }),
   detail: (id: string) =>
     request<{ project: ExplainerProject }>(`/${encodeURIComponent(id)}`),
-  startLivePhone: (id: string, slot: string, options: LiveOptions) =>
+  startLivePhone: (id: string, slot: string, options: LiveRecordingOptions) =>
     livePost<LiveSession>(`${livePath(id)}/phone`, { slot, ...options }, 25_000),
   livePhoneStatus: (id: string, sessionId: string, signal: AbortSignal) =>
     request<LiveStatus>(`${livePath(id)}/phone/${encodeURIComponent(sessionId)}`, {
@@ -433,7 +515,7 @@ export const explainerApi = {
     }),
   closeLivePhone: (id: string, sessionId: string) =>
     request<void>(`${livePath(id)}/phone/${encodeURIComponent(sessionId)}`, { method: 'DELETE', signal: AbortSignal.timeout(12_000) }),
-  uploadLiveTake: (id: string, slot: string, blob: Blob, options: LiveOptions) => {
+  uploadLiveTake: (id: string, slot: string, blob: Blob, options: LiveRecordingOptions) => {
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(options)) query.set(key, value ? '1' : '0');
     return request<LiveResult>(`${livePath(id)}/takes/${encodeURIComponent(slot)}?${query}`, {
@@ -441,10 +523,10 @@ export const explainerApi = {
       body: blob, signal: AbortSignal.timeout(LIVE_PROCESS_TIMEOUT_MS),
     });
   },
-  reprocessLiveTake: (id: string, slot: string, options: LiveOptions) =>
+  reprocessLiveTake: (id: string, slot: string, options: LiveRecordingOptions) =>
     livePost<LiveResult>(`${livePath(id)}/takes/${encodeURIComponent(slot)}/reprocess`, options),
-  renderLiveFilm: (id: string, layout: LiveLayout) =>
-    livePost<LiveResult>(`${livePath(id)}/render`, { layout }),
+  renderLiveFilm: (id: string, layout: LiveLayout, studio: boolean) =>
+    livePost<LiveResult>(`${livePath(id)}/render`, { layout, studio }),
   update: (id: string, body: Partial<ExplainerProject> & { expectedUpdatedAt?: string }) =>
     request<ExplainerProject>(`/${encodeURIComponent(id)}`, {
       method: 'PUT',
@@ -456,12 +538,13 @@ export const explainerApi = {
   generateScript: (
     id: string,
     body?: { mode?: ExplainerMode; targetDuration?: ExplainerDuration; formatPreset?: ExplainerFormatPreset },
+    longForm = false,
   ) =>
     request<ExplainerProject>(`/${encodeURIComponent(id)}/generate-script`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body ?? {}),
-      signal: AbortSignal.timeout(160_000),
+      signal: AbortSignal.timeout(longForm ? LONG_FORM_SCRIPT_TIMEOUT : 160_000),
     }),
   polish: (id: string, personalTake: string) =>
     request<ExplainerProject>(`/${encodeURIComponent(id)}/polish`, {
@@ -651,6 +734,54 @@ export const explainerApi = {
       `/${encodeURIComponent(id)}/segments/${encodeURIComponent(segId)}/${slot}`,
       { method: 'DELETE' },
     ),
+  uploadFlowShot: (id: string, segId: string, shotId: string, file: File) =>
+    request<{ project: ExplainerProject; shot: FlowShotClip }>(
+      `/${encodeURIComponent(id)}/segments/${encodeURIComponent(segId)}/flow-shots/${encodeURIComponent(shotId)}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': inferBrollMime(file) },
+        body: file,
+        signal: AbortSignal.timeout(180_000),
+      },
+    ),
+  deleteFlowShot: (id: string, segId: string, shotId: string) =>
+    request<{ project: ExplainerProject }>(
+      `/${encodeURIComponent(id)}/segments/${encodeURIComponent(segId)}/flow-shots/${encodeURIComponent(shotId)}`,
+      { method: 'DELETE' },
+    ),
+  flowAutoStatus: (id: string, signal?: AbortSignal) =>
+    request<FlowAutoStatus>(
+      flowAutoPath(id),
+      signal
+        ? { signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]) }
+        : { signal: AbortSignal.timeout(20_000) },
+    ),
+  startFlowAuto: (id: string, body: FlowAutoStartInput) =>
+    request<FlowAutoStatus>(`${flowAutoPath(id)}/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        projectUrl: body.projectUrl,
+        referenceName: body.referenceName,
+        maxShots: body.maxShots,
+      }),
+      signal: AbortSignal.timeout(35_000),
+    }),
+  stopFlowAuto: (id: string) =>
+    request<FlowAutoStatus>(`${flowAutoPath(id)}/stop`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(20_000),
+    }),
+  resumeFlowAuto: (id: string) =>
+    request<FlowAutoStatus>(`${flowAutoPath(id)}/resume`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(35_000),
+    }),
+  openFlowAuto: (id?: string) =>
+    request<FlowAutoStatus>(id ? `${flowAutoPath(id)}/open` : '/flow-auto/open', {
+      method: 'POST',
+      signal: AbortSignal.timeout(60_000),
+    }),
   chatcutStatus: () => request<ChatCutStatus>('/chatcut/status'),
   covers: (id: string, signal: AbortSignal) =>
     request<ExplainerCovers>(`/${encodeURIComponent(id)}/covers`, {

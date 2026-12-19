@@ -1250,6 +1250,8 @@ async def explainer_live(request: Request):
         body = json.loads(raw)
         if not isinstance(body, dict):
             raise ValueError('录制参数格式不正确')
+        if body.get('studio') is True and request.path_params['scope'] != 'local':
+            raise ValueError('个人演播室仅限本机单用户项目')
         operation, args = (LF.process if action == 'process' else LF.render), (body,)
     try:
         return ok(await asyncio.to_thread(LF.run, work, operation, *args))
@@ -1296,6 +1298,36 @@ async def explainer_segment_tts(request: Request):
     EX.validate_seg_id(seg_id)
     body = await request.json()
     return ok(await asyncio.to_thread(EX.synthesize_segment_local_tts, load_config(), scope, ident, seg_id, body))
+
+
+@handle
+async def explainer_segment_flow_shot_put(request: Request):
+    scope, ident, seg_id, shot_id = (
+        request.path_params[k] for k in ('scope', 'ident', 'seg_id', 'shot_id')
+    )
+    EX.folder(scope, ident)
+    EX.validate_seg_id(seg_id)
+    EX.flow_studio.validate_shot_id(shot_id)
+    timing_raw = request.query_params.get('timing', '')
+    parsed_timing = EX.flow_studio.parse_flow_timing(timing_raw)
+    data = await _read_body_limited(request, EX.MAX_FLOW_SHOT_BYTES)
+    if data is None:
+        return ok({'error': '短镜头视频不能超过 64 MB'}, 413)
+    content_type = request.headers.get('content-type', '')
+    return ok(await asyncio.to_thread(
+        EX.save_segment_flow_shot, scope, ident, seg_id, shot_id, data, content_type, parsed_timing,
+    ))
+
+
+@handle
+async def explainer_segment_flow_shot_delete(request: Request):
+    scope, ident, seg_id, shot_id = (
+        request.path_params[k] for k in ('scope', 'ident', 'seg_id', 'shot_id')
+    )
+    EX.folder(scope, ident)
+    EX.validate_seg_id(seg_id)
+    EX.flow_studio.validate_shot_id(shot_id)
+    return ok(await asyncio.to_thread(EX.delete_segment_flow_shot, scope, ident, seg_id, shot_id))
 
 
 @handle
@@ -1419,6 +1451,32 @@ async def explainer_cover_source_put(request: Request):
     if data is None:
         return ok({'error': '封面底图不能超过 10 MB'}, 413)
     return ok(await asyncio.to_thread(EX.save_cover_source, scope, ident, data, request.headers.get('content-type', '')))
+
+
+async def explainer_cover_avatars_list(request: Request):
+    from .. import config
+    from ..cover.brand import list_avatar_presets
+    brand_dir = config.ROOT / 'output' / '_brand'
+    return ok({'items': list_avatar_presets(brand_dir)})
+
+
+async def explainer_cover_avatar_preset_get(request: Request):
+    from .. import config
+    from ..cover.brand import resolve_avatar_preset
+    preset_id = request.path_params['preset_id']
+    path = resolve_avatar_preset(config.ROOT / 'output' / '_brand', preset_id)
+    if path is None:
+        return ok({'error': '未找到对应的虚拟人头像预设'}, 404)
+    return FileResponse(path, media_type='image/png', headers={'Cache-Control': 'private, max-age=3600'})
+
+
+async def explainer_cover_avatar_put(request: Request):
+    scope, ident = (request.path_params[k] for k in ('scope', 'ident'))
+    EX.folder(scope, ident)
+    data = await _read_body_limited(request, EX.MAX_AVATAR_IMAGE_BYTES)
+    if data is None:
+        return ok({'error': '封面头像不能超过 10 MB'}, 413)
+    return ok(await asyncio.to_thread(EX.save_cover_avatar, scope, ident, data, request.headers.get('content-type', '')))
 
 
 @handle
@@ -1552,8 +1610,13 @@ def create_app() -> Starlette:
         Route('/explainer/{scope}/{ident}/segments/{seg_id}/local-latentsync', explainer_segment_local_latentsync_post, methods=['POST']),
         Route('/explainer/{scope}/{ident}/segments/{seg_id}/broll', explainer_segment_broll, methods=['PUT']),
         Route('/explainer/{scope}/{ident}/segments/{seg_id}/tts', explainer_segment_tts, methods=['POST']),
+        Route('/explainer/{scope}/{ident}/segments/{seg_id}/flow-shots/{shot_id}', explainer_segment_flow_shot_put, methods=['PUT']),
+        Route('/explainer/{scope}/{ident}/segments/{seg_id}/flow-shots/{shot_id}', explainer_segment_flow_shot_delete, methods=['DELETE']),
         Route('/explainer/{scope}/{ident}/segments/{seg_id}/{slot}', explainer_segment_media_delete, methods=['DELETE']),
+        Route('/explainer/cover-avatars', explainer_cover_avatars_list),
+        Route('/explainer/cover-avatars/{preset_id}', explainer_cover_avatar_preset_get),
         Route('/explainer/{scope}/{ident}/cover-source', explainer_cover_source_put, methods=['PUT']),
+        Route('/explainer/{scope}/{ident}/cover-avatar', explainer_cover_avatar_put, methods=['PUT']),
         Route('/explainer/{scope}/{ident}/covers', explainer_covers, methods=['POST']),
         Route('/explainer/{scope}/{ident}/export-pack', explainer_export_pack, methods=['POST']),
         Route('/explainer/{scope}/{ident}/media/{asset}', explainer_media),

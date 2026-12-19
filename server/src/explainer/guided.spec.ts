@@ -1,5 +1,5 @@
 import { pcm16MonoToWav, synthesizeBeats } from './guided-audio';
-import { guidedAvatarPrompt, planSpeech, prepareSpeech } from './guided-script';
+import { guidedAvatarPrompt, guidedPrompt, planSpeech, prepareSpeech } from './guided-script';
 import type { ExplainerSegment, SpeechBeat } from './explainer.types';
 
 const segment: ExplainerSegment = {
@@ -8,6 +8,23 @@ const segment: ExplainerSegment = {
 };
 
 describe('讲解脚本与语音', () => {
+  test('仅 Flow 版按短镜头规划，先交代主题再猜题，把长讲解留给全屏演示', () => {
+    expect(guidedPrompt(90)).not.toContain('flowLayout');
+    for (const seconds of [60, 90, 180, 300]) {
+      const prompt = guidedPrompt(seconds, true);
+      const [, min, max] = /约 (\d+)–(\d+) 段/.exec(prompt)!;
+      expect(Number(min)).toBeLessThanOrEqual(Number(max));
+      expect(Number(max)).toBeLessThanOrEqual(20);
+      expect(prompt).toContain('开头先用一句话说清');
+      expect(prompt).toContain('8 秒内');
+      expect(prompt).toContain('出镜段默认 auto');
+      expect(prompt).toContain('split 左右分屏');
+      expect(prompt).toContain('pip 角落画中画');
+      expect(prompt).toContain('demo 全屏演示');
+      expect(prompt).toContain('禁止虚构');
+    }
+  });
+
   test('旧脚本按句分拍，不拆数字、小数和英文域名，限制超长分句列表', () => {
     expect(planSpeech(segment).map(b => b.tone)).toEqual(['question', 'action', 'reaction']);
     const narration = '打开 git.example.org。下载包 3.02 MB。' + '再看。'.repeat(10);
@@ -20,6 +37,32 @@ describe('讲解脚本与语音', () => {
     const mixed = planSpeech({ ...segment, narration: '点击按钮。' + long + '。你看，变了。' });
     expect(mixed.length).toBeGreaterThan(3);
     expect(mixed[0].pauseAfterMs).toBeGreaterThanOrEqual(1000);
+  });
+
+  test('新 Flow 出镜稿在自然换气处拆开长句，不拆版本、域名、千分位，保留原句末语气和停顿', () => {
+    const narration = '先打开 git.example.org，再装 Blender 4.2.1 版，1,024 个模型能同时加载吗？';
+    const presenter: ExplainerSegment = { ...segment, visualType: 'talking_full', flowLayout: 'presenter', narration };
+    const raw = [{ text: narration, tone: 'question', pauseAfterMs: 1250 }];
+    const split = prepareSpeech(presenter, true, undefined, raw, true).speechBeats!;
+    expect(split.map(b => b.text)).toEqual(['先打开 git.example.org，', '再装 Blender 4.2.1 版，', '1,024 个模型能同时加载吗？']);
+    expect(split.at(-1)).toMatchObject({ tone: 'question', pauseAfterMs: 1250 });
+    expect(split[0].tone).toBe('action');
+    expect(prepareSpeech(presenter, true, undefined, raw).speechBeats).toEqual(raw);
+    const demo = { ...presenter, flowLayout: 'demo' as const, cardTitle: '导入步骤', cardItems: ['加载模型'] };
+    expect(prepareSpeech(demo, true, undefined, raw, true).speechBeats).toEqual(raw);
+  });
+
+  test('Flow 长句找不到安全断点时保留原词，补充分句也不超过八个时间轴位置', () => {
+    for (const narration of [
+      'https://download.example.org/Blender-v4.2.1',
+      '先测模型导入速度然后我们比较内存占用的不同表现',
+      '接下来请看这张图，'.repeat(20) + '最后说说运行结果。',
+    ]) {
+      const raw = [{ text: narration, tone: 'explain', pauseAfterMs: 800 }];
+      const beats = prepareSpeech({ ...segment, narration, flowLayout: 'presenter' }, true, undefined, raw, true).speechBeats!;
+      expect(beats.map(b => b.text).join('')).toBe(narration);
+      expect(beats).toHaveLength(narration.startsWith('https') ? 1 : narration.includes('然后我们') ? 2 : 8);
+    }
   });
 
   test('不信任脱离台词的提示，不把语气标签读出来，给操作时点和结尾保留空白', () => {

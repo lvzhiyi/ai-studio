@@ -35,6 +35,13 @@
 .live-cue { background: var(--surface-2); }
 .live-input { background: var(--surface-1); }
 
+.live-studio {
+  padding-block: 12px;
+  border-block: 1px solid var(--border);
+}
+
+.live-studio .check-opt:has(input:checked) { color: var(--accent-ink); }
+
 .live-prompt {
   max-height: min(46vh, 460px);
   overflow: auto;
@@ -71,6 +78,9 @@
 }
 
 .live-room .live-viewfinder { transform: scaleX(-1); }
+.live-room .live-viewfinder[hidden] { display: none; }
+.live-input summary { cursor: pointer; }
+.live-input details[open] summary { margin-bottom: 8px; }
 .live-room .live-film { max-height: min(68vh, 640px); }
 .live-status { color: var(--accent-ink); }
 

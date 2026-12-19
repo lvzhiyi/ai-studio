@@ -52,8 +52,10 @@ function verifyStep(id: string, label: string, results: { segId: string; status:
 }
 
 /** 用每次请求返回的最新项目继续。各段独立落盘，失败或中止后可从缺失素材继续。 */
-export async function produceExplainer(api: ProductionApi, project: ExplainerProject, options: Production) {
+export async function prepareExplainerVoice(api: ProductionApi, project: ExplainerProject,
+  options: Pick<Production, 'presenter' | 'progress' | 'signal' | 'refreshGenerated'>) {
   if (project.productionMode === 'live') throw new Error('真人轻录制使用现场原声，请在录制间继续。');
+  if (project.flowStudio && options.presenter) throw new Error('Flow 数字人使用导入的短镜头，请关闭旧分身生成。');
   const { presenter, progress, signal } = options;
   const { id, segments } = project;
   const ids = segments.map(seg => seg.id);
@@ -63,6 +65,12 @@ export async function produceExplainer(api: ProductionApi, project: ExplainerPro
   signal.throwIfAborted();
   progress('核对台词、配音与演示素材…', project);
   const check = await api.checkVoice(project, ids);
+  if (project.flowNativeVoice && (!project.voiceId || check.provider !== 'local')) {
+    throw new Error('本项目已绑定本地克隆音色。请先检查该音色，已停止自动配音。');
+  }
+  if (project.flowStudio && check.provider === 'local' && !project.voiceId) {
+    throw new Error('口播稿已保存，请选择自己的克隆音色再生成配音。');
+  }
   const stale = new Set(check.mismatches.map(item => item.segId));
   if (segments.some(seg => seg.recordingAsset && stale.has(seg.id) && !seg.voiceProvider)) {
     throw new Error('已有实录与当前稿件不符，请核对后再继续');
@@ -83,6 +91,7 @@ export async function produceExplainer(api: ProductionApi, project: ExplainerPro
     progress(`配音 ${index + 1}/${voices.length} · ${seg.label}`, latest);
     const res = await api.synthesizeVoice(id, {
       segIds: [seg.id], overwrite: stale.has(seg.id), expectedVoiceKey: check.key, expectedUpdatedAt: latest.updatedAt,
+      ...(project.flowNativeVoice && { strategy: 'local_only' }),
     });
     latest = res.project;
     verifyStep(seg.id, seg.label, res.results);
@@ -94,6 +103,14 @@ export async function produceExplainer(api: ProductionApi, project: ExplainerPro
     throw new Error('配音设置已变化或仍有未完成的配音，请核对后再继续');
   }
 
+  if (latest.longFormIssue) throw new Error('配音已保存，请先修订再生成出镜镜头。' + latest.longFormIssue);
+  return latest;
+}
+
+export async function produceExplainer(api: ProductionApi, project: ExplainerProject, options: Production) {
+  const { presenter, progress, signal } = options;
+  const { id } = project;
+  let latest = await prepareExplainerVoice(api, project, options);
   if (presenter) {
     const { model } = presenter;
     const targets = latest.segments.filter(seg => seg.voiceProvider && !seg.recordingHasVideo

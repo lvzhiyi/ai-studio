@@ -2,13 +2,31 @@
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
 from typing import Callable
 
 import numpy as np
 import soundfile as sf
 
+from . import subtitle
+
 _AUDIBLE = 80 / 32768  # 与云端 PCM16 分句的低电平门限相同
+
+
+def is_english(text: str) -> bool:
+    """按讲解短句判定，中文里的英文缩写和产品名不会切换朗读语言。"""
+    return bool(re.search(r"[A-Za-z]", text) and not re.search(r"[\u3400-\u9fff]", text))
+
+
+def native_captions(lines: list[tuple[float, float, str]]) -> list[tuple[float, float, str]]:
+    """原声镜头未提供双语行时，画面和 SRT 按相同的词界拆分。"""
+    result = []
+    for line in lines:
+        english = is_english(line[2])
+        result.extend(subtitle.build_cues([line], max_chars=36 if english else 24, language="en" if english else "zh"))
+    return result
+
 
 TONE_HINTS = {
     "question": "像在和身边的人聊天，带着好奇提问，尾音微扬。",

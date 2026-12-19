@@ -151,6 +151,18 @@ describe('真人后期长请求', () => {
     await expect(render()).rejects.toBeInstanceOf(BadRequestException);
   });
 
+  it('虚拟演播室开关只放在渲染请求顶层，保留明确的演示和真人时间段', async () => {
+    const matches = [
+      { label: '演示', startSec: 0, endSec: 1, brollAsset: 'seg_room_broll.png' },
+      { label: '真人', startSec: 1, endSec: 2.2 },
+    ];
+    const result = { ...film, studio: true, studioShots: 1 };
+    respond = res => res.end(JSON.stringify(result));
+    const take = { ...settings, sourceAsset, ...edited, matches };
+    await expect(engine.renderLiveFilm('local', 'studio', '16:9', [take], true)).resolves.toEqual(result);
+    expect(received[0].data).toEqual({ aspectRatio: '16:9', studio: true, takes: [{ asset, cues: edited.cues, matches }] });
+  });
+
   it.each([[404, 'engine_rejected'], [503, 'engine_unavailable']] as const)(
     '引擎 %i 不回显响应体与录制信息，不重试', async (code, reason) => {
       const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
